@@ -1,0 +1,86 @@
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import pyarrow.parquet as pq
+
+from run_dci import ROOT, export_corpus, parse_ranking, run_query, score_run
+
+
+class DCITests(unittest.TestCase):
+    def test_export_preserves_text_and_reuses_corpus(self):
+        doc = {"id": "Q123", "title": "片名", "text": "首段\n\n次段"}
+        with tempfile.TemporaryDirectory() as tmp:
+            target = export_corpus(Path(tmp), [doc], "frozen")
+            self.assertEqual((target / "Q123.txt").read_bytes(), "片名\n首段\n\n次段".encode())
+            self.assertEqual(export_corpus(Path(tmp), [doc], "frozen"), target)
+            with self.assertRaises(ValueError):
+                export_corpus(Path(tmp), [{**doc, "id": "/corpus/Q123"}], "invalid")
+
+    def test_ranking_checks_paths_deduplicates_and_ignores_explanation(self):
+        final = (
+            "**Relevant Documents**\n"
+            "1. `/corpus/Q2.txt`\n2. ./Q2.txt\n3. /tmp/Q3.txt\n"
+            "4. corpus/Q30.txt\n5. Q1.txt\n6. Q4.txt\n"
+            "Explanation: evidence\n1. Q3.txt\n"
+        )
+        self.assertEqual(parse_ranking(final, {"Q1", "Q2", "Q3", "Q4"}, 2), ["Q2", "Q1"])
+        self.assertEqual(parse_ranking(final, {"Q1", "Q2", "Q3", "Q4"}, 20), ["Q2", "Q1", "Q4"])
+
+    def test_launch_and_evaluate_one_query_using_official_output_shape(self):
+        config = json.loads((ROOT / "experiment_zhquest_v3_dci.json").read_text())
+        query = {"id": "book:query", "text": "图书组合查询"}
+
+        def complete(command, **options):
+            self.assertEqual(options["timeout"], 5400)
+            self.assertIn("--enable-ir", command)
+            self.assertEqual(command[command.index("--max-turns") + 1], "300")
+            self.assertEqual(command[command.index("--runtime-context-level") + 1], "level3")
+            mounts = [command[i + 1] for i, flag in enumerate(command) if flag == "--mount"]
+            self.assertEqual(mounts[0], f"type=bind,source={root / 'corpus'},target=/corpus,readonly")
+            self.assertEqual(len(mounts), 2)
+            query_dir = Path(mounts[1].removeprefix("type=bind,source=").removesuffix(",target=/run/query"))
+            self.assertEqual(json.loads((query_dir / "query.jsonl").read_text()),
+                             {"query_id": query["id"], "query": query["text"]})
+            result = query_dir / "official" / query["id"] / "result.json"
+            result.parent.mkdir(parents=True)
+            result.write_text(json.dumps({
+                "run_status": "completed", "launcher_returncode": 0, "turn_count": 2,
+                "final_text": "Relevant Documents\n1. /corpus/Q2.txt\n2. Q2.txt\n3. Q1.txt",
+            }))
+            return subprocess.CompletedProcess(command, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch("run_dci.subprocess.run", side_effect=complete) as launch:
+                record = run_query(root / "runs", query, root / "corpus", "test-image", config)
+                self.assertEqual(record, run_query(root / "runs", query, root / "corpus", "test-image", config))
+                self.assertEqual(launch.call_count, 1)
+            score_run(root, [record], {"Q1", "Q2"}, {query["id"]: {"Q2"}}, {
+                query["id"]: {"template_id": "Q1", "domain": "book", "gold_depends_on_inferred_false": False},
+            }, 20)
+            self.assertEqual(pq.read_table(root / "ranking.parquet")["corpus_id"].to_pylist(), ["Q2", "Q1"])
+            metrics = json.loads((root / "metrics.json").read_text())
+            self.assertEqual(metrics["summary"]["ndcg_at_10"], 1.0)
+
+    def test_timeout_removes_only_the_launched_container(self):
+        config = json.loads((ROOT / "experiment_zhquest_v3_dci.json").read_text())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch("run_dci.subprocess.run", side_effect=[
+                subprocess.TimeoutExpired("docker run", 5400),
+                subprocess.CompletedProcess("docker rm", 0),
+            ]) as launch:
+                record = run_query(root / "runs", {"id": "q", "text": "查询"}, root / "corpus", "test", config)
+            command = launch.call_args_list[0].args[0]
+            self.assertEqual(launch.call_args_list[1].args[0],
+                             ["docker", "rm", "-f", command[command.index("--name") + 1]])
+            self.assertEqual(record["status"], "timeout")
+            self.assertEqual(record["final_text"], "")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,16 @@
+{
+  "dataset_config": "experiment_zhquest_v3.json",
+  "dci_revision": "271f37e71f053bf0c99c05ce6d2fb53b841d922e",
+  "pi_revision": "a6be5eb4cce278de31ac05792af3dfc0883215dc",
+  "provider": "openai",
+  "model": "gpt-5.4-nano",
+  "pi_thinking_level": "high",
+  "runtime_context_level": "level3",
+  "tools": "read,bash",
+  "max_turns": 300,
+  "max_concurrency": 4,
+  "timeout_seconds": 5400,
+  "node_max_old_space_size_mb": 8192,
+  "max_ranked_documents": 20,
+  "corpus_hint": "The corpus is a flat directory of UTF-8 Chinese texts. Each file is named QID.txt, with the title on the first line and the original body below. Search Chinese terms with rg and inspect matching passages. Rank documents by how well they satisfy the whole query, including its conjunction, disjunction or exclusion conditions. Use file paths such as Q123.txt or /corpus/Q123.txt in Relevant Documents."
+}

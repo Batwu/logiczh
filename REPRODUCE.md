@@ -1,8 +1,8 @@
-# Search-R1 on ZhQuest v3
+# Reproduction on ZhQuest v3
 
-This repository contains the Search-R1 runner and the paired single-pass retrievers for the ZhQuest v3 ranking experiment.
+This repository contains Search-R1, DCI-Agent-Lite and the single-pass Base retrievers for the ZhQuest v3 ranking experiment.
 
-## Setup
+## Search-R1 setup
 
 Use a Python environment with PyTorch CUDA support and an NVIDIA GPU that supports BF16. Install the PyTorch wheel for the server's CUDA environment, then install the project dependencies.
 
@@ -42,3 +42,41 @@ Choose individual backends with `--systems` (`bm25`, `bge-small`, `bge-large`, `
 The generator uses the full BF16 weights and greedy decoding. A search returns three documents and a rollout allows four actions, including invalid actions. After the fourth action, the runner scores the collected documents in first-seen order with duplicates removed. Each query is paired with one retrieval on its original text using the same backend. The report contains nDCG@10, Recall@10, MRR@10, ranking files and per-query traces. The dataset's candidate relevance labels are provisional.
 
 Full results are written to `results/zhquest-v3-search-r1-v1/`. The two-query-per-template run uses its own output directory with the suffix `-smoke-2-per-template`.
+
+## DCI-Agent-Lite
+
+The host adapter requires Python and `numpy` and `pyarrow` from `requirements.txt`. DCI inference uses the official OpenAI model over the API. Docker with BuildKit runs the official DCI IR entry point and Pi using a read-only mount of the exported corpus and a writable mount for each individual query and its logs.
+
+Place the same frozen ZhQuest v3 archive in the repository root. Pin the upstream sources and build the local image.
+
+```bash
+dci_rev=271f37e71f053bf0c99c05ce6d2fb53b841d922e
+pi_rev=a6be5eb4cce278de31ac05792af3dfc0883215dc
+dci_dir="external/DCI-Agent-Lite-$dci_rev"
+pi_dir="external/pi-mono-$pi_rev"
+mkdir -p external
+git clone https://github.com/DCI-Agent/DCI-Agent-Lite.git "$dci_dir"
+git -C "$dci_dir" checkout --detach "$dci_rev"
+git clone https://github.com/jdf-prog/pi-mono.git "$pi_dir"
+git -C "$pi_dir" checkout --detach "$pi_rev"
+docker buildx build --load -t zhquest-dci:fixed -f Dockerfile.dci \
+  --build-context "pi=$pi_dir" --build-arg "DCI_REVISION=$dci_rev" \
+  --build-arg "PI_REVISION=$pi_rev" "$dci_dir"
+```
+
+Set `OPENAI_API_KEY` in the process environment before requesting model inference.
+
+```bash
+# Export the corpus and the shared 24-query selection. Runs offline.
+python run_dci.py --per-template 2 --prepare-only
+
+# Run the same 24 queries as Search-R1.
+python run_dci.py --per-template 2
+
+# Run all 3,222 canonical queries.
+python run_dci.py
+```
+
+[The DCI configuration](experiment_zhquest_v3_dci.json) uses the official BRIGHT IR entry point, `gpt-5.4-nano`, high reasoning, level3, `read,bash`, and 300 turns. The host runs four queries concurrently with a 90-minute limit per query. The corpus hint describes the Chinese UTF-8 files and asks the model to satisfy all applicable query constraints. Completed runs and runs ending at a budget limit are reused when the same command is rerun. Launcher and agent errors are retried in a new attempt directory.
+
+The evaluator takes at most 20 distinct valid file paths from the final ranked list, maps them to QIDs and applies the shared nDCG@10, Recall@10 and MRR@10 functions. Queries with no valid final ranking contribute zero. Gold labels stay on the host. Official per-query outputs, launch records, status counts, ranking Parquet and metrics are written under `results/zhquest-v3-dci-v1/`. The 24-query run uses the suffix `-smoke-2-per-template`.

@@ -3,11 +3,15 @@
 /*
 !/.gitignore
 !/REPRODUCE.md
+!/Dockerfile.dci
 !/experiment_zhquest_v3.json
+!/experiment_zhquest_v3_dci.json
 !/models.lock.json
 !/requirements.txt
+!/run_dci.py
 !/run_experiment.py
 !/run_search_r1.py
 !/search_r1_retrieval.py
+!/test_dci.py
 !/test_experiment.py
 !/test_search_r1.py
