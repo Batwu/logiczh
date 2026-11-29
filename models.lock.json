@@ -27,5 +27,21 @@
     "model_id": "Qwen/Qwen2.5-1.5B-Instruct",
     "revision": "989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
     "resolved_at_utc": "2026-11-16T04:10:10.327723+00:00"
+  },
+  "bge-m3": {
+    "model_id": "BAAI/bge-m3",
+    "revision": "5617a9f61b028005a4858fdac845db406aefb181"
+  },
+  "bge-base": {
+    "model_id": "BAAI/bge-base-zh-v1.5",
+    "revision": "f03589ceff5aac7111bd60cfc7d497ca17ecac65"
+  },
+  "m-e5-large-instruct": {
+    "model_id": "intfloat/multilingual-e5-large-instruct",
+    "revision": "274baa43b0e13e37fafa6428dbc7938e62e5c439"
+  },
+  "gte-qwen2-1.5b": {
+    "model_id": "Alibaba-NLP/gte-Qwen2-1.5B-instruct",
+    "revision": "a9af15a6372d7d6b25e9fb07c2ccb9e1fe645644"
   }
 }
