@@ -1,0 +1,31 @@
+{
+  "bge-small": {
+    "model_id": "BAAI/bge-small-zh-v1.5",
+    "revision": "7999e1d3359715c523056ef9478215996d62a620",
+    "resolved_at_utc": "2026-11-02T02:00:51.831336+00:00"
+  },
+  "qwen3-0.6b": {
+    "model_id": "Qwen/Qwen3-Embedding-0.6B",
+    "revision": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",
+    "resolved_at_utc": "2026-11-02T02:11:02.905680+00:00"
+  },
+  "qwen3-4b": {
+    "model_id": "Qwen/Qwen3-Embedding-4B",
+    "revision": "5cf2132abc99cad020ac570b19d031efec650f2b",
+    "resolved_at_utc": "2026-11-02T02:51:40.432303+00:00"
+  },
+  "qwen3-8b": {
+    "model_id": "Qwen/Qwen3-Embedding-8B",
+    "revision": "1d8ad4ca9b3dd8059ad90a75d4983776a23d44af"
+  },
+  "bge-large": {
+    "model_id": "BAAI/bge-large-zh-v1.5",
+    "revision": "79e7739b6ab944e86d6171e44d24c997fc1e0116",
+    "resolved_at_utc": "2026-11-02T05:45:44.603092+00:00"
+  },
+  "deo-llm": {
+    "model_id": "Qwen/Qwen2.5-1.5B-Instruct",
+    "revision": "989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
+    "resolved_at_utc": "2026-11-16T04:10:10.327723+00:00"
+  }
+}

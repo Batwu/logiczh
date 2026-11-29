@@ -1,0 +1,55 @@
+{
+  "experiment_id": "zhquest-v3-base-bge512-qwen8192-v1",
+  "dataset_zip": "zhquest-v3-mteb-test-unreviewed-20261129.zip",
+  "data_dir": "data/zhquest-v3-mteb-test-unreviewed-20261129",
+  "output_dir": "results/zhquest-v3-base-bge512-qwen8192-v1",
+  "encoding_version": 2,
+  "systems": ["bm25", "bge-small", "bge-large", "qwen3-0.6b", "qwen3-4b", "qwen3-8b"],
+  "document_format": "title\\ntext",
+  "top_k": 1000,
+  "max_length": 512,
+  "query_block_size": 64,
+  "seed": 42,
+  "torch_threads": 6,
+  "bm25": {"k1": 1.2, "b": 0.75, "hmm": true},
+  "models": {
+    "bge-small": {
+      "model_id": "BAAI/bge-small-zh-v1.5",
+      "pooling": "cls",
+      "dimension": 512,
+      "batch_size": 32,
+      "query_prefix": "为这个句子生成表示以用于检索相关文章："
+    },
+    "bge-large": {
+      "model_id": "BAAI/bge-large-zh-v1.5",
+      "pooling": "cls",
+      "dimension": 1024,
+      "batch_size": 32,
+      "query_prefix": "为这个句子生成表示以用于检索相关文章："
+    },
+    "qwen3-0.6b": {
+      "model_id": "Qwen/Qwen3-Embedding-0.6B",
+      "pooling": "last_token",
+      "dimension": 1024,
+      "max_length": 8192,
+      "batch_size": 2,
+      "query_prefix": "Instruct: Given a Chinese search query, retrieve relevant articles about films or books that satisfy the query.\nQuery:"
+    },
+    "qwen3-4b": {
+      "model_id": "Qwen/Qwen3-Embedding-4B",
+      "pooling": "last_token",
+      "dimension": 2560,
+      "max_length": 8192,
+      "batch_size": 1,
+      "query_prefix": "Instruct: Given a Chinese search query, retrieve relevant articles about films or books that satisfy the query.\nQuery:"
+    },
+    "qwen3-8b": {
+      "model_id": "Qwen/Qwen3-Embedding-8B",
+      "pooling": "last_token",
+      "dimension": 4096,
+      "max_length": 8192,
+      "batch_size": 1,
+      "query_prefix": "Instruct: Given a Chinese search query, retrieve relevant articles about films or books that satisfy the query.\nQuery:"
+    }
+  }
+}

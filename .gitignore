@@ -1,0 +1,13 @@
+# Keep the paper's reproduction files explicit. Local work and run artifacts
+# remain outside Git, including when staging from the repository root.
+/*
+!/.gitignore
+!/REPRODUCE.md
+!/experiment_zhquest_v3.json
+!/models.lock.json
+!/requirements.txt
+!/run_experiment.py
+!/run_search_r1.py
+!/search_r1_retrieval.py
+!/test_experiment.py
+!/test_search_r1.py
