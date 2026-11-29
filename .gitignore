@@ -4,6 +4,7 @@
 !/.gitignore
 !/REPRODUCE.md
 !/Dockerfile.dci
+!/dci_macos.py
 !/experiment_zhquest_v3.json
 !/experiment_zhquest_v3_dci.json
 !/models.lock.json

@@ -45,9 +45,9 @@ Full results are written to `results/zhquest-v3-search-r1-v1/`. The two-query-pe
 
 ## DCI-Agent-Lite
 
-The host adapter requires Python and `numpy` and `pyarrow` from `requirements.txt`. DCI inference uses the official OpenAI model over the API. Docker with BuildKit runs the official DCI IR entry point and Pi using a read-only mount of the exported corpus and a writable mount for each individual query and its logs.
+The host adapter requires Python, NumPy and PyArrow from `requirements.txt`. DCI inference uses the official OpenAI model over the API. On macOS the runner defaults to the native Seatbelt backend.
 
-Place the same frozen ZhQuest v3 archive in the repository root. Pin the upstream sources and build the local image.
+Place the same frozen ZhQuest v3 archive in the repository root. Pin the upstream sources.
 
 ```bash
 dci_rev=271f37e71f053bf0c99c05ce6d2fb53b841d922e
@@ -59,6 +59,40 @@ git clone https://github.com/DCI-Agent/DCI-Agent-Lite.git "$dci_dir"
 git -C "$dci_dir" checkout --detach "$dci_rev"
 git clone https://github.com/jdf-prog/pi-mono.git "$pi_dir"
 git -C "$pi_dir" checkout --detach "$pi_rev"
+```
+
+### Native macOS
+
+Install `uv`, Node.js 20 or later with npm, and ripgrep. Keep `uv`, `node` and `rg` on PATH when running the adapter.
+
+```bash
+brew install uv node ripgrep
+UV_PROJECT_ENVIRONMENT="$PWD/.cache/dci/native-python" \
+  uv sync --project "$dci_dir" --locked --no-dev --no-editable --python "$(command -v python)"
+(
+  cd "$pi_dir"
+  HUSKY=0 npm ci
+  npm run build --workspace packages/tui
+  (cd packages/ai && ../../node_modules/.bin/tsgo -p tsconfig.build.json)
+  npm run build --workspace packages/agent
+  npm run build --workspace packages/coding-agent
+)
+
+# Select the shared 24 queries and verify real file access under Seatbelt.
+python run_dci.py --backend macos --per-template 2 --verify-sandbox
+
+# Set OPENAI_API_KEY in the environment before running model inference.
+python run_dci.py --backend macos --per-template 2
+python run_dci.py --backend macos
+```
+
+The Pi build uses the model catalog from the pinned revision. Each official DCI/Pi process tree can read the exported corpus, upstream runtime and system dependencies. It can write to its individual run directory. Offline verification checks corpus reads, rejection of corpus writes, and rejection of reads of the actual qrels and source archive, including through a symlink. The 90-minute timeout stops the native process group.
+
+### Container backend
+
+Docker with BuildKit can run the same official IR entry point with a read-only corpus mount. Use the source paths set above.
+
+```bash
 docker buildx build --load -t zhquest-dci:fixed -f Dockerfile.dci \
   --build-context "pi=$pi_dir" --build-arg "DCI_REVISION=$dci_rev" \
   --build-arg "PI_REVISION=$pi_rev" "$dci_dir"
@@ -68,15 +102,15 @@ Set `OPENAI_API_KEY` in the process environment before requesting model inferenc
 
 ```bash
 # Export the corpus and the shared 24-query selection. Runs offline.
-python run_dci.py --per-template 2 --prepare-only
+python run_dci.py --backend docker --per-template 2 --prepare-only
 
 # Run the same 24 queries as Search-R1.
-python run_dci.py --per-template 2
+python run_dci.py --backend docker --per-template 2
 
 # Run all 3,222 canonical queries.
-python run_dci.py
+python run_dci.py --backend docker
 ```
 
 [The DCI configuration](experiment_zhquest_v3_dci.json) uses the official BRIGHT IR entry point, `gpt-5.4-nano`, high reasoning, level3, `read,bash`, and 300 turns. The host runs four queries concurrently with a 90-minute limit per query. The corpus hint describes the Chinese UTF-8 files and asks the model to satisfy all applicable query constraints. Completed runs and runs ending at a budget limit are reused when the same command is rerun. Launcher and agent errors are retried in a new attempt directory.
 
-The evaluator takes at most 20 distinct valid file paths from the final ranked list, maps them to QIDs and applies the shared nDCG@10, Recall@10 and MRR@10 functions. Queries with no valid final ranking contribute zero. Gold labels stay on the host. Official per-query outputs, launch records, status counts, ranking Parquet and metrics are written under `results/zhquest-v3-dci-v1/`. The 24-query run uses the suffix `-smoke-2-per-template`.
+The evaluator takes at most 20 distinct valid file paths from the final ranked list, maps them to QIDs and applies the shared nDCG@10, Recall@10 and MRR@10 functions. Queries with no valid final ranking contribute zero. Gold labels stay with the host evaluator. Native outputs use `results/zhquest-v3-dci-macos-v1/` and container outputs use `results/zhquest-v3-dci-v1/`. The 24-query run uses the suffix `-smoke-2-per-template`.

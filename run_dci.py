@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run official DCI-Agent-Lite IR with a corpus-only mount and score on the host."""
+"""Run official DCI-Agent-Lite IR with filesystem isolation and score on the host."""
 from __future__ import annotations
 
 import argparse
@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from collections import Counter, defaultdict
@@ -21,6 +22,7 @@ import pyarrow.parquet as pq
 
 from run_experiment import ROOT, atomic_json, digest, file_sha, metrics_for_ranking, prepare_dataset, write_csv
 from run_search_r1 import PRIMARY_METRICS, select_queries
+from dci_macos import MacOSRuntime, OFFICIAL_RUNNER, check_macos, run_native, verify_sandbox
 
 RANKING_HEADING = re.compile(r"^\s*(?:#+\s*)?(?:\*\*)?Relevant Documents\b", re.IGNORECASE)
 RANKING_END = re.compile(r"^\s*(?:#+\s*)?(?:\*\*)?(?:Explanation|Exact Answer|Confidence)\b", re.IGNORECASE)
@@ -46,7 +48,7 @@ def export_corpus(cache, corpus, archive_sha):
     return target
 
 
-def parse_ranking(text, corpus_ids, limit):
+def parse_ranking(text, corpus_ids, limit, corpus_dir=None):
     ranking = {}
     inside_section = False
     for line in text.splitlines():
@@ -60,6 +62,8 @@ def parse_ranking(text, corpus_ids, limit):
         row = RANKED_PATH.match(line)
         if row:
             path = row[1].strip("`")
+            if corpus_dir is not None:
+                path = path.removeprefix(str(corpus_dir) + "/")
             match = CORPUS_FILE.fullmatch(path)
             if match and match[1] in corpus_ids:
                 ranking.setdefault(match[1], None)
@@ -74,9 +78,12 @@ def save_manifest(path, value):
     atomic_json(path, value)
 
 
-def docker_image(config, image):
+def require_api_key():
     if not os.environ.get("OPENAI_API_KEY", "").strip():
         raise RuntimeError("Set OPENAI_API_KEY in the run environment before invoking the official DCI model")
+
+
+def docker_image(config, image):
     if not shutil.which("docker"):
         raise RuntimeError("Docker is required for the corpus-only read-only mount")
     completed = subprocess.run(["docker", "image", "inspect", image], check=True, capture_output=True, text=True)
@@ -88,7 +95,7 @@ def docker_image(config, image):
     return info["Id"]
 
 
-def run_query(work, query, corpus_dir, image_id, config):
+def run_query(work, query, corpus_dir, image_id, config, native=None):
     query_id = query["id"]
     query_root = work / digest(query_id)
     query_root.mkdir(parents=True, exist_ok=True)
@@ -105,29 +112,42 @@ def run_query(work, query, corpus_dir, image_id, config):
         encoding="utf-8",
     )
     name = f"zhquest-dci-{attempt}"
-    command = [
-        "docker", "run", "--rm", "--init", "--pull", "never", "--name", name,
-        "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-        "--user", f"{os.getuid()}:{os.getgid()}", "--env", "OPENAI_API_KEY",
-        "--mount", f"type=bind,source={corpus_dir},target=/corpus,readonly",
-        "--mount", f"type=bind,source={folder},target=/run/query",
-        image_id, "uv", "run", "python", "scripts/bcplus_eval/run_bcplus_eval.py",
-        "--enable-ir", "--dataset", "/run/query/query.jsonl", "--corpus-dir", "/corpus",
-        "--output-root", "/run/query/official", "--agent-dir", "/tmp/pi-agent",
+    paths = folder if native else Path("/run/query")
+    arguments = [
+        "--enable-ir", "--dataset", str(paths / "query.jsonl"),
+        "--corpus-dir", str(corpus_dir if native else Path("/corpus")),
+        "--output-root", str(paths / "official"),
+        "--agent-dir", str(folder / "home" / "pi-agent") if native else "/tmp/pi-agent",
         "--max-concurrency", "1",
     ]
     for key in ("provider", "model", "tools", "max_turns", "runtime_context_level",
                 "pi_thinking_level", "node_max_old_space_size_mb", "corpus_hint"):
-        command.extend(["--" + key.replace("_", "-"), str(config[key])])
+        arguments.extend(["--" + key.replace("_", "-"), str(config[key])])
+    if native:
+        arguments.extend(["--package-dir", str(native.pi / "packages" / "coding-agent")])
+        command = native.command(folder, corpus_dir, [native.python, native.dci / OFFICIAL_RUNNER, *arguments])
+    else:
+        command = [
+            "docker", "run", "--rm", "--init", "--pull", "never", "--name", name,
+            "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--user", f"{os.getuid()}:{os.getgid()}", "--env", "OPENAI_API_KEY",
+            "--mount", f"type=bind,source={corpus_dir},target=/corpus,readonly",
+            "--mount", f"type=bind,source={folder},target=/run/query",
+            image_id, "uv", "run", "python", str(OFFICIAL_RUNNER), *arguments,
+        ]
     start = time.monotonic()
     returncode = None
     with (folder / "stdout.log").open("wb") as stdout, (folder / "stderr.log").open("wb") as stderr:
         try:
-            returncode = subprocess.run(command, stdout=stdout, stderr=stderr,
-                                        timeout=config["timeout_seconds"], check=False).returncode
+            options = {"stdout": stdout, "stderr": stderr, "timeout": config["timeout_seconds"]}
+            if native:
+                returncode = run_native(command, cwd=native.dci, env=native.environment(folder), **options)
+            else:
+                returncode = subprocess.run(command, check=False, **options).returncode
             status = "completed" if returncode == 0 else "launcher_error"
         except subprocess.TimeoutExpired:
-            subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False, timeout=30)
+            if not native:
+                subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False, timeout=30)
             status = "timeout"
     official_path = folder / "official" / query_id / "result.json"
     result = json.loads(official_path.read_text()) if official_path.is_file() else {}
@@ -147,12 +167,12 @@ def run_query(work, query, corpus_dir, image_id, config):
     return record
 
 
-def score_run(output, records, corpus_ids, gold, metadata, limit):
+def score_run(output, records, corpus_ids, gold, metadata, limit, corpus_dir=None):
     per_query, ranked = [], []
     groups = defaultdict(list)
     for record in records:
         qid = record["query_id"]
-        ranking = parse_ranking(record["final_text"], corpus_ids, limit)
+        ranking = parse_ranking(record["final_text"], corpus_ids, limit, corpus_dir)
         meta = metadata[qid]
         metrics = metrics_for_ranking(ranking, gold[qid])
         row = {
@@ -186,13 +206,21 @@ def score_run(output, records, corpus_ids, gold, metadata, limit):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=ROOT / "experiment_zhquest_v3_dci.json")
+    parser.add_argument("--backend", choices=("macos", "docker"),
+                        default="macos" if sys.platform == "darwin" else "docker")
     parser.add_argument("--image", default="zhquest-dci:fixed")
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--per-template", type=int)
-    parser.add_argument("--prepare-only", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--prepare-only", action="store_true")
+    mode.add_argument("--verify-sandbox", action="store_true", help="Check native filesystem isolation for each selected query")
     args = parser.parse_args()
     if args.per_template is not None and args.per_template < 1:
         parser.error("--per-template must be positive")
+    if args.verify_sandbox and args.backend != "macos":
+        parser.error("--verify-sandbox is for the macOS backend")
+    if args.backend == "macos" and not args.prepare_only:
+        check_macos()
     config = json.loads(args.config.read_text())
     base = json.loads((ROOT / config["dataset_config"]).read_text())
     corpus, canonical, gold, metadata, dataset = prepare_dataset(base)
@@ -200,23 +228,53 @@ def main():
     archive_sha = dataset["archive_sha256"]
     corpus_dir = export_corpus(ROOT / ".cache" / "dci" / "corpus", corpus, archive_sha)
     suffix = f"-smoke-{args.per_template}-per-template" if args.per_template is not None else ""
-    output = (args.output_dir or ROOT / "results" / f"zhquest-v3-dci-v1{suffix}").resolve()
+    implementation = "-macos" if args.backend == "macos" else ""
+    output = (args.output_dir or ROOT / "results" / f"zhquest-v3-dci{implementation}-v1{suffix}").resolve()
     output.mkdir(parents=True, exist_ok=True)
     with (output / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        save_manifest(output / "config.json", {
+        manifest = {
             "settings": config, "dataset_archive_sha256": archive_sha, "sample_seed": base["seed"],
             "query_ids": [query["id"] for query in queries], "adapter_sha256": file_sha(Path(__file__)),
-        })
+        }
+        if args.backend == "macos":
+            manifest["macos_adapter_sha256"] = file_sha(Path(__file__).with_name("dci_macos.py"))
+        save_manifest(output / "config.json", manifest)
         print(f"Prepared {len(corpus)} files and {len(queries)} selected queries in {output}", flush=True)
         if args.prepare_only:
             return
-        image_id = docker_image(config, args.image)
-        save_manifest(output / "image.json", {"id": image_id})
+        qrels = ROOT / base["data_dir"] / "qrels" / "test.parquet"
+        archive = ROOT / base["dataset_zip"]
+        if args.verify_sandbox:
+            try:
+                verification_runtime = MacOSRuntime.load(config)
+            except RuntimeError as exc:
+                print(f"Checking the filesystem policy before native setup: {exc}", flush=True)
+                verification_runtime = None
+            with tempfile.TemporaryDirectory(dir=output) as verification:
+                for index, query in enumerate(queries):
+                    scratch = Path(verification) / digest(query["id"])
+                    scratch.mkdir()
+                    doc = corpus_dir / f"{corpus[index % len(corpus)]['id']}.txt"
+                    verify_sandbox(scratch, corpus_dir, doc, qrels, archive, verification_runtime)
+            print(f"Verified macOS sandbox for {len(queries)} queries", flush=True)
+            return
+        require_api_key()
+        native, image_id = None, None
+        if args.backend == "macos":
+            native = MacOSRuntime.load(config)
+            with tempfile.TemporaryDirectory(dir=output) as verification:
+                doc = corpus_dir / f"{corpus[0]['id']}.txt"
+                verify_sandbox(Path(verification), corpus_dir, doc, qrels, archive, native)
+            save_manifest(output / "native.json", native.manifest())
+        else:
+            image_id = docker_image(config, args.image)
+            save_manifest(output / "image.json", {"id": image_id})
         work = output / "runs"
         with ThreadPoolExecutor(max_workers=config["max_concurrency"]) as pool:
-            records = list(pool.map(lambda query: run_query(work, query, corpus_dir, image_id, config), queries))
-        score_run(output, records, {doc["id"] for doc in corpus}, gold, metadata, config["max_ranked_documents"])
+            records = list(pool.map(lambda query: run_query(work, query, corpus_dir, image_id, config, native), queries))
+        score_run(output, records, {doc["id"] for doc in corpus}, gold, metadata,
+                  config["max_ranked_documents"], corpus_dir if native else None)
         counts = Counter(row["status"] for row in records)
         print(f"DCI query statuses: {dict(counts)}", flush=True)
         if counts["agent_error"] or counts["launcher_error"]:
