@@ -26,6 +26,7 @@
 !/test_booldecomposed_zhquest_v3.py
 !/run_rerank.py
 !/rerank_models.py
+!/logic_rerankers.py
 !/requirements-extended.txt
 !/test_extended_retrieval.py
 !/run_search_r1.py

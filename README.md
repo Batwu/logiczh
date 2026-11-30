@@ -9,9 +9,9 @@ ZhQuest v3 的复现实验覆盖中文电影和图书检索，使用固定的 21
 | BoolDecomposed | [run_booldecomposed_zhquest_v3.py](run_booldecomposed_zhquest_v3.py) | BGE-large 与 BGE-M3 Dense 已完成全量。 |
 | Search-R1 | [run_search_r1.py](run_search_r1.py) | 已接入官方 checkpoint 和 ZhQuest 检索后端。有 BF16 和 FP16 运行入口，模型运行结果待核实。 |
 | DCI-Agent-Lite | [run_dci.py](run_dci.py) | 已接入 macOS 和 Docker。302.AI 小样本的 24 条查询均未产出排名。 |
-| 共享候选重排 | [run_rerank.py](run_rerank.py) | 已实现 BGE 和 Qwen3，已核对 BM25 Top-50 候选池和原始顺序的基准输出。 |
+| 共享候选重排 | [run_rerank.py](run_rerank.py) | 已实现 BGE、Qwen3、NS-IR 和 OrLog，已核对 BM25 Top-50 候选池和原始顺序的基准输出。 |
 
-ITLR 和 BoolDecomposed 使用标注中的查询分解。Base 全量排名可用 [summarize_zhquest_v3_base.py](summarize_zhquest_v3_base.py) 复算并汇总。冻结数据包需单独取得，模型权重下载到缓存，运行结果写入 `results/`。
+ITLR 和 BoolDecomposed 使用标注中的查询分解。NS-IR 和 OrLog 使用中文模型和提示词适配。Base 全量排名可用 [summarize_zhquest_v3_base.py](summarize_zhquest_v3_base.py) 复算并汇总。冻结数据包需单独取得，模型权重下载到缓存，运行结果写入 `results/`。
 
 ## 运行测试
 

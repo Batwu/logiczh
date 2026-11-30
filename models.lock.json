@@ -51,5 +51,13 @@
   "qwen3-reranker-4b": {
     "model_id": "Qwen/Qwen3-Reranker-4B",
     "revision": "22e683669bc0f0bd69640a1354a6d0aebcfeede5"
+  },
+  "qwen2.5-instruct-32b": {
+    "model_id": "Qwen/Qwen2.5-32B-Instruct",
+    "revision": "5ede1c97bbab6ce5cda5812749b4c0bdf79b18dd"
+  },
+  "qwen2.5-instruct-7b": {
+    "model_id": "Qwen/Qwen2.5-7B-Instruct",
+    "revision": "a09a35458c702b33eeacc393d103063234e8bc28"
   }
 }

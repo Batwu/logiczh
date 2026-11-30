@@ -209,7 +209,7 @@ Outputs are written under `results/zhquest-v3-booldecomposed-annotated-v1/`. Can
 
 ## Shared candidate reranking
 
-Use any completed Base system listed in the configured `systems`. The runner looks for rankings in the extended and original Base output directories. For exported runs on another machine, supply one or more `--base-dir` directories containing `dataset.json` and the per-system result folders.
+Install `requirements-extended.txt` to use the logical rerankers. Use any completed Base system listed in the configured `systems`. The runner looks for rankings in the extended and original Base output directories. For exported runs on another machine, supply one or more `--base-dir` directories containing `dataset.json` and the per-system result folders.
 
 ```bash
 # Freeze the same 24-query Top-20 pool for all methods, without loading weights.
@@ -218,8 +218,12 @@ python run_rerank.py --base-systems bm25 bge-large --top-k 20 --per-template 2 -
 # Rerank the same pools with both general-purpose models.
 python run_rerank.py --base-systems bm25 bge-large --top-k 20 --per-template 2 --device cuda \
   --methods bge-reranker-v2-m3 qwen3-reranker-4b
+
+# Add the logical methods using exactly the same candidates.
+python run_rerank.py --base-systems bm25 bge-large --top-k 20 --per-template 2 \
+  --device cuda:0 --parser-device cuda:1 --methods nsir orlog
 ```
 
-Each Base and K combination freezes query IDs, corpus IDs, original order, source ranking hash, and dataset fingerprint in `candidates.json`. All selected methods rerank those exact candidates. Ties preserve Base order. `--methods base` scores the unmodified candidate order without inference. Omit `--per-template` for full evaluation and use the same `--top-k` across methods in each comparison. Each method writes per-query checkpoints, original candidate coverage, rankings, and nDCG@10, Recall@10 and MRR@10. The comparison CSV includes all completed methods sharing the frozen pool, including methods run in separate invocations. Use a separate `--output-dir` when changing a method's inference settings.
+Each Base and K combination freezes query IDs, corpus IDs, original order, source ranking hash, and dataset fingerprint in `candidates.json`. All selected methods rerank those exact candidates. Ties preserve Base order. `--methods base` scores the unmodified candidate order without inference. Omit `--per-template` for full evaluation and use the same `--top-k` across methods in each comparison. Each method writes per-query checkpoints, original candidate coverage, rankings, and nDCG@10, Recall@10 and MRR@10. The comparison CSV includes all completed methods sharing the frozen pool, including methods run in separate invocations. Use a separate `--output-dir` when changing a method's inference settings. Full Qwen 32B weights require a high-memory device and substantially more disk; `--parser-device` can place the parser separately from the predicate model.
 
-The general-purpose baselines use BGE's pair classifier and the Qwen3 reranker's yes/no scoring template with a Chinese task instruction. Both use an 8,192-token input limit per pair.
+The general-purpose baselines use BGE's pair classifier and the Qwen3 reranker's yes/no scoring template with a Chinese task instruction. Both use an 8,192-token input limit per pair. The logical adapters keep the respective core scoring procedures and use pinned Chinese models and local Chinese prompts. [NS-IR](https://github.com/xgl-git/NS-IR-main) uses Qwen2.5-32B FOL generation, BGE-large-zh token representations, exact transport, connective attention and the sum of LA and CC cosine scores. The adapter aligns connective signs to actual tokenizer offsets and uses explicit CLS vector shapes. [OrLog](https://github.com/informagi/OrLog) uses Qwen2.5-32B query parsing, Qwen2.5-7B binary predicate logits with candidate text, and ProbLog inference. Invalid OrLog parses and empty NS-IR translations fall back to the frozen Base order and are counted. These are Chinese adaptations with model and prompt substitutions.

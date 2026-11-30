@@ -1,3 +1,4 @@
+import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,6 +8,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
+from logic_rerankers import nsir_vectors, parse_orlog, problog_score
 from m3_retrieval import colbert_block, document_representations, open_score_checkpoint, sparse_matrix
 from run_experiment import atomic_json, load_config, pool_embeddings
 from run_rerank import load_candidates
@@ -79,3 +81,29 @@ class ExtendedRetrievalTests(unittest.TestCase):
             pq.write_table(pa.table(data), path)
             with self.assertRaisesRegex(ValueError, "Invalid Top-2 pool"):
                 load_candidates(path, ["q"], {"d1", "d2"}, 2)
+
+    @unittest.skipUnless(importlib.util.find_spec("problog"), "ProbLog optional dependency")
+    def test_orlog_negation_with_repeated_predicate(self):
+        predicates, rules = parse_orlog('{"predicates":{"p1":"甲","p2":"乙"},"expression":"p1 and not (p1 and p2)"}')
+        self.assertEqual(list(predicates), ["p1", "p2"])
+        self.assertAlmostEqual(problog_score(rules, {"p1": 0.6, "p2": 0.25}), 0.45)
+        self.assertAlmostEqual(problog_score(rules, {"p1": 1.0, "p2": 0.0}), 1.0)
+        with self.assertRaises(ValueError):
+            parse_orlog('{"predicates":{"p1":"甲"},"expression":"p1()"}')
+
+    @unittest.skipUnless(importlib.util.find_spec("ot"), "POT optional dependency")
+    def test_nsir_scores_match_explicit_connective_attention(self):
+        import ot
+        from torch.nn.functional import normalize
+
+        text = torch.tensor([[1., 0.], [0., 1.]])
+        fol = torch.tensor([[0., 1.], [1., 0.]])
+        cost = np.array([[1., 0.], [0., 1.]])
+        transport = torch.as_tensor(ot.emd([0.5, 0.5], [0.5, 0.5], cost), dtype=torch.float32)
+        flags = torch.tensor([0., -1.])
+        weights = flags.expand_as(transport).masked_fill(transport > 0, 0)
+        adjusted = text[:, None, :] + weights[:, :, None] * fol[None, :, :]
+        attention = torch.einsum("nd,mnd->nm", fol, adjusted).softmax(dim=1)
+        explicit = torch.einsum("nm,mnd->nd", attention, adjusted).mean(dim=0)
+        _, actual = nsir_vectors(text, fol, flags)
+        torch.testing.assert_close(actual, normalize(explicit, dim=0))

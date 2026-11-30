@@ -18,7 +18,7 @@ from run_experiment import (
 from run_search_r1 import select_queries
 
 
-METHODS = tuple(LENGTHS)
+METHODS = (*LENGTHS, "nsir", "orlog")
 
 
 def freeze_json(path, content):
@@ -116,6 +116,7 @@ def main():
     parser.add_argument("--per-template", type=int)
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--device", default="auto")
+    parser.add_argument("--parser-device", help="Optional separate device for the Qwen 32B FOL/query parser")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--prepare-only", action="store_true", help="Freeze candidates without model inference")
     parser.add_argument("--output-dir", type=Path, default=Path("results/zhquest-v3-rerank-v1"))
@@ -132,6 +133,7 @@ def main():
     ids = [row["id"] for row in queries]
     outputs = {}
     device = choose_device(args.device)
+    parser_device = choose_device(args.parser_device) if args.parser_device else device
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     for system in dict.fromkeys(args.base_systems):
         source = ranking_source(system, directories, dataset["archive_sha256"])
@@ -147,9 +149,18 @@ def main():
         logging.info("%s: froze %d Top-%d candidate lists in %s", system, len(ids), args.top_k, folder)
     if args.prepare_only:
         return
-    code = {name: file_sha(ROOT / name) for name in ("run_rerank.py", "rerank_models.py")}
+    score_cache = ROOT / ".cache" / "zhquest-rerank-generation" / parser_device.replace(":", "-")
+    score_cache.mkdir(parents=True, exist_ok=True)
+    code = {name: file_sha(ROOT / name) for name in ("run_rerank.py", "rerank_models.py", "logic_rerankers.py")}
     for method in dict.fromkeys(("base", *args.methods)):
-        scorer = None if method == "base" else PointwiseReranker(method, device, args.offline, args.batch_size)
+        if method == "nsir":
+            from logic_rerankers import NSIR
+            scorer = NSIR(device, args.offline, score_cache, parser_device)
+        elif method == "orlog":
+            from logic_rerankers import OrLog
+            scorer = OrLog(device, args.offline, args.batch_size, score_cache, parser_device)
+        else:
+            scorer = None if method == "base" else PointwiseReranker(method, device, args.offline, args.batch_size)
         runtime = {"device": device, "batch_size": args.batch_size} if scorer is not None else {}
         for folder, pool, settings in outputs.values():
             run_method(method, scorer, folder / method, pool, queries, corpus, gold, metadata,
