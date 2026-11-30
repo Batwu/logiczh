@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Audit completed ZhQuest v3 Base rankings and publish one comparison."""
+
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+import pyarrow.parquet as pq
+
+from run_experiment import (
+    DEFAULT_CONFIG, METRICS, ROOT, atomic_json, digest, evaluate,
+    load_config, prepare_dataset, write_csv,
+)
+
+
+EXTENDED_CONFIG = "experiment_zhquest_v3_extended.json"
+OUTPUT = ROOT / "results/zhquest-v3-base-unified-v1"
+DATASET_FIELDS = ("archive_sha256", "corpus_count", "query_count", "qrel_count")
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def verify_source(source, reference, dataset):
+    recorded = read_json(source / "dataset.json")
+    for key in DATASET_FIELDS:
+        if recorded.get(key) != dataset[key]:
+            raise ValueError(f"{source}: dataset {key} mismatch")
+    if recorded.get("manifest") != dataset["manifest"]:
+        raise ValueError(f"{source}: dataset manifest mismatch")
+    config = read_json(source / "config.json")
+    for key in ("top_k", "document_format", "encoding_version"):
+        if config.get(key) != reference[key]:
+            raise ValueError(f"{source}: incompatible {key}")
+    return config
+
+
+def checked_ranks(path, query_ids, doc_ids, k):
+    queries = {qid: i for i, qid in enumerate(query_ids)}
+    documents = {did: i for i, did in enumerate(doc_ids)}
+    seen = set()
+    ranks = np.empty((len(query_ids), k), dtype=np.int32)
+    parquet = pq.ParquetFile(path)
+    if parquet.metadata.num_rows != ranks.size:
+        raise ValueError(f"{path}: incorrect ranking row count")
+    expected_ranks = list(range(1, k + 1))
+    for group in range(parquet.num_row_groups):
+        table = parquet.read_row_group(group, columns=["query_id", "corpus_id", "rank", "score"])
+        qids, docs, positions, scores = (column.to_pylist() for column in table.columns)
+        for start in range(0, len(qids), k):
+            end = start + k
+            qid = qids[start]
+            ranked_docs = docs[start:end]
+            values = scores[start:end]
+            if (qid not in queries or qid in seen or any(x != qid for x in qids[start:end])
+                    or positions[start:end] != expected_ranks or len(set(ranked_docs)) != k
+                    or any(did not in documents for did in ranked_docs)
+                    or any(v is None or not math.isfinite(v) for v in values)
+                    or any(a < b for a, b in zip(values, values[1:]))):
+                raise ValueError(f"{path}: invalid ranking for {qid}")
+            ranks[queries[qid]] = [documents[did] for did in ranked_docs]
+            seen.add(qid)
+    if seen != queries.keys():
+        raise ValueError(f"{path}: query coverage mismatch")
+    return ranks
+
+
+def verify_metrics(path, recorded, recomputed):
+    groups = {row["group"]: row for row in recorded}
+    if len(groups) != len(recorded) or set(groups) != {row["group"] for row in recomputed}:
+        raise ValueError(f"{path}: invalid metric groups")
+    for row in recomputed:
+        old = groups[row["group"]]
+        if old["query_count"] != row["query_count"]:
+            raise ValueError(f"{path}: query count mismatch for {row['group']}")
+        for key in METRICS:
+            value = old.get(key)
+            if not isinstance(value, (int, float)) or not math.isclose(value, row[key], abs_tol=1e-10, rel_tol=0):
+                raise ValueError(f"{path}: {key} mismatch for {row['group']}")
+
+
+def summarize(output=OUTPUT):
+    original, extended = map(load_config, (DEFAULT_CONFIG, EXTENDED_CONFIG))
+    corpus, queries, gold, metadata, dataset = prepare_dataset(original)
+    doc_ids = [row["id"] for row in corpus]
+    query_ids = [row["id"] for row in queries]
+    k = original["top_k"]
+    completed = {}
+    for expected in (original, extended):
+        source = ROOT / expected["output_dir"]
+        systems = [name for name in expected["systems"] if (source / name / "metrics.json").is_file()]
+        if not systems:
+            continue
+        config = verify_source(source, original, dataset)
+        for name in systems:
+            path = source / name / "metrics.json"
+            result = read_json(path)
+            if (result.get("system") != name or name not in config["systems"]
+                    or config["models"].get(name) != extended["models"].get(name)
+                    or (name == "bm25" and config["bm25"] != original["bm25"])):
+                raise ValueError(f"{path}: Base configuration mismatch")
+            ranks = checked_ranks(path.with_name("ranking.parquet"), query_ids, doc_ids, k)
+            _, summary = evaluate(ranks, doc_ids, queries, gold, metadata)
+            verify_metrics(path, result["summary"], summary)
+            details = result["details"]
+            model = details.get("model", {})
+            previous = completed.get(name)
+            provenance = (previous["validated_sources"] if previous else []) + [{
+                "experiment": expected["experiment_id"],
+                "metrics": str(path.relative_to(ROOT)),
+                "source_sha256": result["source_sha256"],
+                "model_revision": model.get("revision"),
+            }]
+            completed[name] = {"summary": summary, "experiment": expected["experiment_id"],
+                               "model_id": model.get("model_id", name), "revision": model.get("revision", ""),
+                               "input_limit": details.get("max_length") or "全文", "validated_sources": provenance}
+            print(f"{name}: verified {len(query_ids)} queries × Top-{k} ({source.name})", flush=True)
+    if not completed:
+        raise ValueError("No completed Base results found")
+
+    pending = [name for name in extended["systems"] if name not in completed]
+    rows = []
+    for name in extended["systems"]:
+        if name not in completed:
+            continue
+        record = completed[name]
+        rows.extend({"system": name, "experiment": record["experiment"], "model_id": record["model_id"],
+                     "revision": record["revision"], "input_limit": record["input_limit"], **row}
+                    for row in record["summary"])
+    headings = ["nDCG@10", "Recall@10", "Recall@100", "Recall@1000", "MRR@10", "MAP@100"]
+    lines = ["# ZhQuest v3 Base 统一对比", "",
+             f"同一冻结语料（{len(doc_ids):,} 篇）、主查询（{len(query_ids):,} 条）、候选 qrels（{dataset['qrel_count']:,} 条）。",
+             f"从 Top-{k:,} 排名复算六项指标并核对所有分组。未标注项在指标计算中按 0 处理。", "",
+             "| 方法 | 输入上限 | " + " | ".join(headings) + " |",
+             "|---|---|" + "---:|" * len(headings)]
+    for row in rows:
+        if row["group"] == "overall":
+            lines.append(f"| {row['system']} | {row['input_limit']} | "
+                         + " | ".join(f"{row[key]:.4f}" for key in METRICS) + " |")
+    lines += ["", "尚无全量结果：" + ("、".join(pending) if pending else "无"), "",
+              "同一系统若在两个目录均有经核验的结果，表中采用扩展目录版本。"
+              "分组指标及所用来源见 comparison.csv，全部已核验来源见 audit.json。", ""]
+    output.mkdir(parents=True, exist_ok=True)
+    write_csv(output / "comparison.csv", rows)
+    (output / "RESULTS.md").write_text("\n".join(lines), encoding="utf-8")
+    atomic_json(output / "audit.json", {**{key: dataset[key] for key in DATASET_FIELDS},
+                                        "query_ids_sha256": digest(query_ids), "top_k": k,
+                                        "metrics": list(METRICS), "pending": pending, "completed": completed})
+    print(f"Published {len(completed)} completed Base systems to {output}", flush=True)
+
+
+if __name__ == "__main__":
+    summarize()

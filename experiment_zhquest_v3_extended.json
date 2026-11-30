@@ -1,0 +1,34 @@
+{
+  "extends": "experiment_zhquest_v3.json",
+  "experiment_id": "zhquest-v3-base-extended-v1",
+  "output_dir": "results/zhquest-v3-base-extended-v1",
+  "systems": ["bge-m3-sparse", "bge-m3-dense", "bge-m3-colbert", "bge-base", "m-e5-large-instruct", "gte-qwen2-1.5b"],
+  "models": {
+    "bge-m3-sparse": {
+      "model_id": "BAAI/bge-m3", "lock_key": "bge-m3", "m3_mode": "sparse",
+      "max_length": 8192, "batch_size": 8, "extra_files": ["pytorch_model.bin", "sparse_linear.pt", "colbert_linear.pt"]
+    },
+    "bge-m3-dense": {
+      "model_id": "BAAI/bge-m3", "lock_key": "bge-m3", "m3_mode": "dense",
+      "max_length": 8192, "batch_size": 8, "extra_files": ["pytorch_model.bin", "sparse_linear.pt", "colbert_linear.pt"]
+    },
+    "bge-m3-colbert": {
+      "model_id": "BAAI/bge-m3", "lock_key": "bge-m3", "m3_mode": "colbert",
+      "max_length": 8192, "batch_size": 8, "extra_files": ["pytorch_model.bin", "sparse_linear.pt", "colbert_linear.pt"]
+    },
+    "bge-base": {
+      "model_id": "BAAI/bge-base-zh-v1.5", "pooling": "cls", "dimension": 768, "batch_size": 16,
+      "extra_files": ["pytorch_model.bin"],
+      "query_prefix": "为这个句子生成表示以用于检索相关文章："
+    },
+    "m-e5-large-instruct": {
+      "model_id": "intfloat/multilingual-e5-large-instruct", "pooling": "mean", "dimension": 1024, "batch_size": 8,
+      "query_prefix": "Instruct: 检索满足中文查询中各项条件的电影或图书条目。\nQuery: "
+    },
+    "gte-qwen2-1.5b": {
+      "model_id": "Alibaba-NLP/gte-Qwen2-1.5B-instruct", "pooling": "last_token", "dimension": 1536,
+      "batch_size": 2, "max_length": 8192, "trust_remote_code": true, "extra_files": ["*.py", "vocab.json"],
+      "query_prefix": "Instruct: 检索满足中文查询中各项条件的电影或图书条目。\nQuery: "
+    }
+  }
+}

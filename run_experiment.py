@@ -214,6 +214,7 @@ def bm25_rank(documents, query_texts, config, output):
 def resolve_model(system, spec, offline=False):
     from huggingface_hub import HfApi, snapshot_download
 
+    system = spec.get("lock_key", system)
     lock_path = ROOT / "models.lock.json"
     lock = json.loads(lock_path.read_text()) if lock_path.is_file() else {}
     if system not in lock:
@@ -227,7 +228,8 @@ def resolve_model(system, spec, offline=False):
         raise ValueError("Invalid model revision lock")
     path = snapshot_download(
         spec["model_id"], revision=entry["revision"], local_files_only=offline,
-        allow_patterns=["*.json", "*.safetensors", "tokenizer*", "vocab.txt", "merges.txt", "*.model"],
+        allow_patterns=["*.json", "*.safetensors", "tokenizer*", "vocab.txt", "merges.txt", "*.model",
+                        *spec.get("extra_files", [])],
         max_workers=2,
     )
     return path, entry
@@ -250,6 +252,9 @@ def pool_embeddings(hidden, attention_mask, pooling):
     import torch
     if pooling == "cls":
         return hidden[:, 0]
+    if pooling == "mean":
+        mask = attention_mask.bool().unsqueeze(-1)
+        return hidden.float().masked_fill(~mask, 0).sum(dim=1) / mask.sum(dim=1).clamp_min(1)
     # Correct for both left and right padding, including mixed sequence lengths.
     positions = torch.arange(attention_mask.shape[1], device=hidden.device).expand_as(attention_mask)
     last = positions.masked_fill(attention_mask == 0, -1).max(dim=1).values
@@ -294,6 +299,7 @@ def encode_texts(texts, tokenizer, model, spec, config, device, folder, kind, si
     tokenization_seconds = time.perf_counter() - started
     dimension = spec["dimension"]
     batch_size = spec["batch_size"]
+    stats["initial_batch_size"] = batch_size
     # Sorting by length reduces padding; stable global order also supports resuming.
     order = sorted(range(len(ids)), key=lambda i: (len(ids[i]), i))
     path = folder / f"{kind}.npy"
@@ -363,7 +369,8 @@ def encode_texts(texts, tokenizer, model, spec, config, device, folder, kind, si
     return vectors, stats
 
 
-def dense_rank(documents, query_texts, system, config, output, device_arg, offline=False, benchmark_size=0):
+def dense_rank(documents, query_texts, system, config, output, device_arg, offline=False, benchmark_size=0,
+               *, runtime_batch_size=None):
     import torch
     from transformers import AutoModel, AutoTokenizer
 
@@ -374,18 +381,27 @@ def dense_rank(documents, query_texts, system, config, output, device_arg, offli
     dtype = torch.float32 if device == "cpu" else torch.float16
     torch.manual_seed(config["seed"])
     torch.set_num_threads(config["torch_threads"])
-    tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True, padding_side="left" if spec["pooling"] == "last_token" else "right")
-    model = AutoModel.from_pretrained(model_path, local_files_only=True, torch_dtype=dtype, attn_implementation="sdpa").to(device).eval()
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_path, local_files_only=True, trust_remote_code=spec.get("trust_remote_code", False),
+        padding_side="left" if spec["pooling"] == "last_token" else "right",
+    )
+    model = AutoModel.from_pretrained(
+        model_path, local_files_only=True, torch_dtype=dtype,
+        trust_remote_code=spec.get("trust_remote_code", False),
+        **({} if spec.get("trust_remote_code") else {"attn_implementation": "sdpa"}),
+    ).to(device).eval()
     model.config.use_cache = False
     folder = output / system / "embeddings"
     folder.mkdir(parents=True, exist_ok=True)
     signature = digest({"config": config, "revision": lock["revision"], "device": device, "dtype": str(dtype), "documents": digest(documents), "queries": digest(query_texts)})
+    # Batch boundaries can change without changing the length-sorted resume order.
+    encoding_spec = spec if runtime_batch_size is None else {**spec, "batch_size": runtime_batch_size}
     if benchmark_size:
-        _, stats = encode_texts(documents, tokenizer, model, spec, config, device, folder, "benchmark", signature, benchmark_size)
+        _, stats = encode_texts(documents, tokenizer, model, encoding_spec, config, device, folder, "benchmark", signature, benchmark_size)
         return None, None, {"model": lock, "device": device, "dtype": str(dtype), "benchmark": stats}
-    docs, doc_stats = encode_texts(documents, tokenizer, model, spec, config, device, folder, "documents", signature)
+    docs, doc_stats = encode_texts(documents, tokenizer, model, encoding_spec, config, device, folder, "documents", signature)
     prompted = [spec["query_prefix"] + text for text in query_texts]
-    qvecs, query_stats = encode_texts(prompted, tokenizer, model, spec, config, device, folder, "queries", signature)
+    qvecs, query_stats = encode_texts(prompted, tokenizer, model, encoding_spec, config, device, folder, "queries", signature)
     # No approximate index: score against every corpus document in small blocks.
     started = time.perf_counter()
     ranks, values = exact_dense_search(docs, qvecs, config["top_k"], config["query_block_size"])
@@ -502,6 +518,16 @@ def environment():
     return result
 
 
+def load_config(path):
+    config = json.loads((ROOT / path).read_text())
+    parent = config.pop("extends", None)
+    if parent is None:
+        return config
+    base = load_config(parent)
+    return {**base, **config, "systems": base["systems"] + config["systems"],
+            "models": {**base["models"], **config["models"]}}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=DEFAULT_CONFIG)
@@ -511,13 +537,30 @@ def main():
     parser.add_argument("--download-only", action="store_true")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--benchmark", type=int, default=0, help="Sample this many document lengths; do not produce evaluation results")
+    parser.add_argument("--m3-smoke-per-template", type=int, help="Score the full corpus for a shared BGE-M3 query sample")
+    parser.add_argument("--m3-max-new-shards", type=int, help="Pause after this many newly scored document shards")
+    parser.add_argument("--runtime-batch-size", type=int,
+                        help="Override the initial dense encoding batch size without changing the config or checkpoint signature")
     args = parser.parse_args()
-    config = json.loads((ROOT / args.config).read_text())
+    dense_options = {}
+    if args.runtime_batch_size is not None:
+        if args.runtime_batch_size < 1:
+            parser.error("--runtime-batch-size must be at least 1")
+        dense_options["runtime_batch_size"] = args.runtime_batch_size
+    config = load_config(args.config)
     systems = args.systems or config["systems"]
     unknown = set(systems) - set(config["systems"])
     if unknown:
         parser.error(f"Systems absent from {args.config}: {', '.join(sorted(unknown))}")
-    output = ROOT / config["output_dir"]
+    m3_systems = [s for s in systems if config["models"].get(s, {}).get("m3_mode")]
+    if args.m3_smoke_per_template is not None or args.m3_max_new_shards is not None:
+        if (not m3_systems or len(m3_systems) != len(systems) or args.benchmark or args.prepare_only
+                or args.download_only or any(n is not None and n < 1
+                                            for n in (args.m3_smoke_per_template, args.m3_max_new_shards))):
+            parser.error("M3 retrieval sampling and shard limits require positive values and only BGE-M3 systems")
+    full_output = ROOT / config["output_dir"]
+    output = (full_output / f"m3-smoke-{args.m3_smoke_per_template}-per-template"
+              if args.m3_smoke_per_template else full_output)
     output.mkdir(parents=True, exist_ok=True)
     (ROOT / ".cache").mkdir(exist_ok=True)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=[logging.StreamHandler(), logging.FileHandler(output / "experiment.log")])
@@ -539,19 +582,25 @@ def main():
     atomic_json(output / "environment.json", environment())
     if args.prepare_only:
         return
+    if args.m3_smoke_per_template:
+        from run_search_r1 import select_queries
+        queries = select_queries(queries, metadata, args.m3_smoke_per_template, config["seed"])
     doc_ids = [r["id"] for r in corpus]
     query_ids = [r["id"] for r in queries]
     # These are the only payloads passed to retrieval code.
     documents = [r["title"] + "\n" + r["text"] for r in corpus]
     query_texts = [r["text"] for r in queries]
     source_hash = file_sha(Path(__file__))
+    m3_hash = digest([source_hash, file_sha(ROOT / "m3_retrieval.py")]) if m3_systems else None
+    m3_results = None
     for system in systems:
         folder = output / system
         folder.mkdir(exist_ok=True)
         metrics_path = folder / "metrics.json"
+        implementation_hash = m3_hash if system in m3_systems else source_hash
         if metrics_path.is_file() and not args.benchmark:
             completed = json.loads(metrics_path.read_text())
-            if completed["source_sha256"] != source_hash:
+            if completed["source_sha256"] != implementation_hash:
                 raise ValueError(f"Source changed since completed run: {system}; use a new experiment output directory")
             LOG.info("Skipping completed system: %s", system)
             continue
@@ -561,8 +610,28 @@ def main():
             if args.benchmark:
                 continue
             ranks, scores, details = bm25_rank(documents, query_texts, config, output)
+        elif config["models"][system].get("m3_mode"):
+            from m3_retrieval import m3_rank_many
+            if args.benchmark:
+                result = m3_rank_many(documents, query_texts, [system], config, args.device,
+                                      args.offline, args.benchmark, **dense_options)
+                ranks, scores, details = result[system]
+            else:
+                if m3_results is None:
+                    modes = sorted(config["models"][name]["m3_mode"] for name in m3_systems)
+                    m3_results = m3_rank_many(
+                        documents, query_texts, m3_systems, config, args.device, args.offline,
+                        checkpoint=output / "m3-checkpoints" / "-".join(modes),
+                        document_cache=full_output / "m3-document-vectors",
+                        stop_after_shards=args.m3_max_new_shards, check_reference=True, **dense_options,
+                    )
+                    if not m3_results:
+                        LOG.info("BGE-M3 paused at the saved document checkpoint")
+                        return
+                ranks, scores, details = m3_results[system]
         else:
-            ranks, scores, details = dense_rank(documents, query_texts, system, config, output, args.device, args.offline, args.benchmark)
+            ranks, scores, details = dense_rank(documents, query_texts, system, config, output, args.device,
+                                                args.offline, args.benchmark, **dense_options)
         if args.benchmark:
             atomic_json(folder / "benchmark.json", {"system": system, "details": details, "created_at_utc": now()})
             continue
@@ -574,7 +643,14 @@ def main():
         write_csv(folder / "per_query.csv", per_query)
         write_csv(folder / "summary.csv", summary)
         export_ranking(folder / "ranking.parquet", ranks, scores, doc_ids, query_ids)
-        result = {"system": system, "completed_at_utc": now(), "source_sha256": source_hash,
+        if args.m3_smoke_per_template:
+            from summarize_zhquest_v3_base import checked_ranks
+            exported = folder / "ranking.parquet"
+            np.testing.assert_array_equal(checked_ranks(exported, query_ids, doc_ids, config["top_k"]), ranks)
+            saved_scores = pq.read_table(exported, columns=["score"])["score"].to_numpy()
+            np.testing.assert_array_equal(saved_scores.reshape(scores.shape), scores)
+            LOG.info("%s: verified exported Top-%d ranks and scores", system, config["top_k"])
+        result = {"system": system, "completed_at_utc": now(), "source_sha256": implementation_hash,
                   "elapsed_seconds": time.perf_counter() - started, "details": details, "summary": summary,
                   "limitations": ["Model-generated, incomplete, unaudited Gold", "Unjudged treated as zero for metric computation only", "Queries dependent on inferred FALSE reported separately", "Dense prefix truncation and full-text BM25 differ in input coverage"]}
         atomic_json(metrics_path, result)

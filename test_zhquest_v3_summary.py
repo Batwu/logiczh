@@ -1,0 +1,68 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+
+import summarize_zhquest_v3_base as report
+from run_experiment import evaluate, export_ranking
+
+
+class UnifiedBaseTests(unittest.TestCase):
+    def test_refresh_includes_new_results_and_rejects_incompatible_sources(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            output = root / "report"
+            dataset = {"archive_sha256": "test-sha", "manifest": {}, "corpus_count": 2,
+                       "query_count": 1, "qrel_count": 1}
+            queries = [{"id": "q"}]
+            corpus = [{"id": "d1"}, {"id": "d2"}]
+            gold = {"q": {"d1"}}
+            metadata = {"q": {"template_id": "Q1", "gold_depends_on_inferred_false": False}}
+            ranks = np.array([[0, 1]], dtype=np.int32)
+            _, summary = evaluate(ranks, ["d1", "d2"], queries, gold, metadata)
+            settings = {"top_k": 2, "document_format": "title\\ntext", "encoding_version": 2,
+                        "models": {"new": {"model_id": "new/model"}}, "bm25": {"k1": 1.2}}
+            original = {**settings, "output_dir": "legacy", "systems": ["bm25"], "experiment_id": "legacy"}
+            extended = {**settings, "output_dir": "extended", "systems": ["bm25", "new"], "experiment_id": "extended"}
+
+            def save_result(config, name):
+                source = root / config["output_dir"]
+                folder = source / name
+                folder.mkdir(parents=True)
+                (source / "config.json").write_text(json.dumps(config))
+                (source / "dataset.json").write_text(json.dumps(dataset))
+                result = {"system": name, "details": {}, "summary": summary, "source_sha256": "code"}
+                (folder / "metrics.json").write_text(json.dumps(result))
+                export_ranking(folder / "ranking.parquet", ranks, np.array([[1, 0]], dtype=np.float32),
+                               ["d1", "d2"], ["q"])
+
+            save_result(original, "bm25")
+            with (patch.object(report, "ROOT", root),
+                  patch.object(report, "load_config", side_effect=lambda name: original if name == report.DEFAULT_CONFIG else extended),
+                  patch.object(report, "prepare_dataset", return_value=(corpus, queries, gold, metadata, dataset))):
+                report.summarize(output)
+                self.assertEqual(report.read_json(output / "audit.json")["pending"], ["new"])
+                save_result(extended, "new")
+                report.summarize(output)
+                audit = report.read_json(output / "audit.json")
+                self.assertEqual(list(audit["completed"]), ["bm25", "new"])
+                self.assertEqual(audit["pending"], [])
+                bad = root / "extended" / "dataset.json"
+                bad.write_text(json.dumps({**dataset, "archive_sha256": "different"}))
+                with self.assertRaisesRegex(ValueError, "dataset archive_sha256 mismatch"):
+                    report.summarize(output)
+                self.assertEqual(report.read_json(output / "audit.json"), audit)
+
+    def test_rejects_unknown_queries_and_changed_metrics(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "ranking.parquet"
+            export_ranking(path, np.array([[0]], dtype=np.int32), np.array([[1]], dtype=np.float32),
+                           ["d"], ["wrong-query"])
+            with self.assertRaisesRegex(ValueError, "invalid ranking"):
+                report.checked_ranks(path, ["q"], ["d"], 1)
+        baseline = {"group": "overall", "query_count": 1, **dict.fromkeys(report.METRICS, 1.0)}
+        with self.assertRaisesRegex(ValueError, "ndcg_at_10 mismatch"):
+            report.verify_metrics("metrics.json", [{**baseline, "ndcg_at_10": 0}], [baseline])

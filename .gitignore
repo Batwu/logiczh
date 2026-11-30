@@ -16,3 +16,9 @@
 !/test_dci.py
 !/test_experiment.py
 !/test_search_r1.py
+!/experiment_zhquest_v3_extended.json
+!/m3_retrieval.py
+!/requirements-extended.txt
+!/summarize_zhquest_v3_base.py
+!/test_extended_retrieval.py
+!/test_zhquest_v3_summary.py

@@ -114,3 +114,42 @@ python run_dci.py --backend docker
 [The DCI configuration](experiment_zhquest_v3_dci.json) uses the official BRIGHT IR entry point, `gpt-5.4-nano`, high reasoning, level3, `read,bash`, and 300 turns. The host runs four queries concurrently with a 90-minute limit per query. The corpus hint describes the Chinese UTF-8 files and asks the model to satisfy all applicable query constraints. Completed runs and runs ending at a budget limit are reused when the same command is rerun. Launcher and agent errors are retried in a new attempt directory.
 
 The evaluator takes at most 20 distinct valid file paths from the final ranked list, maps them to QIDs and applies the shared nDCG@10, Recall@10 and MRR@10 functions. Queries with no valid final ranking contribute zero. Gold labels stay with the host evaluator. Native outputs use `results/zhquest-v3-dci-macos-v1/` and container outputs use `results/zhquest-v3-dci-v1/`. The 24-query run uses the suffix `-smoke-2-per-template`.
+
+## Extended Chinese Base
+
+`experiment_zhquest_v3_extended.json` extends the existing ZhQuest v3 configuration with six systems and uses its own result directory. Model revisions are recorded in `models.lock.json`. Install the optional dependencies in the experiment environment.
+
+```bash
+python -m pip install -r requirements-extended.txt
+python run_experiment.py --config experiment_zhquest_v3_extended.json --device cuda \
+  --systems bge-m3-sparse bge-m3-dense bge-m3-colbert bge-base m-e5-large-instruct gte-qwen2-1.5b
+```
+
+Add `--benchmark 8` for a short document-encoding check, or `--download-only` to populate the pinned model cache. FlagEmbedding supplies all three BGE-M3 heads with the same 8,192-token limit. Sparse uses lexical dot products, Dense uses normalized dot products, and ColBERT uses the official mean of per-query-token MaxSim scores. ColBERT scores the full collection in blocks and can take substantially longer than the other modes. BGE-base uses CLS pooling, multilingual E5 uses masked mean pooling, and GTE uses last-token pooling with the author's pinned non-causal model implementation.
+
+### BGE-M3 full-corpus smoke run and resume
+
+```bash
+# Score the first 128 documents, then pause at the committed checkpoint.
+python run_experiment.py --config experiment_zhquest_v3_extended.json --device mps \
+  --systems bge-m3-sparse bge-m3-dense bge-m3-colbert \
+  --m3-smoke-per-template 1 --m3-max-new-shards 1
+
+# Same sampled queries over the full corpus, resumed from that checkpoint.
+python run_experiment.py --config experiment_zhquest_v3_extended.json --device mps \
+  --systems bge-m3-sparse bge-m3-dense bge-m3-colbert --m3-smoke-per-template 1
+```
+
+The smoke run uses the same 12 canonical queries for all three modes. It scores all 21,514 documents, compares sampled scores with BGE-M3 reference scoring, and checks the exported Top-1,000 ranks and scores. Timings are available per mode in the smoke metrics. Scoring uses float32 and model encoding uses float16 on GPU. The checkpoint commits each 128-document shard after its scores have been flushed. Resume with the same mode set, weights, device, encoding batch size and code. Run one writer per document-cache and checkpoint directory.
+
+Start the full 3,222-query run manually after the smoke run exits. The full run reuses the model's document representations when the cache signature matches. If interrupted, rerun the same command to resume. The summary refresh runs after a successful exit.
+
+```bash
+.venv/bin/python run_experiment.py --config experiment_zhquest_v3_extended.json \
+  --systems bge-m3-sparse bge-m3-dense bge-m3-colbert --device mps --offline && \
+  .venv/bin/python summarize_zhquest_v3_base.py
+```
+
+## Unified Base results
+
+Run `python summarize_zhquest_v3_base.py` after Base jobs finish. It reads completed runs from both ZhQuest v3 Base directories and writes `results/zhquest-v3-base-unified-v1/{RESULTS.md,comparison.csv,audit.json}`. It checks the frozen archive and manifest, complete canonical query coverage, Top-1,000 rankings, and the six metrics and all groups recomputed from the rankings. Pending and benchmark-only systems are listed separately. When both directories have validated results for a system, the extended directory takes precedence and both sources are recorded.

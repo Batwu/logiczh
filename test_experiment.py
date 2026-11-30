@@ -4,11 +4,13 @@ import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
 
-from run_experiment import (ROOT, atomic_json, bm25_rank, exact_dense_search, metrics_for_ranking,
+from run_experiment import (ROOT, atomic_json, bm25_rank, dense_rank, exact_dense_search, metrics_for_ranking,
                             pool_embeddings, tokenize, tokenize_texts, top_indices)
 
 
@@ -75,6 +77,56 @@ class RetrievalTests(unittest.TestCase):
             path = Path(directory) / "config.json"
             atomic_json(path, {"text": "中文", "value": 1})
             self.assertEqual(json.loads(path.read_text()), {"text": "中文", "value": 1})
+
+    def test_dense_rank_resumes_old_checkpoint_with_smaller_runtime_batch(self):
+        from transformers import AutoModel, AutoTokenizer
+
+        system = "qwen3-4b"
+        spec = {"pooling": "last_token", "dimension": 2, "batch_size": 2, "query_prefix": ""}
+        config = {"models": {system: spec}, "seed": 42, "torch_threads": torch.get_num_threads(),
+                  "max_length": 16, "top_k": 2, "query_block_size": 1}
+        documents = ["longest", "a", "medium", "bb", "short"]
+        tokenizer = Mock(side_effect=lambda texts, **_: {"input_ids": [[len(t)] * len(t) for t in texts]})
+        def pad(encoded, **_):
+            inputs = torch.nn.utils.rnn.pad_sequence([torch.tensor(ids) for ids in encoded["input_ids"]],
+                                                     batch_first=True)
+            return {"input_ids": inputs, "attention_mask": inputs.ne(0).long()}
+        tokenizer.pad.side_effect = pad
+
+        def forward(input_ids, **_):
+            hidden = torch.stack((input_ids, torch.ones_like(input_ids)), dim=-1)
+            return SimpleNamespace(last_hidden_state=hidden.float())
+
+        model = Mock()
+        model.to.return_value = model
+        model.eval.return_value = model
+        model.side_effect = [forward(torch.tensor([[1, 0], [2, 2]])), RuntimeError("interrupted")]
+        with tempfile.TemporaryDirectory() as folder, \
+                patch("run_experiment.resolve_model", return_value=(Path(folder), {"revision": "frozen"})), \
+                patch.object(AutoTokenizer, "from_pretrained", return_value=tokenizer), \
+                patch.object(AutoModel, "from_pretrained", return_value=model):
+            output = Path(folder)
+            embeddings = output / system / "embeddings"
+            state_path = embeddings / "documents.state.json"
+            vector_path = embeddings / "documents.npy"
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                dense_rank(documents, ["query"], system, config, output, "cpu")
+            checkpoint = json.loads(state_path.read_text())
+            saved = np.load(vector_path)[[1, 3]]
+            self.assertEqual(checkpoint["completed"], 2)
+
+            model.reset_mock()
+            model.side_effect = forward
+            _, _, details = dense_rank(documents, ["query"], system, config, output, "cpu",
+                                       runtime_batch_size=1)
+            self.assertEqual(spec["batch_size"], 2)
+            self.assertEqual([call.kwargs["input_ids"].shape[0] for call in model.call_args_list], [1] * 4)
+            self.assertEqual(details["document_encoding"]["initial_batch_size"], 1)
+            self.assertEqual(details["query_encoding"]["initial_batch_size"], 1)
+            resumed = json.loads(state_path.read_text())
+            self.assertEqual(resumed["signature"], checkpoint["signature"])
+            self.assertEqual(resumed["completed"], len(documents))
+            np.testing.assert_array_equal(np.load(vector_path)[[1, 3]], saved)
 
     def test_real_tokenizer_special_tokens_match_official_entry_point(self):
         from transformers import AutoTokenizer
