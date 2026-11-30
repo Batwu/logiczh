@@ -1,19 +1,28 @@
 # Reproduction on ZhQuest v3
 
-This repository contains Search-R1, DCI-Agent-Lite and the single-pass Base retrievers for the ZhQuest v3 ranking experiment.
+See the [method index](README.md) for the entry points and experiment status. All runners use the same frozen ZhQuest v3 dataset. Place `zhquest-v3-mteb-test-unreviewed-20261129.zip` in the repository root. Its SHA-256 is `ed2089f03d9aab7dc1764866cb7bb15958dd23b68900f923da95139c689b0aab`. The runners validate the archive manifest and use all 21,514 documents and 3,222 canonical test queries for full runs. The dataset's candidate relevance labels are provisional.
+
+## Original Base retrieval
+
+Install `requirements.txt` in a Python virtual environment. The original configuration includes BM25, BGE-small, BGE-large and three Qwen3-Embedding sizes.
+
+```bash
+python run_experiment.py --config experiment_zhquest_v3.json --systems bm25 --device cpu
+python run_experiment.py --config experiment_zhquest_v3.json --device cuda
+```
+
+Runs write metrics and Top-1,000 rankings to `results/zhquest-v3-base-bge512-qwen8192-v1/`. Install the PyTorch build for your CUDA environment before running dense models on CUDA. On Apple Silicon, choose `--device mps` for dense encoders that fit in memory.
 
 ## Search-R1 setup
 
-Use a Python environment with PyTorch CUDA support and an NVIDIA GPU that supports BF16. Install the PyTorch wheel for the server's CUDA environment, then install the project dependencies.
+Use a Python environment with PyTorch CUDA support. The default BF16 run requires a GPU with native BF16 support. The FP16 option below supports GPUs such as the V100 with a compatible PyTorch CUDA build.
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
-python -c 'import torch; assert torch.cuda.is_available() and torch.cuda.is_bf16_supported()'
+python -c 'import torch; assert torch.cuda.is_available(); print(torch.cuda.get_device_name())'
 ```
-
-Obtain the frozen `zhquest-v3-mteb-test-unreviewed-20261129.zip` dataset separately and place it in the repository root. Its SHA-256 is `ed2089f03d9aab7dc1764866cb7bb15958dd23b68900f923da95139c689b0aab`. The runner validates the archive manifest and uses all 21,514 documents and 3,222 main test queries.
 
 Check out the official source at the pinned revision.
 
@@ -33,15 +42,18 @@ The runner checks the official `infer.py` digest and downloads the official `Pet
 # Two queries per template. Uses BM25 to verify the complete inference pipeline.
 python run_search_r1.py --device cuda --per-template 2 --systems bm25
 
+# V100 smoke test using the same full checkpoint in FP16.
+python run_search_r1.py --device cuda --generator-dtype float16 --per-template 2 --systems bm25
+
 # All 3,222 queries with each configured Base retriever.
 python run_search_r1.py --device cuda
 ```
 
 Choose individual backends with `--systems` (`bm25`, `bge-small`, `bge-large`, `qwen3-0.6b`, `qwen3-4b`, `qwen3-8b`). On a multi-GPU server, use `--device cuda:0 --retriever-device cuda:1` to put the generator and dense retriever on different GPUs.
 
-The generator uses the full BF16 weights and greedy decoding. A search returns three documents and a rollout allows four actions, including invalid actions. After the fourth action, the runner scores the collected documents in first-seen order with duplicates removed. Each query is paired with one retrieval on its original text using the same backend. The report contains nDCG@10, Recall@10, MRR@10, ranking files and per-query traces. The dataset's candidate relevance labels are provisional.
+The generator loads the full checkpoint at the selected precision and uses greedy decoding. A search returns three documents and a rollout allows four actions, including invalid actions. After the fourth action, the runner scores the collected documents in first-seen order with duplicates removed. Each query is paired with one retrieval on its original text using the same backend. The report contains nDCG@10, Recall@10, MRR@10, ranking files and per-query traces. The dataset's candidate relevance labels are provisional.
 
-Full results are written to `results/zhquest-v3-search-r1-v1/`. The two-query-per-template run uses its own output directory with the suffix `-smoke-2-per-template`.
+BF16 results use `results/zhquest-v3-search-r1-v1/`. FP16 results use `results/zhquest-v3-search-r1-v1-fp16/`. The smoke run adds `-smoke-2-per-template` to the corresponding directory name. Each backend's `config.json` records the generator `dtype` and checkpoint revision.
 
 ## DCI-Agent-Lite
 
@@ -87,6 +99,15 @@ python run_dci.py --backend macos
 ```
 
 The Pi build uses the model catalog from the pinned revision. Each official DCI/Pi process tree can read the exported corpus, upstream runtime and system dependencies. It can write to its individual run directory. Offline verification checks corpus reads, rejection of corpus writes, and rejection of reads of the actual qrels and source archive, including through a symlink. The 90-minute timeout stops the native process group.
+
+For an OpenAI-compatible gateway, set `OPENAI_BASE_URL` to its HTTPS API base, including any version path, and set `OPENAI_API_KEY` to the gateway key. The gateway needs to support the configured model and streaming Responses API tool calls. The adapter passes the base URL to Pi's provider override and records it in the experiment manifest. Use a separate output directory for each gateway.
+
+```bash
+# Example for the 302.AI mainland endpoint. Set OPENAI_API_KEY separately.
+export OPENAI_BASE_URL='https://api.302ai.cn/v1'
+python run_dci.py --backend macos --per-template 2 \
+  --output-dir results/zhquest-v3-dci-macos-302-smoke
+```
 
 ### Container backend
 
@@ -152,4 +173,53 @@ Start the full 3,222-query run manually after the smoke run exits. The full run 
 
 ## Unified Base results
 
-Run `python summarize_zhquest_v3_base.py` after Base jobs finish. It reads completed runs from both ZhQuest v3 Base directories and writes `results/zhquest-v3-base-unified-v1/{RESULTS.md,comparison.csv,audit.json}`. It checks the frozen archive and manifest, complete canonical query coverage, Top-1,000 rankings, and the six metrics and all groups recomputed from the rankings. Pending and benchmark-only systems are listed separately. When both directories have validated results for a system, the extended directory takes precedence and both sources are recorded.
+Run `python summarize_zhquest_v3_base.py` after Base jobs finish. It reads completed runs from the original and extended ZhQuest v3 Base directories and the imported `results/zhquest-v3-qwen-cuda-4b-b2-8b-b1/` run, when present. It writes `results/zhquest-v3-base-unified-v1/{RESULTS.md,comparison.csv,audit.json}`. It checks the frozen archive and manifest, complete canonical query coverage, Top-1,000 rankings, and the six metrics and all groups recomputed from the rankings. The audit records the source and execution settings, including batch size. Pending and benchmark-only systems are listed separately. For duplicate systems, source priority is extended, imported CUDA, then original.
+
+Report scores in comparison tables and experiment analyses on a 100-point scale with two decimal places. Multiply the original metric by 100 and round half up. Omit the percent sign. Compute differences and comparisons from the original precision. The Base comparison Markdown and CSV use this display scale. The audit and per-run metrics retain the original precision for recomputation.
+
+## ITLR with annotated ZhQuest v3 decomposition
+
+The runner renders positive atomic query text from the metadata's property, value and domain. It preserves the exported AST and translates `DIFF(A,B)` into `AND(A,NOT(B))` with the entire excluded subtree intact. It computes exact full-corpus scores with the paper's default product, sum and complement operators. Query decomposition comes from the annotations. Relevance labels are used for evaluation. See [the ITLR paper](https://aclanthology.org/2025.acl-short.34/).
+
+```bash
+# One query per template, all documents, with an independent score and export check.
+.venv/bin/python run_itlr_zhquest_v3.py \
+  --systems bge-base bge-small bge-large qwen3-0.6b bge-m3-dense --per-template 1
+
+# Reproduce the completed full runs.
+.venv/bin/python run_itlr_zhquest_v3.py \
+  --systems bge-large bge-m3-dense
+```
+
+Keep the completed Base results, offline model weights and document vector cache available. The runner uses the device, precision, pooling, query prefix and input budget recorded for the Base. BGE-M3 uses its official dense query head and reads the dense arrays from the joint document shards. Other dense models use the existing `documents.npy` and encode only the distinct atomic texts. Plans, metrics and Top-1,000 Parquet rankings are written under `results/zhquest-v3-itlr-annotated-v1/`, with separate directories for smoke and full evaluation. The six metric definitions match the v3 Base evaluator.
+
+## BoolDecomposed with annotated ZhQuest v3 decomposition
+
+This runner uses the completed ITLR `full/plans.json` and the same MPS document encodings. It also reuses the saved BGE-large atom vectors. BGE-M3 Dense encodes the same atom texts on MPS. For output depth `k=1000`, every atom retrieves `2k=2000` documents. AND intersects and adds scores, OR unions and keeps the maximum available score, and DIFF removes the right candidate set. For candidates surviving DIFF, the implementation subtracts the full-corpus score of the right expression. This follows the previous Chinese implementation's choice for right-side scores below the candidate cutoff. Intermediate sets retain their full length. Final rankings may contain fewer than `k` documents.
+
+```bash
+# Validate one query per template over the full corpus.
+.venv/bin/python run_booldecomposed_zhquest_v3.py --systems bge-large bge-m3-dense --per-template 1
+
+# Start the full evaluation manually when ready.
+.venv/bin/python run_booldecomposed_zhquest_v3.py --systems bge-large bge-m3-dense
+```
+
+Outputs are written under `results/zhquest-v3-booldecomposed-annotated-v1/`. Candidate diagnostics record the number of surviving and returned documents, how many candidates and provisional positives a root DIFF removed, and whether subtraction changes the returned order compared with left-side scores on the same survivors. The smoke run checks the candidate sets and scores with a separate dictionary implementation, and ranking exports are read back in both scopes. See [BoolQuestions §6.3](https://aclanthology.org/2024.findings-emnlp.156.pdf#page=8).
+
+## Shared candidate reranking
+
+Use any completed Base system listed in the configured `systems`. The runner looks for rankings in the extended and original Base output directories. For exported runs on another machine, supply one or more `--base-dir` directories containing `dataset.json` and the per-system result folders.
+
+```bash
+# Freeze the same 24-query Top-20 pool for all methods, without loading weights.
+python run_rerank.py --base-systems bm25 bge-large --top-k 20 --per-template 2 --prepare-only
+
+# Rerank the same pools with both general-purpose models.
+python run_rerank.py --base-systems bm25 bge-large --top-k 20 --per-template 2 --device cuda \
+  --methods bge-reranker-v2-m3 qwen3-reranker-4b
+```
+
+Each Base and K combination freezes query IDs, corpus IDs, original order, source ranking hash, and dataset fingerprint in `candidates.json`. All selected methods rerank those exact candidates. Ties preserve Base order. `--methods base` scores the unmodified candidate order without inference. Omit `--per-template` for full evaluation and use the same `--top-k` across methods in each comparison. Each method writes per-query checkpoints, original candidate coverage, rankings, and nDCG@10, Recall@10 and MRR@10. The comparison CSV includes all completed methods sharing the frozen pool, including methods run in separate invocations. Use a separate `--output-dir` when changing a method's inference settings.
+
+The general-purpose baselines use BGE's pair classifier and the Qwen3 reranker's yes/no scoring template with a Chinese task instruction. Both use an 8,192-token input limit per pair.

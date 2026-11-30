@@ -1,3 +1,4 @@
+import csv
 import json
 import tempfile
 import unittest
@@ -25,7 +26,7 @@ class UnifiedBaseTests(unittest.TestCase):
             _, summary = evaluate(ranks, ["d1", "d2"], queries, gold, metadata)
             settings = {"top_k": 2, "document_format": "title\\ntext", "encoding_version": 2,
                         "models": {"new": {"model_id": "new/model"}}, "bm25": {"k1": 1.2}}
-            original = {**settings, "output_dir": "legacy", "systems": ["bm25"], "experiment_id": "legacy"}
+            original = {**settings, "output_dir": "legacy", "systems": ["bm25", "new"], "experiment_id": "legacy"}
             extended = {**settings, "output_dir": "extended", "systems": ["bm25", "new"], "experiment_id": "extended"}
 
             def save_result(config, name):
@@ -45,11 +46,24 @@ class UnifiedBaseTests(unittest.TestCase):
                   patch.object(report, "prepare_dataset", return_value=(corpus, queries, gold, metadata, dataset))):
                 report.summarize(output)
                 self.assertEqual(report.read_json(output / "audit.json")["pending"], ["new"])
+                imported = {**original, "output_dir": report.IMPORTED_QWEN,
+                            "models": {"new": {"model_id": "new/model", "batch_size": 2}}}
+                save_result(imported, "new")
+                report.summarize(output)
+                sources = report.read_json(output / "audit.json")["completed"]["new"]["validated_sources"]
+                self.assertEqual(sources[0]["configured_batch_size"], 2)
+                self.assertEqual(sources[0]["metrics"], f"{report.IMPORTED_QWEN}/new/metrics.json")
                 save_result(extended, "new")
                 report.summarize(output)
                 audit = report.read_json(output / "audit.json")
                 self.assertEqual(list(audit["completed"]), ["bm25", "new"])
                 self.assertEqual(audit["pending"], [])
+                with (output / "comparison.csv").open(encoding="utf-8-sig") as handle:
+                    self.assertEqual(next(csv.DictReader(handle))["ndcg_at_10"], "100.00")
+                self.assertEqual(audit["completed"]["new"]["summary"][0]["ndcg_at_10"], 1.0)
+                self.assertEqual(report.percentage_score(0.275), "27.50")
+                self.assertEqual(report.percentage_score(0.27565), "27.57")
+                self.assertEqual(report.percentage_score(-0.000001), "0.00")
                 bad = root / "extended" / "dataset.json"
                 bad.write_text(json.dumps({**dataset, "archive_sha256": "different"}))
                 with self.assertRaisesRegex(ValueError, "dataset archive_sha256 mismatch"):

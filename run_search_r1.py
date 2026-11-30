@@ -63,7 +63,7 @@ def load_upstream(source_path):
 
 
 class SearchR1:
-    def __init__(self, upstream, model_path, device):
+    def __init__(self, upstream, model_path, device, generator_dtype="bfloat16"):
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -71,7 +71,7 @@ class SearchR1:
         self.device = device
         self.tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
         self.model = AutoModelForCausalLM.from_pretrained(
-            model_path, local_files_only=True, torch_dtype=torch.bfloat16,
+            model_path, local_files_only=True, torch_dtype=getattr(torch, generator_dtype),
         ).to(device).eval()
 
     def prompt(self, question):
@@ -282,6 +282,8 @@ def main():
     parser.add_argument("--config", default=DEFAULT_CONFIG)
     parser.add_argument("--systems", nargs="+")
     parser.add_argument("--device", default="auto", help="auto, cpu, mps, cuda, or cuda:N")
+    parser.add_argument("--generator-dtype", choices=("bfloat16", "float16"), default="bfloat16",
+                        help="Precision for the full Search-R1 PPO generator weights")
     parser.add_argument("--retriever-device", help="Override device for dense retrieval")
     parser.add_argument("--upstream", type=Path, default=ROOT / "external" / f"Search-R1-{UPSTREAM_REVISION}")
     parser.add_argument("--output-dir", type=Path)
@@ -310,7 +312,8 @@ def main():
                 if index >= torch.cuda.device_count():
                     parser.error(f"CUDA device is unavailable: {option}")
     suffix = f"-smoke-{args.per_template}-per-template" if args.per_template else ""
-    output = args.output_dir or ROOT / "results" / f"zhquest-v3-search-r1-v1{suffix}"
+    precision_suffix = "-fp16" if args.generator_dtype == "float16" else ""
+    output = args.output_dir or ROOT / "results" / f"zhquest-v3-search-r1-v1{precision_suffix}{suffix}"
     corpus, canonical, gold, metadata, dataset = prepare_dataset(config)
     queries = select_queries(canonical, metadata, args.per_template, config["seed"])
     cache_dir = ROOT / ".cache" / "search-r1" / "embeddings"
@@ -337,13 +340,14 @@ def main():
             "query_ids": [query["id"] for query in queries], "upstream_revision": UPSTREAM_REVISION,
             "upstream_infer_sha256": UPSTREAM_INFER_SHA256,
             "model_id": MODEL_ID, "model_revision": MODEL_REVISION, "device": device,
-            "dtype": "bfloat16", "top_k": TOP_K, "max_actions": MAX_ACTIONS,
+            "dtype": args.generator_dtype, "top_k": TOP_K, "max_actions": MAX_ACTIONS,
             "action_tokens": ACTION_TOKENS, "context_tokens": CONTEXT_TOKENS,
             "observation_tokens": OBSERVATION_TOKENS, "decoding": "greedy",
             "ranking": "first appearance, stable deduplication",
             "adapter_sha256": [file_sha(Path(__file__)), file_sha(Path(__file__).with_name("search_r1_retrieval.py"))],
         }
-        agent = SearchR1(upstream, model_path, device)
+        LOG.info("Loading official Search-R1 %s on %s with %s", MODEL_REVISION, device, args.generator_dtype)
+        agent = SearchR1(upstream, model_path, device, generator_dtype=args.generator_dtype)
     canonical_texts = [query["text"] for query in canonical]
     for system in systems:
         LOG.info("Preparing %s", system)

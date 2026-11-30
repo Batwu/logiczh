@@ -43,5 +43,13 @@
   "gte-qwen2-1.5b": {
     "model_id": "Alibaba-NLP/gte-Qwen2-1.5B-instruct",
     "revision": "a9af15a6372d7d6b25e9fb07c2ccb9e1fe645644"
+  },
+  "bge-reranker-v2-m3": {
+    "model_id": "BAAI/bge-reranker-v2-m3",
+    "revision": "953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e"
+  },
+  "qwen3-reranker-4b": {
+    "model_id": "Qwen/Qwen3-Reranker-4B",
+    "revision": "22e683669bc0f0bd69640a1354a6d0aebcfeede5"
   }
 }

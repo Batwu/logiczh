@@ -3,10 +3,13 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 import torch
 
 from m3_retrieval import colbert_block, document_representations, open_score_checkpoint, sparse_matrix
 from run_experiment import atomic_json, load_config, pool_embeddings
+from run_rerank import load_candidates
 
 
 class ExtendedRetrievalTests(unittest.TestCase):
@@ -65,3 +68,14 @@ class ExtendedRetrievalTests(unittest.TestCase):
             self.assertEqual(original["lexical_weights"], restored["lexical_weights"])
             for old, new in zip(original["colbert_vecs"], restored["colbert_vecs"]):
                 np.testing.assert_array_equal(old, new)
+
+    def test_candidate_order_and_duplicate_rejection(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "ranking.parquet"
+            data = {"query_id": ["q", "q"], "corpus_id": ["d2", "d1"], "rank": [2, 1], "score": [0.5, 1.0]}
+            pq.write_table(pa.table(data), path)
+            self.assertEqual(load_candidates(path, ["q"], {"d1", "d2"}, 2), {"q": [["d1", 1.0], ["d2", 0.5]]})
+            data["corpus_id"][0] = "d1"
+            pq.write_table(pa.table(data), path)
+            with self.assertRaisesRegex(ValueError, "Invalid Top-2 pool"):
+                load_candidates(path, ["q"], {"d1", "d2"}, 2)

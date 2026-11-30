@@ -8,7 +8,7 @@ from unittest.mock import patch
 import pyarrow.parquet as pq
 
 from dci_macos import MacOSRuntime
-from run_dci import ROOT, export_corpus, parse_ranking, run_query, score_run
+from run_dci import ROOT, export_corpus, openai_base_url, parse_ranking, run_query, score_run
 
 
 class DCITests(unittest.TestCase):
@@ -90,20 +90,31 @@ class DCITests(unittest.TestCase):
 
     def test_native_launch_uses_seatbelt_and_the_official_ir_entry(self):
         config = json.loads((ROOT / "experiment_zhquest_v3_dci.json").read_text())
+        base_url = "https://example.test/v1"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             native = MacOSRuntime(root / "dci", root / "pi", root / "venv", root / "python",
                                   (Path("/usr/bin/true"),))
             with patch("run_dci.run_native", side_effect=subprocess.TimeoutExpired("native", 5400)) as launch:
                 record = run_query(root / "runs", {"id": "q", "text": "查询"}, root / "corpus",
-                                   None, config, native)
+                                   None, config, native, base_url)
             args = launch.call_args.args[0]
             self.assertEqual(args[:2], ["/usr/bin/sandbox-exec", "-f"])
             self.assertEqual(args[4], str(native.dci / "scripts/bcplus_eval/run_bcplus_eval.py"))
             self.assertEqual(args[args.index("--corpus-dir") + 1], str(root / "corpus"))
             self.assertEqual(args[args.index("--max-turns") + 1], "300")
+            agent_dir = Path(args[args.index("--agent-dir") + 1])
+            self.assertEqual(json.loads((agent_dir / "models.json").read_text()),
+                             {"providers": {"openai": {"baseUrl": base_url}}})
             self.assertEqual(launch.call_args.kwargs["timeout"], 5400)
             self.assertEqual(record["status"], "timeout")
+
+    def test_openai_base_url_disallows_credentials_in_the_recorded_url(self):
+        with patch.dict("os.environ", {"OPENAI_BASE_URL": "https://example.test/v1/"}):
+            self.assertEqual(openai_base_url(), "https://example.test/v1")
+        with patch.dict("os.environ", {"OPENAI_BASE_URL": "https://user:secret@example.test/v1"}):
+            with self.assertRaises(ValueError):
+                openai_base_url()
 
 
 if __name__ == "__main__":

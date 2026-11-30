@@ -1,8 +1,9 @@
 import unittest
+from unittest.mock import patch
 
 import torch
 
-from run_search_r1 import ROOT, UPSTREAM_REVISION, load_upstream, rollout
+from run_search_r1 import ROOT, UPSTREAM_REVISION, SearchR1, load_upstream, rollout
 
 
 class ScriptedAgent:
@@ -27,7 +28,10 @@ class ScriptedAgent:
 class SearchR1RolloutTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.upstream = load_upstream(ROOT / "external" / f"Search-R1-{UPSTREAM_REVISION}" / "infer.py")
+        source = ROOT / "external" / f"Search-R1-{UPSTREAM_REVISION}" / "infer.py"
+        if not source.is_file():
+            raise unittest.SkipTest("Check out the pinned Search-R1 source as described in REPRODUCE.md")
+        cls.upstream = load_upstream(source)
 
     def setUp(self):
         self.calls = []
@@ -72,6 +76,21 @@ class SearchR1RolloutTests(unittest.TestCase):
         stop = self.upstream["StopOnSequence"](["</search>", "</answer>"], Tokenizer())
         self.assertTrue(stop(torch.tensor([list(map(ord, "<search>词</search>"))]), None))
         self.assertFalse(stop(torch.tensor([list(map(ord, "<search>词"))]), None))
+
+
+class SearchR1GeneratorTests(unittest.TestCase):
+    def test_generator_casts_the_same_checkpoint_to_the_selected_precision(self):
+        with patch("transformers.AutoTokenizer.from_pretrained"), patch(
+            "transformers.AutoModelForCausalLM.from_pretrained",
+        ) as loader:
+            SearchR1({}, "ppo-checkpoint", "cuda")
+            SearchR1({}, "ppo-checkpoint", "cuda", generator_dtype="float16")
+        self.assertEqual([call.args for call in loader.call_args_list],
+                         [("ppo-checkpoint",), ("ppo-checkpoint",)])
+        self.assertEqual([call.kwargs for call in loader.call_args_list], [
+            {"local_files_only": True, "torch_dtype": torch.bfloat16},
+            {"local_files_only": True, "torch_dtype": torch.float16},
+        ])
 
 
 if __name__ == "__main__":

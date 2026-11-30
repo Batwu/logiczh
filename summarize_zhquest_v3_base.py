@@ -3,6 +3,7 @@
 
 import json
 import math
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +17,7 @@ from run_experiment import (
 
 EXTENDED_CONFIG = "experiment_zhquest_v3_extended.json"
 OUTPUT = ROOT / "results/zhquest-v3-base-unified-v1"
+IMPORTED_QWEN = "results/zhquest-v3-qwen-cuda-4b-b2-8b-b1"
 DATASET_FIELDS = ("archive_sha256", "corpus_count", "query_count", "qrel_count")
 
 
@@ -35,6 +37,15 @@ def verify_source(source, reference, dataset):
         if config.get(key) != reference[key]:
             raise ValueError(f"{source}: incompatible {key}")
     return config
+
+
+def model_settings(spec):
+    return {key: value for key, value in (spec or {}).items() if key != "batch_size"}
+
+
+def percentage_score(value):
+    rounded = Decimal(str(value)).scaleb(2).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return format(rounded if rounded else abs(rounded), ".2f")
 
 
 def checked_ranks(path, query_ids, doc_ids, k):
@@ -88,8 +99,10 @@ def summarize(output=OUTPUT):
     query_ids = [row["id"] for row in queries]
     k = original["top_k"]
     completed = {}
-    for expected in (original, extended):
-        source = ROOT / expected["output_dir"]
+    sources = ((original, original["output_dir"]), (original, IMPORTED_QWEN),
+               (extended, extended["output_dir"]))
+    for expected, directory in sources:
+        source = ROOT / directory
         systems = [name for name in expected["systems"] if (source / name / "metrics.json").is_file()]
         if not systems:
             continue
@@ -98,7 +111,7 @@ def summarize(output=OUTPUT):
             path = source / name / "metrics.json"
             result = read_json(path)
             if (result.get("system") != name or name not in config["systems"]
-                    or config["models"].get(name) != extended["models"].get(name)
+                    or model_settings(config["models"].get(name)) != model_settings(extended["models"].get(name))
                     or (name == "bm25" and config["bm25"] != original["bm25"])):
                 raise ValueError(f"{path}: Base configuration mismatch")
             ranks = checked_ranks(path.with_name("ranking.parquet"), query_ids, doc_ids, k)
@@ -112,6 +125,10 @@ def summarize(output=OUTPUT):
                 "metrics": str(path.relative_to(ROOT)),
                 "source_sha256": result["source_sha256"],
                 "model_revision": model.get("revision"),
+                "device": details.get("device"),
+                "dtype": details.get("dtype"),
+                "configured_batch_size": config["models"].get(name, {}).get("batch_size"),
+                "document_initial_batch_size": details.get("document_encoding", {}).get("initial_batch_size"),
             }]
             completed[name] = {"summary": summary, "experiment": expected["experiment_id"],
                                "model_id": model.get("model_id", name), "revision": model.get("revision", ""),
@@ -127,20 +144,22 @@ def summarize(output=OUTPUT):
             continue
         record = completed[name]
         rows.extend({"system": name, "experiment": record["experiment"], "model_id": record["model_id"],
-                     "revision": record["revision"], "input_limit": record["input_limit"], **row}
+                     "revision": record["revision"], "input_limit": record["input_limit"], **row,
+                     **{key: percentage_score(row[key]) for key in METRICS}}
                     for row in record["summary"])
     headings = ["nDCG@10", "Recall@10", "Recall@100", "Recall@1000", "MRR@10", "MAP@100"]
     lines = ["# ZhQuest v3 Base 统一对比", "",
              f"同一冻结语料（{len(doc_ids):,} 篇）、主查询（{len(query_ids):,} 条）、候选 qrels（{dataset['qrel_count']:,} 条）。",
-             f"从 Top-{k:,} 排名复算六项指标并核对所有分组。未标注项在指标计算中按 0 处理。", "",
+             f"从 Top-{k:,} 排名复算六项指标并核对所有分组。未标注项在指标计算中按 0 处理。",
+             "指标以百分制展示，四舍五入保留两位小数。", "",
              "| 方法 | 输入上限 | " + " | ".join(headings) + " |",
              "|---|---|" + "---:|" * len(headings)]
     for row in rows:
         if row["group"] == "overall":
             lines.append(f"| {row['system']} | {row['input_limit']} | "
-                         + " | ".join(f"{row[key]:.4f}" for key in METRICS) + " |")
+                         + " | ".join(str(row[key]) for key in METRICS) + " |")
     lines += ["", "尚无全量结果：" + ("、".join(pending) if pending else "无"), "",
-              "同一系统若在两个目录均有经核验的结果，表中采用扩展目录版本。"
+              "同一系统若有多个已核验来源，按扩展目录、导入的 CUDA 目录、原始目录的顺序选取。"
               "分组指标及所用来源见 comparison.csv，全部已核验来源见 audit.json。", ""]
     output.mkdir(parents=True, exist_ok=True)
     write_csv(output / "comparison.csv", rows)

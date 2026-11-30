@@ -15,6 +15,7 @@ import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import pyarrow as pa
@@ -83,6 +84,18 @@ def require_api_key():
         raise RuntimeError("Set OPENAI_API_KEY in the run environment before invoking the official DCI model")
 
 
+def openai_base_url():
+    url = os.environ.get("OPENAI_BASE_URL", "").strip().rstrip("/")
+    if not url:
+        return None
+    parsed = urlsplit(url)
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+            or parsed.password is not None or parsed.query or parsed.fragment
+            or any(character.isspace() for character in url)):
+        raise ValueError("OPENAI_BASE_URL must be an HTTPS base URL without credentials, query or fragment")
+    return url
+
+
 def docker_image(config, image):
     if not shutil.which("docker"):
         raise RuntimeError("Docker is required for the corpus-only read-only mount")
@@ -95,7 +108,7 @@ def docker_image(config, image):
     return info["Id"]
 
 
-def run_query(work, query, corpus_dir, image_id, config, native=None):
+def run_query(work, query, corpus_dir, image_id, config, native=None, api_base_url=None):
     query_id = query["id"]
     query_root = work / digest(query_id)
     query_root.mkdir(parents=True, exist_ok=True)
@@ -113,11 +126,16 @@ def run_query(work, query, corpus_dir, image_id, config, native=None):
     )
     name = f"zhquest-dci-{attempt}"
     paths = folder if native else Path("/run/query")
+    agent_relative = Path("home/pi-agent")
+    if api_base_url:
+        atomic_json(folder / agent_relative / "models.json", {
+            "providers": {"openai": {"baseUrl": api_base_url}},
+        })
     arguments = [
         "--enable-ir", "--dataset", str(paths / "query.jsonl"),
         "--corpus-dir", str(corpus_dir if native else Path("/corpus")),
         "--output-root", str(paths / "official"),
-        "--agent-dir", str(folder / "home" / "pi-agent") if native else "/tmp/pi-agent",
+        "--agent-dir", str(paths / agent_relative) if native or api_base_url else "/tmp/pi-agent",
         "--max-concurrency", "1",
     ]
     for key in ("provider", "model", "tools", "max_turns", "runtime_context_level",
@@ -222,6 +240,9 @@ def main():
     if args.backend == "macos" and not args.prepare_only:
         check_macos()
     config = json.loads(args.config.read_text())
+    api_base_url = openai_base_url()
+    if api_base_url and config["provider"] != "openai":
+        parser.error("OPENAI_BASE_URL requires the openai provider")
     base = json.loads((ROOT / config["dataset_config"]).read_text())
     corpus, canonical, gold, metadata, dataset = prepare_dataset(base)
     queries = select_queries(canonical, metadata, args.per_template, base["seed"])
@@ -239,6 +260,8 @@ def main():
         }
         if args.backend == "macos":
             manifest["macos_adapter_sha256"] = file_sha(Path(__file__).with_name("dci_macos.py"))
+        if api_base_url:
+            manifest["openai_base_url"] = api_base_url
         save_manifest(output / "config.json", manifest)
         print(f"Prepared {len(corpus)} files and {len(queries)} selected queries in {output}", flush=True)
         if args.prepare_only:
@@ -272,7 +295,10 @@ def main():
             save_manifest(output / "image.json", {"id": image_id})
         work = output / "runs"
         with ThreadPoolExecutor(max_workers=config["max_concurrency"]) as pool:
-            records = list(pool.map(lambda query: run_query(work, query, corpus_dir, image_id, config, native), queries))
+            records = list(pool.map(
+                lambda query: run_query(work, query, corpus_dir, image_id, config, native, api_base_url),
+                queries,
+            ))
         score_run(output, records, {doc["id"] for doc in corpus}, gold, metadata,
                   config["max_ranked_documents"], corpus_dir if native else None)
         counts = Counter(row["status"] for row in records)

@@ -145,7 +145,7 @@ class RetrievalTests(unittest.TestCase):
                 expected = tokenizer(texts, truncation=True, max_length=512, add_special_tokens=True)["input_ids"]
                 self.assertEqual(actual, expected)
                 self.assertEqual(stats["truncated_count"], 1)
-                if system.startswith("qwen3-"):
+                if spec["model_id"].startswith("Qwen/Qwen3-Embedding-"):
                     # Qwen embedding appends endoftext; its generic EOS can be im_end.
                     endoftext = tokenizer.convert_tokens_to_ids("<|endoftext|>")
                     self.assertTrue(all(ids[-1] == endoftext for ids in actual))
