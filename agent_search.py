@@ -31,6 +31,8 @@ def submit(text, visible):
             raise ValueError("Expected ranked_doc_ids")
     except (ValueError, TypeError, KeyError):
         return [], "invalid_submission", 0, 0
+    if not ids:
+        return [], "empty_submission", 0, 0
     result, seen, invalid, duplicates = [], set(), 0, 0
     for doc in ids:
         if not isinstance(doc, str) or doc not in visible:
@@ -40,7 +42,7 @@ def submit(text, visible):
         else:
             result.append(doc)
             seen.add(doc)
-    return result[:50], "completed", invalid, duplicates
+    return result[:50], "completed" if result else "invalid_submission", invalid, duplicates
 
 
 def rrf(searches, field):

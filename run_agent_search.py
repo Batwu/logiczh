@@ -22,6 +22,7 @@ from run_search_r1 import select_queries
 from search_r1_retrieval import ZhQuestRetriever
 
 DEFAULT = ROOT / "experiment_zhquest_v3_agent_search.json"
+VALID_SUBMISSIONS = {"completed", "empty_submission"}
 
 
 def request_model(base_url, suffix, payload, timeout, key):
@@ -48,6 +49,30 @@ class Runtime:
 
     def encode(self, text):
         return self.tokenizer.encode(text, add_special_tokens=False).ids
+
+    def context_window(self, model):
+        declared = self.args.context_window
+        reported = None
+        url = protocol.compatible_url(self.args.endpoint, "/models")
+        try:
+            with requests.Session() as session:
+                session.trust_env = False
+                response = session.get(url, timeout=(3, 5), allow_redirects=False,
+                                       headers={"Authorization": f"Bearer {self.key}"} if self.key else {})
+                if response.ok and not response.is_redirect:
+                    for entry in response.json().get("data", []):
+                        if entry.get("id") == model:
+                            length = entry.get("max_model_len")
+                            if type(length) is int and length > 0:
+                                reported = length
+                            break
+        except (AttributeError, TypeError, ValueError, requests.RequestException):
+            pass
+        if reported is not None:
+            if declared is not None and declared != reported:
+                raise ValueError(f"--context-window {declared} disagrees with endpoint max_model_len {reported}")
+            return {"tokens": reported, "source": "endpoint"}
+        return {"tokens": declared, "source": "operator" if declared is not None else "unknown"}
 
     def summarize(self, prompt, limit, seconds):
         result = request_model(self.args.summary_endpoint, "/chat/completions", {
@@ -178,6 +203,7 @@ def index_rank(ranking):
 
 def compare(folders, output):
     protocol_key = None
+    inference_key = None
     retrievers = {}
     rows = {"comparison.csv": [], "logic.csv": []}
     for folder in folders:
@@ -190,6 +216,13 @@ def compare(folders, output):
             protocol_key = key
         elif protocol_key != key:
             raise ValueError("Reports must share the dataset, queries, loop, reading and tool configuration")
+        window = (manifest.get("inference_context") or {}).get("tokens")
+        limits = manifest.get("native_limits") or {}
+        budget = (window, limits)
+        if inference_key is None:
+            inference_key = budget
+        elif inference_key != budget:
+            raise ValueError(f"Reports must share the inference context window and budgets: {inference_key} vs {budget}")
         system = manifest["system"]
         if retrievers.setdefault(system, manifest["retriever"]) != manifest["retriever"]:
             raise ValueError(f"Retriever settings differ for {system}")
@@ -202,10 +235,19 @@ def compare(folders, output):
                         "agent": manifest["agent"], "retriever": manifest["system"],
                         "reading": manifest["reading"], "mode": manifest["mode"],
                         "loop": manifest.get("loop", "controlled"),
+                        "context_window_tokens": window,
+                        "max_tokens": limits.get("max_tokens"),
+                        "tool_count_max": limits.get("tool_count_max"),
+                        "wall_seconds": limits.get("wall_seconds"),
                         "run": str(folder.resolve()), **row,
                     })
     output.mkdir(parents=True, exist_ok=True)
     for filename, report in rows.items():
+        # Old reports can lack newer diagnostic columns.
+        columns = dict.fromkeys(field for row in report for field in row)
+        for row in report:
+            for field in columns:
+                row.setdefault(field, None)
         write_csv(output / filename, report)
 
 
@@ -220,6 +262,12 @@ def evaluate(folder, manifest, gold, evidence):
         results = protocol.rankings(record)
         visible = {h["id"] for s in record["searches"] for h in s["visible"]}
         deep = {h["id"] for s in record["searches"] for h in s["backend"]}
+        stop = record["exploration_stop"]
+        submission_failed = record["status"] not in VALID_SUBMISSIONS
+        exploration_failed = record.get("exploration_failed", stop in {
+            "exploration_error", "native_error", "timeout", "context_token_limit",
+        })
+        overflows = record.get("context_overflows")
         for route, ranking in results.items():
             by_route[route][qid] = index_rank(ranking)
             pool = deep if route == "rrf_backend" else visible
@@ -234,17 +282,24 @@ def evaluate(folder, manifest, gold, evidence):
                          "summary_tokens": sum((e.get("summary_usage") or {}).get(
                              "total_tokens", 0) for e in record["reads"]),
                          "seconds": record["seconds"],
-                         "failed": int(record["status"] != "completed" if route == "agent_ranking"
-                                       else record["exploration_stop"] in {"exploration_error", "native_error", "timeout"})})
+                         "exploration_stop": stop, "submission_status": record["status"],
+                         "context_overflow_count": len(overflows) if overflows is not None else None,
+                         "peak_prompt_tokens": record.get("peak_prompt_tokens"),
+                         "exploration_failed": int(exploration_failed),
+                         "submission_failed": int(submission_failed),
+                         "failed": int(submission_failed if route == "agent_ranking" else exploration_failed)})
             ranks.extend({"route": route, "query_id": qid, "corpus_id": doc, "rank": rank}
                          for doc, rank in by_route[route][qid].items())
     summaries = []
     for route, rankings_by_query in by_route.items():
         subset = [row for row in rows if row["route"] == route]
-        summaries.append({"route": route, "query_count": len(subset), **{
-            field: sum(row[field] for row in subset) / len(subset)
-            for field in subset[0] if field not in ("route", "query_id")
-        }})
+        summary = {"route": route, "query_count": len(subset)}
+        for field in subset[0]:
+            if field in {"route", "query_id", "exploration_stop", "submission_status"}:
+                continue
+            values = [row[field] for row in subset if row[field] is not None]
+            summary[field] = sum(values) / len(values) if values else None
+        summaries.append(summary)
         scores = defaultdict(list)
         coverage = []
         for item in evidence:
@@ -269,6 +324,13 @@ def evaluate(folder, manifest, gold, evidence):
     temporary.replace(folder / "ranking.parquet")
 
 
+def positive_int(value):
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["replay", "run", "evaluate", "compare"])
@@ -285,10 +347,16 @@ def main():
     parser.add_argument("--upstream", type=Path)
     parser.add_argument("--endpoint")
     parser.add_argument("--model-revision")
+    parser.add_argument("--context-window", type=positive_int,
+                        help="Actual input + output window configured on the inference server")
+    parser.add_argument("--max-tokens", type=positive_int, help="Override the native per-generation output budget")
+    parser.add_argument("--tool-count-max", type=positive_int, help="Override the native tool counter budget")
     parser.add_argument("--summary-endpoint")
     parser.add_argument("--summary-model")
     parser.add_argument("--summary-revision")
     args = parser.parse_args()
+    if args.context_window is not None and args.mode != "run":
+        parser.error("--context-window applies only to live inference")
     if args.mode == "compare":
         if not args.runs or any(p.resolve() == args.output.resolve() for p in args.runs):
             parser.error("compare requires --runs and a separate --output")
@@ -301,7 +369,8 @@ def main():
     if args.mode in {"run", "replay"}:
         if not args.upstream:
             args.upstream = ROOT / "external" / ("ABSeeker" if args.agent == "abseeker" else "OpenSeeker")
-        native = native_protocol.NativeLoop(args.agent, args.upstream, args.reading)
+        native = native_protocol.NativeLoop(args.agent, args.upstream, args.reading,
+                                            max_tokens=args.max_tokens, tool_count_max=args.tool_count_max)
     if args.mode == "run":
         if not all([args.endpoint, args.model_revision, args.model_tokenizer, args.upstream]):
             parser.error("run requires --endpoint, --model-revision, --model-tokenizer and --upstream")
@@ -335,10 +404,14 @@ def main():
         preview_path = args.preview_tokenizer or ROOT / cfg["preview_tokenizer"]
         preview = Tokenizer.from_file(str(preview_path))
         runtime = Runtime(args) if args.mode == "run" else None
+        model, template = protocol.AGENTS[args.agent]
+        try:
+            context = runtime.context_window(model) if runtime else {"tokens": None, "source": "replay"}
+        except ValueError as exc:
+            parser.error(str(exc))
         lookup = {row["id"]: row for row in corpus}
         retriever = ZhQuestRetriever(corpus, [q["text"] for q in queries], args.system, base, args.device,
                                      ROOT / ".cache/agent-search", offline=True)
-        model, template = protocol.AGENTS[args.agent]
         manifest = {"config": cfg, "dataset": dataset, "queries": [q["id"] for q in selected],
                     "pairs": chosen_pairs, "pair_sha256": file_sha(pair_path),
                     "agent": args.agent, "model": model, "revision": args.model_revision,
@@ -349,7 +422,8 @@ def main():
                     "endpoint": args.endpoint, "summary_endpoint": args.summary_endpoint,
                     "summary_model": args.summary_model, "summary_revision": args.summary_revision,
                     "native_source_sha256": file_sha(native.source) if native else None,
-                    "native_limits": {**native.defaults, "wall_seconds": cfg["timeout"]} if native else None,
+                    "inference_context": context,
+                    "native_limits": {**native.budgets, "wall_seconds": cfg["timeout"]},
                     "template_sha256": file_sha(args.upstream / template) if runtime or native else None,
                     "model_tokenizer_sha256": file_sha(args.model_tokenizer) if runtime else None}
         if manifest_path.exists() and json.loads(manifest_path.read_text()) != manifest:

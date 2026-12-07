@@ -24,6 +24,9 @@ class NativeDeadline(RuntimeError):
     pass
 
 
+FINAL_RANKING = "请立即按系统提示中的 ranked_doc_ids 格式提交排序。"
+
+
 def load_upstream(source):
     """Keep official loop bodies and parsers, with tool implementations bound locally."""
     tree = ast.parse(source.read_text(), filename=str(source))
@@ -37,6 +40,20 @@ def load_upstream(source):
             for target in node.targets)
 
     tree.body = [node for node in tree.body if not is_tool_binding(node)]
+    # Adapt only the wording of the upstream assistant prefixes. No new turn
+    # or stopping rule is needed when the upstream loop can still generate.
+    prefix_replacements = {
+        "Provide my final answer as plain text immediately.": FINAL_RANKING,
+        "Provide my final answer as plain text NOW.": FINAL_RANKING,
+        "so I will conclude my answer.": "so I will stop searching. " + FINAL_RANKING,
+    }
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)
+                and any(isinstance(target, ast.Name) and target.id == "pending_assistant_prefix"
+                        for target in node.targets)):
+            for original, replacement in prefix_replacements.items():
+                node.value.value = node.value.value.replace(original, replacement)
     namespace = {"__name__": "zhquest_native_upstream", "__file__": str(source)}
     with patch.object(sys, "path", sys.path.copy()):
         exec(compile(tree, str(source), "exec"), namespace)
@@ -83,9 +100,11 @@ def visit_observation(episode, urls, goal):
 
 
 class DeadlineResponse:
-    def __init__(self, response, remaining):
+    def __init__(self, response, remaining, report_error):
         self.response = response
         self.remaining = remaining
+        self.report_error = report_error
+        self.http_context_error = False
 
     def __getattr__(self, name):
         return getattr(self.response, name)
@@ -96,15 +115,40 @@ class DeadlineResponse:
     def __exit__(self, *exc):
         self.response.close()
 
+    def raise_for_status(self):
+        try:
+            self.response.raise_for_status()
+        except requests.HTTPError:
+            if not self.report_error(self.response.text, "http"):
+                raise
+            # Upstream OpenSeeker recognizes context errors on the SSE path.
+            self.http_context_error = True
+
     def iter_lines(self, **kwargs):
-        for line in self.response.iter_lines(**kwargs):
-            if self.remaining() <= 0:
-                raise NativeDeadline("Native episode wall-time limit reached")
-            yield line
+        if self.http_context_error:
+            yield b'data: {"error":{"message":"maximum context length exceeded"}}'
+            return
+        try:
+            for line in self.response.iter_lines(**kwargs):
+                if self.remaining() <= 0:
+                    raise NativeDeadline("Native episode wall-time limit reached")
+                if isinstance(line, bytes) and line.startswith(b"data:") and b'"error"' in line:
+                    try:
+                        event = json.loads(line[5:])
+                    except ValueError:
+                        event = None
+                    if isinstance(event, dict) and "error" in event:
+                        if self.report_error(json.dumps(event["error"]), "sse"):
+                            yield b'data: {"error":{"message":"maximum context length exceeded"}}'
+                            return
+                yield line
+        except requests.RequestException:
+            self.report_error("stream interrupted", "sse")
+            raise
 
 
 class NativeLoop:
-    def __init__(self, agent, upstream, reading):
+    def __init__(self, agent, upstream, reading, *, max_tokens=None, tool_count_max=None):
         self.agent = agent
         self.source = Path(upstream).resolve() / SOURCES[agent]
         self.upstream = load_upstream(self.source)
@@ -116,6 +160,10 @@ class NativeLoop:
         self.upstream["developer_prompt"] = prompt
         defaults = signature(self.upstream["solve_query_with_tools"]).parameters
         self.defaults = {name: defaults[name].default for name in ("tool_count_max", "max_tokens")}
+        self.budgets = {
+            "max_tokens": self.defaults["max_tokens"] if max_tokens is None else max_tokens,
+            "tool_count_max": self.defaults["tool_count_max"] if tool_count_max is None else tool_count_max,
+        }
 
     def run(self, episode, query, endpoint, key=None, replay_post=None):
         native = self.upstream
@@ -140,30 +188,59 @@ class NativeLoop:
 
         original_stream = native["get_stream_response"]
         last_completion = ""
+        last_error = None
+        context_overflows = []
+        request_number = peak_prompt_tokens = prompt_tokens = 0
         with requests.Session() as session, open(os.devnull, "w") as quiet:
             session.trust_env = False
 
             def post(_url, *, json, stream, timeout):
+                nonlocal last_error, request_number
                 remaining = episode.remaining()
                 if remaining <= 0:
                     raise NativeDeadline("Native episode wall-time limit reached")
-                if replay_post is not None:
-                    response = replay_post(episode, json)
-                else:
-                    response = session.post(
-                        endpoint, json=json, stream=stream,
-                        timeout=tuple(min(value, remaining) for value in timeout),
-                        headers={"Authorization": f"Bearer {key}"} if key else {},
-                        allow_redirects=False,
-                    )
-                    if response.is_redirect:
-                        response.close()
-                        raise RuntimeError("Inference endpoint redirected the request")
-                return DeadlineResponse(response, episode.remaining)
+                request_number += 1
+                last_error = None
+
+                def report_error(message, source):
+                    nonlocal last_error
+                    message = message.lower()
+                    is_context_error = any(term in message for term in (
+                        "context length", "context_length", "context window", "context_window",
+                        "max context", "prompt length", "too many tokens",
+                    ))
+                    last_error = "context_token_limit" if is_context_error else "inference_error"
+                    if is_context_error:
+                        context_overflows.append({
+                            "request": request_number, "source": source,
+                            "prompt_tokens": prompt_tokens, "max_tokens": json["max_tokens"],
+                        })
+                    return is_context_error
+
+                try:
+                    if replay_post is not None:
+                        response = replay_post(episode, json)
+                    else:
+                        response = session.post(
+                            endpoint, json=json, stream=stream,
+                            timeout=tuple(min(value, remaining) for value in timeout),
+                            headers={"Authorization": f"Bearer {key}"} if key else {},
+                            allow_redirects=False,
+                        )
+                        if response.is_redirect:
+                            response.close()
+                            raise requests.RequestException("Inference endpoint redirected the request")
+                except requests.RequestException:
+                    last_error = "inference_error"
+                    raise
+                return DeadlineResponse(response, episode.remaining, report_error)
 
             def capture(url, payload, **kwargs):
-                nonlocal last_completion
-                episode.input_tokens += len(episode.engine.encode(payload["prompt"]))
+                nonlocal last_completion, prompt_tokens, peak_prompt_tokens
+                last_completion = ""
+                prompt_tokens = len(episode.engine.encode(payload["prompt"]))
+                episode.input_tokens += prompt_tokens
+                peak_prompt_tokens = max(peak_prompt_tokens, prompt_tokens)
                 last_completion, context_error = original_stream(url, payload, **kwargs)
                 episode.tokens += len(episode.engine.encode(last_completion))
                 return last_completion, context_error
@@ -172,28 +249,44 @@ class NativeLoop:
                 "_execute_tool": tool, "get_stream_response": capture,
                 "requests": SimpleNamespace(post=post, exceptions=requests.exceptions),
             }
-            result, stop = {}, "native_error"
+            result, native_stop = {}, "native_error"
             env = {f"{prefix}_BASE_URL": endpoint, f"{prefix}_MODEL": model}
             with patch.dict(native, bindings), patch.dict(os.environ, env), redirect_stdout(quiet):
                 try:
                     result = native["solve_query_with_tools"](
-                        query, return_trace=False, return_full_traj=False)
-                    stop = result.get("finish_reason", "native_return")
+                        query, **self.budgets, return_trace=False, return_full_traj=False)
+                    native_stop = result.get("finish_reason", "native_return")
                 except NativeDeadline:
-                    stop = "timeout"
+                    native_stop = "timeout"
                 except (RuntimeError, ValueError, TypeError, KeyError, requests.RequestException):
-                    stop = "native_error"
+                    native_stop = "native_error"
 
         # Use the actual final model turn. Some upstream convenience wrappers
         # strip the answer tags or synthesize a context-limit answer.
         final = last_completion.split("</think>", 1)[-1]
-        ranking, status, invalid, duplicates = protocol.submit(final, episode.visible)
-        if stop in {"timeout", "native_error"}:
-            ranking, status = [], stop
+        stop = native_stop
+        if stop != "timeout":
+            if last_error:
+                stop = last_error
+            elif "</answer>" in final:
+                stop = "answer"
+            elif ((result.get("tool_calls") or 0) >= self.budgets["tool_count_max"]
+                  or stop == "tool_count_limit_no_tool_or_answer"):
+                stop = "tool_count_limit"
+            elif stop == "empty_response" or (stop == "native_error" and request_number and not last_completion):
+                stop = "inference_error"
+            elif stop in {"native_return", "unknown"}:
+                stop = "no_final_answer"
+        ranking, status, invalid, duplicates = [], "no_submission", 0, 0
+        if stop == "answer" or (stop == "no_final_answer_after_tools_disabled" and final.strip()):
+            ranking, status, invalid, duplicates = protocol.submit(final, episode.visible)
         return {
             "searches": episode.searches, "reads": episode.reads, "actions": episode.actions,
             "ranking": ranking, "raw_submission": final, "status": status,
             "exploration_stop": stop, "invalid_ids": invalid, "duplicate_ids": duplicates,
+            "native_stop": native_stop, "exploration_failed": stop != "answer",
+            "context_overflows": context_overflows,
+            "peak_prompt_tokens": peak_prompt_tokens,
             "input_tokens": episode.input_tokens, "output_tokens": episode.tokens,
             "seconds": episode.cfg["timeout"] - episode.remaining(),
             "native_tool_calls": result.get("tool_calls"),

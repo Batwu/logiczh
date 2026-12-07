@@ -1,12 +1,16 @@
+import csv
 import json
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import requests
 
 from agent_search import clipped_pmrr, rankings, submit
-from agent_search_native import NativeLoop, ReplayStream
-from run_agent_search import Episode, Replay, compare, evaluate, metrics
+from agent_search_native import FINAL_RANKING, NativeLoop, ReplayStream
+from run_agent_search import Episode, Replay, Runtime, compare, evaluate, metrics
 from run_experiment import atomic_json, digest
 
 
@@ -24,11 +28,45 @@ class Retriever:
                             for i in range(1, 1 + topk)] for _ in queries]}
 
 
+def sse(*events):
+    return SimpleNamespace(
+        raise_for_status=lambda: None, close=lambda: None,
+        iter_lines=lambda **_: iter([*(("data: " + json.dumps(event)).encode() for event in events),
+                                     b"data: [DONE]"]),
+    )
+
+
+def completion(text):
+    return sse({"choices": [{"text": text, "finish_reason": "stop"}]})
+
+
+def http_error(message):
+    response = requests.Response()
+    response.status_code = 400
+    response._content = json.dumps({"error": {"message": message}}).encode()
+    response._content_consumed = True
+    return response
+
+
 class AgentSearchTests(unittest.TestCase):
+    def native_episode(self, agent, **budgets):
+        root = Path(__file__).resolve().parent
+        upstream = root / "external" / ("ABSeeker" if agent == "abseeker" else "OpenSeeker")
+        if not upstream.is_dir():
+            self.skipTest("Check out the official source under external to verify native loops.")
+        tokenizer = Tokenizer()
+        cfg = json.loads((root / "experiment_zhquest_v3_agent_search.json").read_text())
+        corpus = {f"Q{i}": {"title": f"文档{i}", "text": "正文"} for i in range(1, 101)}
+        scripted = Replay(agent, tokenizer)
+        episode = Episode(scripted, tokenizer, Retriever(), corpus, cfg, "full")
+        return NativeLoop(agent, upstream, "full", **budgets), episode, scripted
+
     def test_submissions_and_short_rankings(self):
         self.assertEqual(submit('<answer>{"ranked_doc_ids":["Q2","Q2","Q8",{}]}</answer>', {"Q2"}),
                          (["Q2"], "completed", 2, 1))
         self.assertEqual(submit("<answer>some prose</answer>", {})[1], "invalid_submission")
+        self.assertEqual(submit('<answer>{"ranked_doc_ids":[]}</answer>', {})[1], "empty_submission")
+        self.assertEqual(submit('<answer>{"ranked_doc_ids":["unknown"]}</answer>', {})[1], "invalid_submission")
         self.assertEqual(metrics([], {"Q2"})["recall_at_50"], 0)
         self.assertGreater(clipped_pmrr({"Q2": 2}, {}, "Q2"), 0)
         self.assertEqual(clipped_pmrr({}, {}, "Q2"), 0)
@@ -108,6 +146,158 @@ class AgentSearchTests(unittest.TestCase):
                 compare(folders, root / "out")
             compare(folders[:1], root / "out")
             self.assertNotIn(",base\n", (root / "out" / "comparison.csv").read_text(encoding="utf-8-sig"))
+
+    def test_context_and_budget_metadata(self):
+        runtime = Runtime.__new__(Runtime)
+        runtime.args = SimpleNamespace(endpoint="http://localhost:1/v1", context_window=None)
+        runtime.key = None
+        response = MagicMock(ok=True, is_redirect=False)
+        with patch("run_agent_search.requests.Session") as session:
+            session.return_value.__enter__.return_value.get.return_value = response
+            response.json.return_value = {"data": [{"id": "other", "max_model_len": 8},
+                                                   {"id": "agent", "max_model_len": 32768}]}
+            self.assertEqual(runtime.context_window("agent"), {"tokens": 32768, "source": "endpoint"})
+            runtime.args.context_window = 262144
+            with self.assertRaisesRegex(ValueError, "disagrees"):
+                runtime.context_window("agent")
+            response.json.return_value = {"data": [{"id": "agent"}]}
+            self.assertEqual(runtime.context_window("agent"), {"tokens": 262144, "source": "operator"})
+            runtime.args.context_window = None
+            self.assertEqual(runtime.context_window("agent"), {"tokens": None, "source": "unknown"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first, second = root / "first", root / "second"
+            manifest = {"dataset": {}, "queries": ["q"], "pairs": [], "pair_sha256": "test",
+                        "mode": "run", "config": {}, "system": "bm25", "retriever": {},
+                        "reading": "full", "agent": "abseeker",
+                        "native_limits": {"max_tokens": 16384, "tool_count_max": 200, "wall_seconds": 900},
+                        "inference_context": {"tokens": 32768, "source": "endpoint"}}
+            for folder in (first, second):
+                folder.mkdir()
+                for filename in ("comparison.csv", "logic.csv"):
+                    (folder / filename).write_text("route\nagent_ranking\n")
+                atomic_json(folder / "manifest.json", manifest)
+            compare((first, second), root / "out")
+            with (root / "out" / "comparison.csv").open(encoding="utf-8-sig") as report:
+                row = next(csv.DictReader(report))
+                self.assertEqual([row[key] for key in ("context_window_tokens", "max_tokens", "tool_count_max",
+                                                       "wall_seconds")], ["32768", "16384", "200", "900"])
+            for change in ({"inference_context": {"tokens": 262144, "source": "operator"}},
+                           {"native_limits": {**manifest["native_limits"], "max_tokens": 32768}}):
+                atomic_json(second / "manifest.json", {**manifest, **change})
+                with self.assertRaisesRegex(ValueError, "context window and budgets"):
+                    compare((first, second), root / "out")
+
+    def test_context_retry_and_forced_completion_keep_the_submission_format(self):
+        for agent in ("openseeker-v1", "openseeker-v2", "abseeker"):
+            with self.subTest(agent=agent):
+                native, episode, scripted = self.native_episode(agent, max_tokens=2048)
+                payloads = []
+
+                def respond(_, payload):
+                    payloads.append(payload)
+                    if len(payloads) == 1:
+                        return completion(scripted.tool("search", {"query": ["文档"]}))
+                    if len(payloads) == 2:
+                        if agent == "abseeker":
+                            return sse({"choices": [{"text": "部分推理"}]},
+                                       {"error": {"message": "maximum context length exceeded"}})
+                        return http_error("maximum context length exceeded")
+                    if len(payloads) == 3 and agent != "openseeker-v1":
+                        return completion("仍未提交")
+                    return completion('<answer>{"ranked_doc_ids":["Q1"]}</answer>')
+
+                result = native.run(episode, "文档", "http://localhost:1/v1", replay_post=respond)
+                self.assertEqual(result["exploration_stop"], "answer")
+                self.assertFalse(result["exploration_failed"])
+                self.assertEqual(result["ranking"], ["Q1"])
+                self.assertEqual(result["status"], "completed")
+                self.assertEqual([p["max_tokens"] for p in payloads[:3]], [2048, 2048, 1843])
+                self.assertIn(FINAL_RANKING, payloads[2]["prompt"])
+                self.assertIn(FINAL_RANKING, payloads[-1]["prompt"])
+                self.assertNotIn("as plain text", payloads[-1]["prompt"])
+                self.assertEqual(len(result["context_overflows"]), 1)
+                event = result["context_overflows"][0]
+                self.assertEqual(event["request"], 2)
+                self.assertEqual(event["source"], "sse" if agent == "abseeker" else "http")
+                self.assertGreaterEqual(result["peak_prompt_tokens"], event["prompt_tokens"])
+
+    def test_context_exhaustion_has_rrf_and_no_submission(self):
+        for agent in ("openseeker-v1", "openseeker-v2", "abseeker"):
+            with self.subTest(agent=agent):
+                native, episode, scripted = self.native_episode(agent, max_tokens=130)
+
+                def respond(current, payload):
+                    if not current.searches:
+                        return completion(scripted.tool("search", {"query": ["文档"]}))
+                    return sse({"error": {"code": "context_length_exceeded"}})
+
+                record = native.run(episode, "文档", "http://localhost:1/v1", replay_post=respond)
+                self.assertEqual(record["exploration_stop"], "context_token_limit")
+                self.assertTrue(record["exploration_failed"])
+                self.assertEqual(record["status"], "no_submission")
+                self.assertEqual(record["raw_submission"], "")
+                with tempfile.TemporaryDirectory() as tmp:
+                    folder = Path(tmp)
+                    (folder / "traces").mkdir()
+                    atomic_json(folder / "traces" / f"{digest('q')}.json", {**record, "query_id": "q"})
+                    evaluate(folder, {"queries": ["q"], "pairs": []}, {"q": {"Q1"}}, [])
+                    with (folder / "per_query.csv").open(encoding="utf-8-sig") as source:
+                        rows = {row["route"]: row for row in csv.DictReader(source)}
+                    self.assertEqual(rows["rrf_visible"]["recall_at_50"], "1.0")
+                    self.assertEqual(rows["rrf_visible"]["failed"], "1")
+                    self.assertEqual(rows["rrf_visible"]["context_overflow_count"], "1")
+                    self.assertEqual(rows["agent_ranking"]["submission_status"], "no_submission")
+
+    def test_abseeker_generic_http_error_is_not_context_exhaustion(self):
+        native, episode, _ = self.native_episode("abseeker")
+        record = native.run(episode, "文档", "http://localhost:1/v1",
+                            replay_post=lambda *_: http_error("invalid model name"))
+        self.assertEqual(record["native_stop"], "context_token_limit")
+        self.assertEqual(record["exploration_stop"], "inference_error")
+        self.assertEqual(record["context_overflows"], [])
+        self.assertEqual(record["status"], "no_submission")
+
+    def test_timeout_does_not_consume_a_late_submission(self):
+        native, episode, scripted = self.native_episode("openseeker-v2")
+        expired = False
+
+        def respond(current, payload):
+            nonlocal expired
+            if not current.searches:
+                return completion(scripted.tool("search", {"query": ["文档"]}))
+            expired = True
+            return completion('<answer>{"ranked_doc_ids":["Q1"]}</answer>')
+
+        with patch.object(episode, "remaining", side_effect=lambda: 0 if expired else 900):
+            record = native.run(episode, "文档", "http://localhost:1/v1", replay_post=respond)
+        self.assertEqual(record["exploration_stop"], "timeout")
+        self.assertEqual(record["status"], "no_submission")
+        self.assertEqual(record["context_overflows"], [])
+        self.assertIn("Q1", rankings(record)["rrf_visible"])
+
+    def test_tool_budget_and_empty_ranking_are_distinct(self):
+        for agent in ("openseeker-v1", "openseeker-v2", "abseeker"):
+            with self.subTest(agent=agent):
+                native, episode, scripted = self.native_episode(agent, tool_count_max=1)
+                payloads = []
+
+                def respond(current, payload):
+                    payloads.append(payload)
+                    if not current.searches:
+                        return completion(scripted.tool("search", {"query": ["文档"]}))
+                    return completion('<answer>{"ranked_doc_ids":[]}</answer>')
+
+                result = native.run(episode, "文档", "http://localhost:1/v1", replay_post=respond)
+                if agent == "openseeker-v1":
+                    self.assertEqual(len(payloads), 1)
+                    self.assertEqual(result["exploration_stop"], "tool_count_limit")
+                    self.assertEqual(result["status"], "no_submission")
+                else:
+                    self.assertIn(FINAL_RANKING, payloads[-1]["prompt"])
+                    self.assertEqual(result["exploration_stop"], "answer")
+                    self.assertEqual(result["status"], "empty_submission")
 
     def test_native_loop_uses_upstream_stop_and_blocks_sandbox(self):
         root = Path(__file__).resolve().parent

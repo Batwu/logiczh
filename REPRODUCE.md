@@ -274,8 +274,18 @@ for ABSeeker.
 python run_agent_search.py run --agent openseeker-v1 --reading full \
   --endpoint http://127.0.0.1:8000/v1 --upstream external/OpenSeeker \
   --model-revision YOUR_CHECKPOINT_REVISION --model-tokenizer /absolute/path/to/tokenizer.json \
+  --context-window 32768 \
   --output results/agent-search-openseeker-v1-full
 ```
+
+Set `--context-window` to the input-plus-output window actually configured on
+your inference server. This option records the value and does not change the
+server. If `/v1/models` reports `max_model_len` for the selected model, the runner
+records that value and checks it against any supplied value. Otherwise the
+manifest records the operator-supplied value, or an unknown window if omitted.
+Use `--max-tokens` or `--tool-count-max` to override the respective upstream
+defaults. The per-query wall deadline comes from `timeout` in the experiment
+configuration. The report merger requires matching windows and budgets.
 
 An authenticated inference server can use `AGENT_SEARCH_API_KEY`. For summary mode
 supply `--summary-endpoint`, `--summary-model` and `--summary-revision`, with
@@ -286,7 +296,12 @@ summary model and revision, and settings for each retriever. Repeating an identi
 traces. Use a different directory for a new experiment configuration.
 
 The output includes `manifest.json`, `traces/`, `ranking.parquet`,
-`per_query.csv`, `comparison.csv` and `logic.csv`. The logic table uses
+`per_query.csv`, `comparison.csv` and `logic.csv`. Per-query diagnostics
+record the exploration stop, context overflow count, peak prompt size, and
+submission status separately. A valid empty ranking counts as a submission.
+Earlier search results remain eligible for RRF after an unsuccessful stop.
+Historical traces without context measurements leave those fields blank.
+The logic table uses
 witness-supported query contrasts and clipped p-MRR at 50. Missing ranks are 51.
 The coverage column reports the proportion of document transitions whose document
 appears in at least one of the two Top-50 lists. Historical Search-R1 and DCI scores
@@ -298,7 +313,8 @@ Both `run` and `replay` use the upstream
 `solve_query_with_tools` and its original generation and stopping logic with
 ZhQuest search and reading callbacks. The runner replaces the QA task with the
 ranked-ID task. The agent submits its ranking at the upstream final-answer
-position. The upstream per-generation and tool-count defaults apply. The
+position. The adapter uses the same ranked-ID instruction in upstream forced
+completion prompts and retains the upstream retry and stopping branches. The
 configured wall-clock deadline remains active. v2 registers search and visit
 only, and requests for E2B tools are rejected in the dispatcher.
 
@@ -317,5 +333,5 @@ python run_agent_search.py replay --agent openseeker-v2 \
 Validated upstream revisions are
 [OpenSeeker e3dec1f](https://github.com/PolarSeeker/OpenSeeker/tree/e3dec1f727d87c5eaa93506e4882c67237647098)
 and [ABSeeker e953771](https://github.com/PolarSeeker/ABSeeker/tree/e9537715686b27617ec535ac8d6ea7bb25dd38cc).
-The manifest records the source and template hashes and the loaded upstream
-budget defaults.
+The manifest records the source and template hashes, the server window and
+its source, and the budgets used for the run.
