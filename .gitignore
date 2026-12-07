@@ -33,3 +33,9 @@
 !/test_dci.py
 !/test_experiment.py
 !/test_search_r1.py
+!/agent_search.py
+!/agent_search_native.py
+!/experiment_zhquest_v3_agent_search.json
+!/reevaluate.py
+!/run_agent_search.py
+!/test_agent_search.py

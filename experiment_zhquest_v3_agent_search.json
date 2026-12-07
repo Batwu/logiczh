@@ -1,0 +1,10 @@
+{
+  "dataset_config": "experiment_zhquest_v3.json",
+  "systems": ["bm25", "qwen3-4b"],
+  "preview_tokenizer": ".cache/huggingface/hub/models--Qwen--Qwen3-Embedding-0.6B/snapshots/97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3/tokenizer.json",
+  "backend_depth": 100,
+  "visible_depth": 5,
+  "snippet_tokens": 512,
+  "summary_tokens": 512,
+  "timeout": 900
+}

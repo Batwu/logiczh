@@ -1,0 +1,224 @@
+"""Run the upstream Seeker loops with local tools and no sandbox."""
+import ast
+from contextlib import redirect_stdout
+from inspect import signature
+import json
+import os
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import requests
+
+import agent_search as protocol
+
+SOURCES = {
+    "openseeker-v1": "src/llm_tool_openseeker.py",
+    "openseeker-v2": "src/llm_tool_openseeker_v2.py",
+    "abseeker": "src/llm_tool_abseeker.py",
+}
+
+
+class NativeDeadline(RuntimeError):
+    pass
+
+
+def load_upstream(source):
+    """Keep official loop bodies and parsers, with tool implementations bound locally."""
+    tree = ast.parse(source.read_text(), filename=str(source))
+
+    def is_tool_binding(node):
+        if isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            return module.startswith("tools.") or module == "prompts.sft_react"
+        return isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id in {"_search_web", "_visit_web"}
+            for target in node.targets)
+
+    tree.body = [node for node in tree.body if not is_tool_binding(node)]
+    namespace = {"__name__": "zhquest_native_upstream", "__file__": str(source)}
+    with patch.object(sys, "path", sys.path.copy()):
+        exec(compile(tree, str(source), "exec"), namespace)
+    return namespace
+
+
+def task_prompt(agent, tools):
+    prompt = protocol.TASK + "\n" + protocol.SUBMIT.removeprefix("搜索结束。")
+    if agent == "openseeker-v2":
+        # Its upstream Jinja template advertises the active tools at each step.
+        return prompt
+    prompt += "\n<tools>\n" + "\n".join(json.dumps(tool, ensure_ascii=False) for tool in tools) + "\n</tools>"
+    if agent == "abseeker":
+        return prompt + "\n工具格式：<tool_call><function=search><parameter=query>[\"关键词\"]</parameter></function></tool_call>。"
+    return prompt + ('\n工具格式：<tool_calls_begin><tool_call>{"name":"search",'
+                     '"arguments":{"query":["关键词"]}}</tool_call></tool_calls_end>。')
+
+
+def search_observation(episode, queries):
+    queries = [query.strip() for query in queries if query.strip()]
+    groups = json.loads(episode.search(queries))
+    blocks = []
+    for query, group in zip(queries, groups):
+        entries = [
+            f"{i}. [{hit['title']}]({hit['url']}) — {hit['id']}\n{hit['snippet']}"
+            for i, hit in enumerate(group, 1)
+        ]
+        blocks.append(f"本地搜索 {query!r} 返回 {len(group)} 篇文档：\n" + "\n\n".join(entries))
+    return "\n\n".join(blocks) or "没有执行有效查询。"
+
+
+def visit_observation(episode, urls, goal):
+    documents = json.loads(episode.visit(urls, goal))
+    blocks = []
+    for doc in documents:
+        if "error" in doc:
+            blocks.append(doc["error"])
+        elif "text" in doc:
+            blocks.append(f"文档 {doc['id']} 的完整原文：\n{doc['text']}")
+        else:
+            blocks.append(f"文档 {doc['id']}，阅读目标 {goal}。\n"
+                          f"Evidence in page: {doc['evidence']}\nSummary: {doc['summary']}")
+    return "\n\n".join(blocks) or "没有读取到文档。"
+
+
+class DeadlineResponse:
+    def __init__(self, response, remaining):
+        self.response = response
+        self.remaining = remaining
+
+    def __getattr__(self, name):
+        return getattr(self.response, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.response.close()
+
+    def iter_lines(self, **kwargs):
+        for line in self.response.iter_lines(**kwargs):
+            if self.remaining() <= 0:
+                raise NativeDeadline("Native episode wall-time limit reached")
+            yield line
+
+
+class NativeLoop:
+    def __init__(self, agent, upstream, reading):
+        self.agent = agent
+        self.source = Path(upstream).resolve() / SOURCES[agent]
+        self.upstream = load_upstream(self.source)
+        tools = protocol.tools_for(reading)
+        self.upstream["tools_all"] = tools
+        self.upstream["tools_visit"] = tools
+        prompt = task_prompt(agent, tools)
+        self.upstream["SYSTEM_PROMPT"] = prompt
+        self.upstream["developer_prompt"] = prompt
+        defaults = signature(self.upstream["solve_query_with_tools"]).parameters
+        self.defaults = {name: defaults[name].default for name in ("tool_count_max", "max_tokens")}
+
+    def run(self, episode, query, endpoint, key=None, replay_post=None):
+        native = self.upstream
+        model = protocol.AGENTS[self.agent][0]
+        prefix = "ABSEEKER" if self.agent == "abseeker" else "OPENSEEKER"
+        endpoint = protocol.compatible_url(endpoint, "/completions")
+
+        def tool(name, args, **kwargs):
+            episode.actions.append({"tool": name, "arguments": args})
+            if episode.remaining() <= 0:
+                return "Episode wall-time limit reached."
+            if name == "search":
+                queries = args.get("query")
+                if isinstance(queries, list) and all(isinstance(q, str) for q in queries):
+                    return search_observation(episode, queries)
+            elif name in {"visit", "visit_summary", "visit_web"}:
+                urls, goal = args.get("url"), args.get("goal")
+                urls = [urls] if isinstance(urls, str) else urls
+                if isinstance(urls, list) and all(isinstance(u, str) for u in urls) and isinstance(goal, str):
+                    return visit_observation(episode, urls, goal)
+            return "Invalid call. Available tools are search and visit."
+
+        original_stream = native["get_stream_response"]
+        last_completion = ""
+        with requests.Session() as session, open(os.devnull, "w") as quiet:
+            session.trust_env = False
+
+            def post(_url, *, json, stream, timeout):
+                remaining = episode.remaining()
+                if remaining <= 0:
+                    raise NativeDeadline("Native episode wall-time limit reached")
+                if replay_post is not None:
+                    response = replay_post(episode, json)
+                else:
+                    response = session.post(
+                        endpoint, json=json, stream=stream,
+                        timeout=tuple(min(value, remaining) for value in timeout),
+                        headers={"Authorization": f"Bearer {key}"} if key else {},
+                        allow_redirects=False,
+                    )
+                    if response.is_redirect:
+                        response.close()
+                        raise RuntimeError("Inference endpoint redirected the request")
+                return DeadlineResponse(response, episode.remaining)
+
+            def capture(url, payload, **kwargs):
+                nonlocal last_completion
+                episode.input_tokens += len(episode.engine.encode(payload["prompt"]))
+                last_completion, context_error = original_stream(url, payload, **kwargs)
+                episode.tokens += len(episode.engine.encode(last_completion))
+                return last_completion, context_error
+
+            bindings = {
+                "_execute_tool": tool, "get_stream_response": capture,
+                "requests": SimpleNamespace(post=post, exceptions=requests.exceptions),
+            }
+            result, stop = {}, "native_error"
+            env = {f"{prefix}_BASE_URL": endpoint, f"{prefix}_MODEL": model}
+            with patch.dict(native, bindings), patch.dict(os.environ, env), redirect_stdout(quiet):
+                try:
+                    result = native["solve_query_with_tools"](
+                        query, return_trace=False, return_full_traj=False)
+                    stop = result.get("finish_reason", "native_return")
+                except NativeDeadline:
+                    stop = "timeout"
+                except (RuntimeError, ValueError, TypeError, KeyError, requests.RequestException):
+                    stop = "native_error"
+
+        # Use the actual final model turn. Some upstream convenience wrappers
+        # strip the answer tags or synthesize a context-limit answer.
+        final = last_completion.split("</think>", 1)[-1]
+        ranking, status, invalid, duplicates = protocol.submit(final, episode.visible)
+        if stop in {"timeout", "native_error"}:
+            ranking, status = [], stop
+        return {
+            "searches": episode.searches, "reads": episode.reads, "actions": episode.actions,
+            "ranking": ranking, "raw_submission": final, "status": status,
+            "exploration_stop": stop, "invalid_ids": invalid, "duplicate_ids": duplicates,
+            "input_tokens": episode.input_tokens, "output_tokens": episode.tokens,
+            "seconds": episode.cfg["timeout"] - episode.remaining(),
+            "native_tool_calls": result.get("tool_calls"),
+        }
+
+
+class ReplayStream:
+    """Feed fixed completions through the official SSE reader and agent loop."""
+    def __init__(self, query, scripted):
+        self.query = query
+        self.scripted = scripted
+        self.turn = 0
+
+    def __call__(self, episode, payload):
+        self.turn += 1
+        if self.turn == 1:
+            text = self.scripted.tool("search", {"query": [self.query, self.query]})
+        elif self.turn == 2 and episode.visible:
+            text = self.scripted.tool("visit", {"url": protocol.URI + next(iter(episode.visible)), "goal": "核查正文"})
+        else:
+            text = "<answer>" + json.dumps({"ranked_doc_ids": list(episode.visible)}) + "</answer>"
+        return SimpleNamespace(
+            raise_for_status=lambda: None, close=lambda: None,
+            iter_lines=lambda **_: iter([
+                ("data: " + json.dumps({"choices": [{"text": text, "finish_reason": "stop"}]})).encode(),
+                b"data: [DONE]",
+            ]),
+        )

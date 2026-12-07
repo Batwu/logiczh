@@ -223,3 +223,99 @@ python run_rerank.py --base-systems bm25 bge-large --top-k 20 --per-template 2 -
 Each Base and K combination freezes query IDs, corpus IDs, original order, source ranking hash, and dataset fingerprint in `candidates.json`. All selected methods rerank those exact candidates. Ties preserve Base order. `--methods base` scores the unmodified candidate order without inference. Omit `--per-template` for full evaluation and use the same `--top-k` across methods in each comparison. Each method writes per-query checkpoints, original candidate coverage, rankings, and nDCG@10, Recall@10 and MRR@10. The comparison CSV includes all completed methods sharing the frozen pool, including methods run in separate invocations. Use a separate `--output-dir` when changing a method's inference settings.
 
 The general-purpose baselines use BGE's pair classifier and the Qwen3 reranker's yes/no scoring template with a Chinese task instruction. Both use an 8,192-token input limit per pair.
+
+## ZhQuest agent search
+
+The agent runner evaluates RRF over the documents shown to the agent, RRF over the
+backend results, and the agent's submitted ranking. Each agent
+episode is run once per retrieval and reading configuration. The shared backend
+records up to 100 results per subquery and shows the agent up to five. The official agent controls search and reading through its own tool-call budget.
+The runner supports full original text and a separately configured evidence summarizer.
+The tool interface follows [BrowseComp-Plus](https://github.com/texttron/BrowseComp-Plus),
+and the separate backend and visible retrieval depths follow the design in
+[Reproducing Set-Compositional Complex Information Retrieval](https://arxiv.org/html/2605.03824v1#S4.SS1).
+
+### Offline verification
+
+Use the frozen data archive and the cached Qwen3-Embedding-0.6B tokenizer. Set
+`--preview-tokenizer` to the local tokenizer JSON if your cache lives elsewhere.
+Replay uses real retrieval, the official upstream loop, and fixed model and
+summary responses. Place the official checkouts in `external/OpenSeeker` and
+`external/ABSeeker`, or pass `--upstream` to select another checkout.
+
+```bash
+python -m unittest test_agent_search
+python run_agent_search.py replay --agent openseeker-v1 --reading full --output results/agent-search-native-only-replay-v1
+python run_agent_search.py replay --agent openseeker-v2 --reading full --output results/agent-search-native-only-replay-v2
+python run_agent_search.py replay --agent abseeker --sample logic --output results/agent-search-native-only-replay-ab-logic
+python run_agent_search.py evaluate --output results/agent-search-native-only-replay-ab-logic
+python run_agent_search.py compare --runs results/agent-search-native-only-replay-v1 results/agent-search-native-only-replay-v2 --output results/agent-search-native-only-replay-comparison
+```
+
+The default sample contains 24 stratified queries. Use `--sample logic` for 12
+evidence-supported operator pairs, or `--sample full` for all 3,222 queries.
+The two RRF routes use the first response for an identical trimmed query, while
+repeated executions still consume budget. Compare these outputs with rankings from
+the separate Base experiment using the same dataset, query IDs, metric cutoffs and
+retrieval backend. Use `--system qwen3-4b --device cuda` to use the
+existing dense backend and its locked weights.
+
+### Live inference
+
+Use a self-managed OpenAI-compatible completion server serving the selected
+official checkpoint. Pass the server's API base ending in `/v1`, the deployed
+checkpoint revision, its tokenizer JSON, and the corresponding official checkout.
+The checkout supplies the official Jinja template; its contents are hashed in the
+run manifest. Use the [OpenSeeker checkout](https://github.com/PolarSeeker/OpenSeeker)
+for v1/v2 and the [ABSeeker checkout](https://github.com/PolarSeeker/ABSeeker)
+for ABSeeker.
+
+```bash
+python run_agent_search.py run --agent openseeker-v1 --reading full \
+  --endpoint http://127.0.0.1:8000/v1 --upstream external/OpenSeeker \
+  --model-revision YOUR_CHECKPOINT_REVISION --model-tokenizer /absolute/path/to/tokenizer.json \
+  --output results/agent-search-openseeker-v1-full
+```
+
+An authenticated inference server can use `AGENT_SEARCH_API_KEY`. For summary mode
+supply `--summary-endpoint`, `--summary-model` and `--summary-revision`, with
+`AGENT_SEARCH_SUMMARY_API_KEY` if needed. Use the same summarizer and configuration
+for all agent comparisons. Compare full-text runs together and summary runs
+together. The report merger checks the loop, reading mode, preview tokenizer,
+summary model and revision, and settings for each retriever. Repeating an identical invocation resumes saved per-query
+traces. Use a different directory for a new experiment configuration.
+
+The output includes `manifest.json`, `traces/`, `ranking.parquet`,
+`per_query.csv`, `comparison.csv` and `logic.csv`. The logic table uses
+witness-supported query contrasts and clipped p-MRR at 50. Missing ranks are 51.
+The coverage column reports the proportion of document transitions whose document
+appears in at least one of the two Top-50 lists. Historical Search-R1 and DCI scores
+retain the configurations documented in the existing experiment results.
+
+### Native loops
+
+Both `run` and `replay` use the upstream
+`solve_query_with_tools` and its original generation and stopping logic with
+ZhQuest search and reading callbacks. The runner replaces the QA task with the
+ranked-ID task. The agent submits its ranking at the upstream final-answer
+position. The upstream per-generation and tool-count defaults apply. The
+configured wall-clock deadline remains active. v2 registers search and visit
+only, and requests for E2B tools are rejected in the dispatcher.
+
+Historical controlled runs can still be re-evaluated from their saved traces.
+Use a new output directory for new runs.
+
+For an offline test of the **actual upstream loop**, supply its checkout to the
+native replay mode. This uses a scripted SSE response at the transport boundary,
+so parsing, dispatch and termination still run through the upstream code.
+
+```bash
+python run_agent_search.py replay --agent openseeker-v2 \
+  --upstream external/OpenSeeker --output results/agent-search-native-replay-v2
+```
+
+Validated upstream revisions are
+[OpenSeeker e3dec1f](https://github.com/PolarSeeker/OpenSeeker/tree/e3dec1f727d87c5eaa93506e4882c67237647098)
+and [ABSeeker e953771](https://github.com/PolarSeeker/ABSeeker/tree/e9537715686b27617ec535ac8d6ea7bb25dd38cc).
+The manifest records the source and template hashes and the loaded upstream
+budget defaults.
