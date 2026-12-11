@@ -4,9 +4,11 @@ import csv
 import fcntl
 import json
 from math import log2
+import multiprocessing
 import random
 import time
 from collections import defaultdict
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from pathlib import Path
 
 import pyarrow as pa
@@ -19,7 +21,7 @@ import agent_search_native as native_protocol
 from reevaluate import logic_evidence
 from run_experiment import ROOT, atomic_json, digest, file_sha, load_config, prepare_dataset, write_csv
 from run_search_r1 import select_queries
-from search_r1_retrieval import ZhQuestRetriever
+from search_r1_retrieval import BM25, ZhQuestRetriever
 
 DEFAULT = ROOT / "experiment_zhquest_v3_agent_search.json"
 VALID_SUBMISSIONS = {"completed", "empty_submission"}
@@ -331,6 +333,61 @@ def positive_int(value):
     return number
 
 
+_worker_state = None
+
+
+def run_query(query, args, cfg, lookup, retriever, preview, native, runtime):
+    engine = runtime or Replay(args.agent, preview)
+    episode = Episode(engine, preview, retriever, lookup, cfg, args.reading)
+    scripted_sse = None if runtime else native_protocol.ReplayStream(query["text"], engine)
+    record = native.run(episode, query["text"], args.endpoint or "http://127.0.0.1:8000/v1",
+                        key=runtime.key if runtime else None, replay_post=scripted_sse)
+    return {**record, "query_id": query["id"]}
+
+
+def init_worker(args, cfg, base, corpus, canonical, preview_path):
+    global _worker_state
+    preview = Tokenizer.from_file(str(preview_path))
+    runtime = Runtime(args) if args.mode == "run" else None
+    native = native_protocol.NativeLoop(args.agent, args.upstream, args.reading,
+                                        max_tokens=args.max_tokens, tool_count_max=args.tool_count_max)
+    retriever = ZhQuestRetriever(corpus, canonical, args.system, base, args.device,
+                                 ROOT / ".cache/agent-search", offline=True)
+    lookup = {row["id"]: row for row in corpus}
+    _worker_state = (args, cfg, lookup, retriever, preview, native, runtime)
+
+
+def run_worker_query(query):
+    return run_query(query, *_worker_state)
+
+
+def parallel_records(queries, workers, initargs):
+    if not queries:
+        return
+    worker_count = min(workers, len(queries))
+    # Spawn isolates the upstream monkey patches and avoids inheriting any native
+    # tokenizer or CUDA state from the runner. Keep at most one task per worker.
+    with ProcessPoolExecutor(max_workers=worker_count,
+                             mp_context=multiprocessing.get_context("spawn"),
+                             initializer=init_worker, initargs=initargs) as pool:
+        pending = {pool.submit(run_worker_query, q): q["id"]
+                   for q in queries[:workers]}
+        tasks = iter(queries[workers:])
+        while pending:
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            # Write every completed result before pulling the next wave of tasks.
+            for future in done:
+                qid = pending.pop(future)
+                record = future.result()
+                if record["query_id"] != qid:
+                    raise ValueError(f"Worker returned a different query ID: {qid}")
+                yield record
+            for _ in done:
+                query = next(tasks, None)
+                if query is not None:
+                    pending[pool.submit(run_worker_query, query)] = query["id"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["replay", "run", "evaluate", "compare"])
@@ -339,6 +396,8 @@ def main():
     parser.add_argument("--system", default="bm25")
     parser.add_argument("--reading", choices=["full", "summary"], default="full")
     parser.add_argument("--sample", choices=["smoke", "logic", "full"], default="smoke")
+    parser.add_argument("--workers", type=positive_int, default=1,
+                        help="Concurrent query episodes (multiple workers support BM25)")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--runs", nargs="+", type=Path)
     parser.add_argument("--device", default="cpu")
@@ -355,6 +414,8 @@ def main():
     parser.add_argument("--summary-model")
     parser.add_argument("--summary-revision")
     args = parser.parse_args()
+    if args.workers > 1 and (args.mode not in {"run", "replay"} or args.system != "bm25"):
+        parser.error("--workers above 1 requires run or replay with --system bm25")
     if args.context_window is not None and args.mode != "run":
         parser.error("--context-window applies only to live inference")
     if args.mode == "compare":
@@ -393,6 +454,7 @@ def main():
             return
         if args.system not in cfg["systems"]:
             parser.error(f"unknown retriever: {args.system}")
+        started = time.monotonic()
         chosen_pairs = []
         if args.sample == "logic":
             eligible = sorted({e["pair_id"] for e in evidence if e["witness_supported"] and not e["direction_control"]})
@@ -409,14 +471,19 @@ def main():
             context = runtime.context_window(model) if runtime else {"tokens": None, "source": "replay"}
         except ValueError as exc:
             parser.error(str(exc))
-        lookup = {row["id"]: row for row in corpus}
-        retriever = ZhQuestRetriever(corpus, [q["text"] for q in queries], args.system, base, args.device,
-                                     ROOT / ".cache/agent-search", offline=True)
+        canonical = [q["text"] for q in queries]
+        if args.workers == 1:
+            lookup = {row["id"]: row for row in corpus}
+            retriever = ZhQuestRetriever(corpus, canonical, args.system, base, args.device,
+                                         ROOT / ".cache/agent-search", offline=True)
+            retriever_info = retriever.info
+        else:
+            retriever_info = BM25.metadata(base["bm25"])
         manifest = {"config": cfg, "dataset": dataset, "queries": [q["id"] for q in selected],
                     "pairs": chosen_pairs, "pair_sha256": file_sha(pair_path),
                     "agent": args.agent, "model": model, "revision": args.model_revision,
-                    "system": args.system,
-                    "mode": args.mode, "loop": "native", "retriever": retriever.info, "reading": args.reading,
+                    "system": args.system, "workers": args.workers,
+                    "mode": args.mode, "loop": "native", "retriever": retriever_info, "reading": args.reading,
                     "preview_tokenizer_sha256": file_sha(preview_path),
                     "implementation": implementation,
                     "endpoint": args.endpoint, "summary_endpoint": args.summary_endpoint,
@@ -429,17 +496,23 @@ def main():
         if manifest_path.exists() and json.loads(manifest_path.read_text()) != manifest:
             raise ValueError("Run configuration changed; select a new output directory")
         atomic_json(manifest_path, manifest)
-        (args.output / "traces").mkdir(exist_ok=True)
-        for query in selected:
-            path = args.output / "traces" / f"{digest(query['id'])}.json"
-            if path.exists():
-                continue
-            engine = runtime or Replay(args.agent, preview)
-            episode = Episode(engine, preview, retriever, lookup, cfg, args.reading)
-            scripted_sse = None if runtime else native_protocol.ReplayStream(query["text"], engine)
-            record = native.run(episode, query["text"], args.endpoint or "http://127.0.0.1:8000/v1",
-                                key=runtime.key if runtime else None, replay_post=scripted_sse)
-            atomic_json(path, {**record, "query_id": query["id"]})
+        trace_dir = args.output / "traces"
+        trace_dir.mkdir(exist_ok=True)
+        todo = [q for q in selected if not (trace_dir / f"{digest(q['id'])}.json").exists()]
+        if args.workers == 1:
+            records = (run_query(q, args, cfg, lookup, retriever, preview, native, runtime) for q in todo)
+        else:
+            records = parallel_records(todo, args.workers, (args, cfg, base, corpus, canonical, preview_path))
+        for record in records:
+            atomic_json(trace_dir / f"{digest(record['query_id'])}.json", record)
+        elapsed = time.monotonic() - started
+        atomic_json(args.output / "run_stats.json", {
+            "workers": args.workers,
+            "completed_this_invocation": len(todo),
+            "resumed_from_traces": len(selected) - len(todo),
+            "wall_seconds": elapsed,
+            "queries_per_hour": 3600 * len(todo) / elapsed if todo and elapsed else None,
+        })
         evaluate(args.output, manifest, gold, evidence)
 
 

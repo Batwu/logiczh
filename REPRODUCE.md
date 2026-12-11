@@ -270,6 +270,30 @@ run manifest. Use the [OpenSeeker checkout](https://github.com/PolarSeeker/OpenS
 for v1/v2 and the [ABSeeker checkout](https://github.com/PolarSeeker/ABSeeker)
 for ABSeeker.
 
+On AutoDL, start one vLLM server for the selected checkpoint. Set the exact
+model ID as served name. Here is a 32K, two-episode configuration for ABSeeker:
+
+```bash
+.venv-vllm/bin/vllm serve "$MODEL_DIR" \
+  --served-model-name PolarSeeker/ABSeeker-4B-RL \
+  --host 127.0.0.1 --port 8000 --dtype bfloat16 --language-model-only \
+  --max-model-len 32768 --max-num-seqs 2 --enable-prefix-caching
+```
+
+For OpenSeeker, use its model directory and served name and omit
+`--language-model-only`. Check the installed vLLM version and its startup logs
+for prefix-cache support on the chosen model. The server's `/metrics` exposes
+`prefix_cache_hits`, `prefix_cache_queries`, preemptions and KV cache usage.
+
+For BM25, set `--workers 2` in the runner command to start two independent
+query episodes against the same server. The default is one worker. Try four
+only after checking throughput, submissions and timeouts at two. Each episode
+has its own tool state and deadline. Use a new output directory for each
+worker count or server settings change. To measure caching and batching
+separately, run the same smoke sample with one worker and caching off, one
+worker and caching on, then two workers with caching on. Record the vLLM
+version and launch command alongside the results. Add `--workers 2` to the runner command below for parallel inference.
+
 ```bash
 python run_agent_search.py run --agent openseeker-v1 --reading full \
   --endpoint http://127.0.0.1:8000/v1 --upstream external/OpenSeeker \
@@ -296,7 +320,10 @@ summary model and revision, and settings for each retriever. Repeating an identi
 traces. Use a different directory for a new experiment configuration.
 
 The output includes `manifest.json`, `traces/`, `ranking.parquet`,
-`per_query.csv`, `comparison.csv` and `logic.csv`. Per-query diagnostics
+`per_query.csv`, `comparison.csv`, `logic.csv` and `run_stats.json`. The run
+statistics record elapsed wall time, new and resumed query counts, and queries
+per hour for this invocation. Use this throughput to estimate full-run time.
+Per-query diagnostics
 record the exploration stop, context overflow count, peak prompt size, and
 submission status separately. A valid empty ranking counts as a submission.
 Earlier search results remain eligible for RRF after an unsuccessful stop.
