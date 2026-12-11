@@ -110,6 +110,19 @@ class AgentSearchTests(unittest.TestCase):
             self.assertIn("rrf_visible,1,1,0.0,1.0", expected)
             self.assertNotIn("\nbase,", expected)
 
+    def test_visit_extracts_visible_document_ids_from_urls(self):
+        tokenizer = Tokenizer()
+        episode = Episode(Replay("abseeker", tokenizer), tokenizer, None,
+                          {"Q1": {"title": "已见文档", "text": "正文"},
+                           "Q2": {"title": "未见文档", "text": "正文"}}, {"timeout": 60}, "full")
+        episode.visible["Q1"] = "已见文档"
+        accepted = ["zhquest://doc/Q1", " Q1 ", "https://zhquest://doc/Q1",
+                    "https://example.com/Q1", "https://example.com/Q2?doc=Q1"]
+        rejected = ["Q2", "https://zhquest://doc/Q2", "https://example.com/no-id", "https://example.com/Q10"]
+        results = json.loads(episode.visit(accepted + rejected, "验证"))
+        self.assertEqual([result.get("id") for result in results], ["Q1"] * len(accepted) + [None] * len(rejected))
+        self.assertTrue(all("error" in result for result in results[len(accepted):]))
+
     def test_duplicate_queries_and_full_read(self):
         first = {"query": "A", "visible": [{"id": "Q2"}], "backend": [{"id": "Q2"}]}
         repeat = {"query": " A ", "visible": [{"id": "Q1"}], "backend": [{"id": "Q1"}]}
@@ -258,6 +271,39 @@ class AgentSearchTests(unittest.TestCase):
         self.assertEqual(record["exploration_stop"], "inference_error")
         self.assertEqual(record["context_overflows"], [])
         self.assertEqual(record["status"], "no_submission")
+
+    def test_abseeker_retries_only_invalid_final_rankings(self):
+        valid = '<answer>{"ranked_doc_ids":["Q1"]}</answer>'
+        invalid = '<answer>{"ranked_doc_ids":["Q1"]</answer>'
+        for raw in (valid, invalid):
+            with self.subTest(raw=raw):
+                native, episode, scripted = self.native_episode("abseeker")
+                search_response = completion(scripted.tool("search", {"query": ["文档"]}))
+                final_response = completion(raw)
+                search_response.is_redirect = final_response.is_redirect = False
+                repair_response = MagicMock(is_redirect=False)
+                repair_response.json.return_value = {"choices": [{"text": '{"ranked_doc_ids":["Q2"]}'}]}
+                with patch("agent_search_native.requests.Session") as factory:
+                    post = factory.return_value.__enter__.return_value.post
+                    post.side_effect = [search_response, final_response, repair_response]
+                    record = native.run(episode, "文档", "http://localhost:1/v1", key="example")
+                self.assertEqual(record["raw_submission"], raw)
+                self.assertEqual(record["status"], "completed")
+                self.assertEqual(post.call_args_list[0].kwargs["timeout"], (10, 150))
+                if raw == valid:
+                    self.assertEqual(post.call_count, 2)
+                    self.assertEqual(record["ranking"], ["Q1"])
+                    continue
+                self.assertEqual(post.call_count, 3)
+                self.assertEqual(record["original_submission_status"], "invalid_submission")
+                self.assertEqual(record["structured_submission_status"], "completed")
+                self.assertEqual(record["ranking"], ["Q2"])
+                request = post.call_args.kwargs
+                self.assertEqual(request["headers"], {"Authorization": "Bearer example"})
+                self.assertIn("本地搜索", request["json"]["prompt"])
+                schema = request["json"]["structured_outputs"]["json"]
+                self.assertEqual(schema["properties"]["ranked_doc_ids"]["items"]["enum"],
+                                 ["Q1", "Q2", "Q3", "Q4", "Q5"])
 
     def test_timeout_does_not_consume_a_late_submission(self):
         native, episode, scripted = self.native_episode("openseeker-v2")

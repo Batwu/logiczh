@@ -67,7 +67,16 @@ def task_prompt(agent, tools):
         return prompt
     prompt += "\n<tools>\n" + "\n".join(json.dumps(tool, ensure_ascii=False) for tool in tools) + "\n</tools>"
     if agent == "abseeker":
-        return prompt + "\n工具格式：<tool_call><function=search><parameter=query>[\"关键词\"]</parameter></function></tool_call>。"
+        return prompt + (
+            '\n工具格式：\n'
+            '<tool_call>\n'
+            '<function=search>\n'
+            '<parameter=query>\n'
+            '["关键词"]\n'
+            '</parameter>\n'
+            '</function>\n'
+            '</tool_call>'
+        )
     return prompt + ('\n工具格式：<tool_calls_begin><tool_call>{"name":"search",'
                      '"arguments":{"query":["关键词"]}}</tool_call></tool_calls_end>。')
 
@@ -97,6 +106,47 @@ def visit_observation(episode, urls, goal):
             blocks.append(f"文档 {doc['id']}，阅读目标 {goal}。\n"
                           f"Evidence in page: {doc['evidence']}\nSummary: {doc['summary']}")
     return "\n\n".join(blocks) or "没有读取到文档。"
+
+
+def structured_rank_response(endpoint, model, key, episode, prompt):
+    remaining = episode.remaining()
+    if remaining <= 0:
+        return None, "timeout"
+    items = {"type": "string"}
+    if episode.visible:
+        items["enum"] = sorted(episode.visible)
+    schema = {
+        "type": "object",
+        "properties": {"ranked_doc_ids": {
+            "type": "array", "items": items, "maxItems": 50 if episode.visible else 0,
+        }},
+        "required": ["ranked_doc_ids"],
+        "additionalProperties": False,
+    }
+    connect_timeout = min(3, remaining / 2)
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.post(endpoint, json={
+                "model": model, "prompt": prompt, "stream": False, "temperature": 0,
+                "max_tokens": 1024, "structured_outputs": {"json": schema},
+            }, headers={"Authorization": f"Bearer {key}"} if key else {},
+                timeout=(connect_timeout, remaining - connect_timeout), allow_redirects=False)
+            if response.is_redirect:
+                return None, "inference_error"
+            response.raise_for_status()
+            text = response.json()["choices"][0]["text"]
+    except requests.Timeout:
+        return None, "timeout"
+    except (requests.RequestException, KeyError, IndexError, TypeError, ValueError):
+        return None, "inference_error"
+    if isinstance(text, str):
+        episode.tokens += len(episode.engine.encode(text))
+    if episode.remaining() <= 0:
+        return text, "timeout"
+    if not isinstance(text, str):
+        return None, "invalid_submission"
+    return text, None
 
 
 class DeadlineResponse:
@@ -164,10 +214,12 @@ class NativeLoop:
             "max_tokens": self.defaults["max_tokens"] if max_tokens is None else max_tokens,
             "tool_count_max": self.defaults["tool_count_max"] if tool_count_max is None else tool_count_max,
         }
+        self.stream_timeouts = {"max_idle_seconds": 120, "read_timeout": 150} if agent == "abseeker" else {}
 
     def run(self, episode, query, endpoint, key=None, replay_post=None):
         native = self.upstream
         model = protocol.AGENTS[self.agent][0]
+        allow_structured_submission = self.agent == "abseeker" and replay_post is None
         prefix = "ABSEEKER" if self.agent == "abseeker" else "OPENSEEKER"
         endpoint = protocol.compatible_url(endpoint, "/completions")
 
@@ -241,6 +293,7 @@ class NativeLoop:
                 prompt_tokens = len(episode.engine.encode(payload["prompt"]))
                 episode.input_tokens += prompt_tokens
                 peak_prompt_tokens = max(peak_prompt_tokens, prompt_tokens)
+                kwargs.update(self.stream_timeouts)
                 last_completion, context_error = original_stream(url, payload, **kwargs)
                 episode.tokens += len(episode.engine.encode(last_completion))
                 return last_completion, context_error
@@ -254,7 +307,8 @@ class NativeLoop:
             with patch.dict(native, bindings), patch.dict(os.environ, env), redirect_stdout(quiet):
                 try:
                     result = native["solve_query_with_tools"](
-                        query, **self.budgets, return_trace=False, return_full_traj=False)
+                        query, **self.budgets, return_trace=False,
+                        return_full_traj=allow_structured_submission)
                     native_stop = result.get("finish_reason", "native_return")
                 except NativeDeadline:
                     native_stop = "timeout"
@@ -280,9 +334,29 @@ class NativeLoop:
         ranking, status, invalid, duplicates = [], "no_submission", 0, 0
         if stop == "answer" or (stop == "no_final_answer_after_tools_disabled" and final.strip()):
             ranking, status, invalid, duplicates = protocol.submit(final, episode.visible)
+        structured = {}
+        if (allow_structured_submission and stop == "answer" and status == "invalid_submission"
+                and result.get("full_traj") and episode.remaining() > 0):
+            suffix = native["template"].render(messages=[{
+                "role": "user",
+                "content": ("搜索已结束。根据上面的原始问题和检索证据，按相关程度提交最多50个"
+                            "符合全部条件的已见文档ID。只输出含 ranked_doc_ids 的 JSON。"
+                            "无符合项时使用空数组。"),
+            }], tools=[], add_generation_prompt=True, enable_thinking=False)
+            structured_prompt = result["full_traj"] + suffix
+            structured_prompt_tokens = len(episode.engine.encode(structured_prompt))
+            episode.input_tokens += structured_prompt_tokens
+            peak_prompt_tokens = max(peak_prompt_tokens, structured_prompt_tokens)
+            text, structured_status = structured_rank_response(endpoint, model, key, episode, structured_prompt)
+            structured["original_submission_status"] = status
+            if structured_status is None:
+                ranking, status, invalid, duplicates = protocol.submit(f"<answer>{text}</answer>", episode.visible)
+                structured_status = status
+            structured.update(structured_submission=text, structured_submission_status=structured_status)
         return {
             "searches": episode.searches, "reads": episode.reads, "actions": episode.actions,
             "ranking": ranking, "raw_submission": final, "status": status,
+            **structured,
             "exploration_stop": stop, "invalid_ids": invalid, "duplicate_ids": duplicates,
             "native_stop": native_stop, "exploration_failed": stop != "answer",
             "context_overflows": context_overflows,

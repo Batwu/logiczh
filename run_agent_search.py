@@ -6,6 +6,7 @@ import json
 from math import log2
 import multiprocessing
 import random
+import re
 import time
 from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
@@ -83,6 +84,18 @@ class Runtime:
         }, seconds, self.summary_key)
         return result["choices"][0]["message"]["content"], result.get("usage")
 
+    def check_endpoint_after_error(self):
+        url = protocol.compatible_url(self.args.endpoint, "/models")
+        try:
+            with requests.Session() as session:
+                session.trust_env = False
+                response = session.get(url, timeout=(3, 5), allow_redirects=False,
+                                       headers={"Authorization": f"Bearer {self.key}"} if self.key else {})
+                if response.status_code >= 500:
+                    response.raise_for_status()
+        except requests.RequestException as exc:
+            raise RuntimeError("Inference service unavailable. Resume this run after restoring it.") from exc
+
 
 class Replay:
     """Fixed native-format responses exercise the real tool and scoring paths."""
@@ -152,10 +165,13 @@ class Episode:
             if self.remaining() <= 0:
                 break
             doc_id = url.removeprefix(protocol.URI) if url.startswith(protocol.URI) else None
+            if doc_id not in self.visible:
+                doc_id = next((candidate for candidate in re.findall(r"Q[0-9]+", url)
+                               if candidate in self.visible), doc_id)
             event = {"id": doc_id, "goal": goal, "status": "invalid_reference"}
             self.reads.append(event)
             if doc_id not in self.visible:
-                responses.append({"error": "Use a document reference returned by search."})
+                responses.append({"error": "Use a document ID returned by search."})
                 continue
             doc = self.corpus[doc_id]
             body = doc["title"] + "\n" + doc["text"]
@@ -266,6 +282,8 @@ def evaluate(folder, manifest, gold, evidence):
         deep = {h["id"] for s in record["searches"] for h in s["backend"]}
         stop = record["exploration_stop"]
         submission_failed = record["status"] not in VALID_SUBMISSIONS
+        original_status = record.get("original_submission_status", record["status"])
+        structured_status = record.get("structured_submission_status")
         exploration_failed = record.get("exploration_failed", stop in {
             "exploration_error", "native_error", "timeout", "context_token_limit",
         })
@@ -285,6 +303,12 @@ def evaluate(folder, manifest, gold, evidence):
                              "total_tokens", 0) for e in record["reads"]),
                          "seconds": record["seconds"],
                          "exploration_stop": stop, "submission_status": record["status"],
+                         "original_submission_status": original_status,
+                         "structured_submission_status": structured_status,
+                         "original_submission_valid": int(original_status in VALID_SUBMISSIONS),
+                         "structured_submission_attempted": int(structured_status is not None),
+                         "structured_submission_valid": (int(structured_status in VALID_SUBMISSIONS)
+                                                         if structured_status is not None else None),
                          "context_overflow_count": len(overflows) if overflows is not None else None,
                          "peak_prompt_tokens": record.get("peak_prompt_tokens"),
                          "exploration_failed": int(exploration_failed),
@@ -297,7 +321,8 @@ def evaluate(folder, manifest, gold, evidence):
         subset = [row for row in rows if row["route"] == route]
         summary = {"route": route, "query_count": len(subset)}
         for field in subset[0]:
-            if field in {"route", "query_id", "exploration_stop", "submission_status"}:
+            if field in {"route", "query_id", "exploration_stop", "submission_status",
+                         "original_submission_status", "structured_submission_status"}:
                 continue
             values = [row[field] for row in subset if row[field] is not None]
             summary[field] = sum(values) / len(values) if values else None
@@ -342,6 +367,8 @@ def run_query(query, args, cfg, lookup, retriever, preview, native, runtime):
     scripted_sse = None if runtime else native_protocol.ReplayStream(query["text"], engine)
     record = native.run(episode, query["text"], args.endpoint or "http://127.0.0.1:8000/v1",
                         key=runtime.key if runtime else None, replay_post=scripted_sse)
+    if runtime is not None and args.workers > 1 and record["exploration_stop"] == "inference_error":
+        runtime.check_endpoint_after_error()
     return {**record, "query_id": query["id"]}
 
 
@@ -491,6 +518,7 @@ def main():
                     "native_source_sha256": file_sha(native.source) if native else None,
                     "inference_context": context,
                     "native_limits": {**native.budgets, "wall_seconds": cfg["timeout"]},
+                    "stream_timeouts": native.stream_timeouts,
                     "template_sha256": file_sha(args.upstream / template) if runtime or native else None,
                     "model_tokenizer_sha256": file_sha(args.model_tokenizer) if runtime else None}
         if manifest_path.exists() and json.loads(manifest_path.read_text()) != manifest:
