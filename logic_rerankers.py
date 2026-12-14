@@ -19,6 +19,9 @@ NSIR_FOL = """将给定中文文本转换为一阶逻辑。保留原文明确表
 输出：法国电影(x) ∧ ¬科幻片(x)
 文本："""
 
+NSIR_OPERATOR_TEXT = {"¬": "非", "∧": "且", "∨": "或", "⊕": "异或",
+                      "→": "→", "↔": "↔", "∀": "∀", "∃": "存在"}
+
 
 def parse_orlog(raw):
     try:
@@ -107,6 +110,23 @@ class OrLog:
         return [problog_score(rules, row) for row in predicate_scores], {"parse": raw, "predicate_scores": predicate_scores}
 
 
+def nsir_encoder_fol(fol):
+    """Render operators in BGE's vocabulary and track their spans for CC."""
+    parts = []
+    operators = {}
+    position = 0
+    for char in fol:
+        spelling = NSIR_OPERATOR_TEXT.get(char)
+        if spelling is None:
+            parts.append(char)
+            position += 1
+            continue
+        parts.append(f" {spelling} ")
+        operators[position + 1] = (position + 1 + len(spelling), -1 if char == "¬" else 1)
+        position += len(spelling) + 2
+    return "".join(parts), operators
+
+
 def nsir_vectors(text_vectors, fol_vectors, connective_weights):
     """Adapt author utils.updated_embeddings with masked, offset-aligned connectives."""
     import numpy as np
@@ -148,18 +168,20 @@ class NSIR:
         fol = cached_generation(self.cache, self.parser, NSIR_FOL + f"\n类型：{role}\n" + text)
         if not fol:
             return None
+        encoder_fol, operators = nsir_encoder_fol(fol)
         tok = self.encoder.tokenizer
-        batch = tok([text, fol], truncation=True, max_length=512, padding=True, return_offsets_mapping=True,
+        batch = tok([text, encoder_fol], truncation=True, max_length=512, padding=True, return_offsets_mapping=True,
                     return_tensors="pt")
         offsets = batch.pop("offset_mapping")
+        fol_offsets = offsets[1, batch.attention_mask[1].bool()].tolist()
+        retained_end = max(end for _, end in fol_offsets)
+        # Only the first token of a fully retained operator receives its sign.
+        signs = {start: sign for start, (end, sign) in operators.items() if end <= retained_end}
+        connective = [signs.get(start, 0) if start < end else 0 for start, end in fol_offsets]
         batch = batch.to(self.encoder.device)
         with torch.inference_mode():
             hidden = self.encoder.model(**batch).last_hidden_state
             text_vectors, fol_vectors = (row[mask.bool()] for row, mask in zip(hidden, batch.attention_mask))
-            connective = []
-            for start, end in offsets[1, :len(fol_vectors)].tolist():
-                piece = fol[start:end]
-                connective.append(-1 if "¬" in piece else int(any(symbol in piece for symbol in "∧∨⊕→↔∀∃")))
             weights = torch.tensor(connective, dtype=torch.float32, device=self.encoder.device)
             return nsir_vectors(text_vectors, fol_vectors, weights).cpu()
 
