@@ -24,13 +24,31 @@ ANSWER = re.compile(r"<answer>\s*(.*?)\s*</answer>", re.S)
 
 
 def submit(text, visible):
-    try:
-        match = ANSWER.search(text)
-        ids = json.loads(match.group(1))["ranked_doc_ids"] if match else None
-        if not isinstance(ids, list):
-            raise ValueError("Expected ranked_doc_ids")
-    except (ValueError, TypeError, KeyError):
+    """Read one explicit ranking array without requiring a complete JSON object."""
+    answers = ANSWER.findall(text)
+    if len(answers) != 1 or answers[0].count('"ranked_doc_ids"') != 1:
         return [], "invalid_submission", 0, 0
+    match = re.search(r'"ranked_doc_ids"\s*:\s*\[([^\[\]]*)\]', answers[0])
+    if not match:
+        return [], "invalid_submission", 0, 0
+    body = match[1].strip()
+    if not body:
+        return _validate_ranking([], visible)
+    # Accept line comments and a trailing comma, never guess a partial ranking.
+    body = re.sub(r'//[^\r\n]*', '', body).strip()
+    ids = []
+    for item in body.removesuffix(",").split(","):
+        item = item.strip()
+        if not re.fullmatch(r'"Q[0-9]+"|Q[0-9]+', item):
+            return [], "invalid_submission", 0, 0
+        ids.append(item.strip('"'))
+    unseen = sum(doc not in visible for doc in ids)
+    if unseen:
+        return [], "invalid_submission", unseen, 0
+    return _validate_ranking(ids, visible)
+
+
+def _validate_ranking(ids, visible):
     if not ids:
         return [], "empty_submission", 0, 0
     result, seen, invalid, duplicates = [], set(), 0, 0

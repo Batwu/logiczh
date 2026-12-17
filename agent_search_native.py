@@ -68,11 +68,13 @@ def task_prompt(agent, tools):
     prompt += "\n<tools>\n" + "\n".join(json.dumps(tool, ensure_ascii=False) for tool in tools) + "\n</tools>"
     if agent == "abseeker":
         return prompt + (
-            '\n工具格式：\n'
+            '\nsearch 的 query 必须是非空字符串数组，每项都要包含关键词。'
+            'visit 的 url 可填写本题 search 已展示的文档 ID 或非空文档 ID 数组，'
+            'goal 必须填写要核实的内容。\n工具格式：\n'
             '<tool_call>\n'
             '<function=search>\n'
             '<parameter=query>\n'
-            '["关键词"]\n'
+            '["关键词1","关键词2"]\n'
             '</parameter>\n'
             '</function>\n'
             '</tool_call>'
@@ -81,9 +83,53 @@ def task_prompt(agent, tools):
                      '"arguments":{"query":["关键词"]}}</tool_call></tool_calls_end>。')
 
 
-def search_observation(episode, queries):
+def abseeker_tool_feedback(tool, status, details):
+    return f"{tool} | {status}\n{details}"
+
+
+def abseeker_tool_usage(tool, visible):
+    if tool == "search":
+        details = '标准参数：{"query":["关键词1","关键词2"]}。query 必须是非空字符串数组，每项都要包含关键词。'
+        return abseeker_tool_feedback(tool, "未执行", details)
+    details = "请从本题 search 结果复制文档 ID 填入 url，并在 goal 中写明要核实的内容。"
+    if visible:
+        details += '\n标准参数：{"url":"文档ID","goal":"要核实的内容"}'
+    else:
+        details += "请先调用 search 获取文档 ID。"
+    return abseeker_tool_feedback("visit", "未执行", details)
+
+
+def execute_abseeker_tool(episode, name, args):
+    if name == "search":
+        queries = args.get("query")
+        if (args.keys() == {"query"} and isinstance(queries, list) and queries
+                and all(isinstance(query, str) and query.strip() for query in queries)):
+            return search_observation(episode, queries, abseeker=True)
+    elif name == "visit":
+        urls, goal = args.get("url"), args.get("goal")
+        urls = [urls] if isinstance(urls, str) else urls
+        if (args.keys() == {"url", "goal"} and isinstance(goal, str) and goal.strip()
+                and isinstance(urls, list) and urls
+                and all(isinstance(url, str) and url.removeprefix(protocol.URI) in episode.visible
+                        for url in urls)):
+            return visit_observation(episode, urls, goal, abseeker=True)
+    else:
+        return "Invalid call. Available tools are search and visit."
+    return abseeker_tool_usage(name, episode.visible)
+
+
+def search_observation(episode, queries, *, abseeker=False):
     queries = [query.strip() for query in queries if query.strip()]
     groups = json.loads(episode.search(queries))
+    if abseeker:
+        return "\n\n".join(
+            abseeker_tool_feedback(
+                "search", f"查询 {query!r}，返回 {len(group)} 篇",
+                "\n\n".join(f"{hit['id']} | {hit['title']}\n{hit['snippet']}" for hit in group)
+                or "请换关键词搜索。",
+            )
+            for query, group in zip(queries, groups)
+        ) or abseeker_tool_usage("search", episode.visible)
     blocks = []
     for query, group in zip(queries, groups):
         entries = [
@@ -94,9 +140,22 @@ def search_observation(episode, queries):
     return "\n\n".join(blocks) or "没有执行有效查询。"
 
 
-def visit_observation(episode, urls, goal):
+def visit_observation(episode, urls, goal, *, abseeker=False):
     documents = json.loads(episode.visit(urls, goal))
     blocks = []
+    if abseeker:
+        for doc in documents:
+            if "error" in doc:
+                continue
+            body = doc.get("text")
+            if body is None:
+                body = f"Evidence in page: {doc['evidence']}\nSummary: {doc['summary']}"
+            blocks.append(abseeker_tool_feedback(
+                "visit", f"成功 | {doc['id']}", f"阅读目标：{goal}\n{body}",
+            ))
+        if not documents or any("error" in doc for doc in documents):
+            blocks.append(abseeker_tool_feedback("visit", "读取未完成", "本次调用未返回全部文档内容。"))
+        return "\n\n".join(blocks)
     for doc in documents:
         if "error" in doc:
             blocks.append(doc["error"])
@@ -223,10 +282,14 @@ class NativeLoop:
         prefix = "ABSEEKER" if self.agent == "abseeker" else "OPENSEEKER"
         endpoint = protocol.compatible_url(endpoint, "/completions")
 
+        abseeker = self.agent == "abseeker"
+
         def tool(name, args, **kwargs):
             episode.actions.append({"tool": name, "arguments": args})
             if episode.remaining() <= 0:
                 return "Episode wall-time limit reached."
+            if abseeker:
+                return execute_abseeker_tool(episode, name, args)
             if name == "search":
                 queries = args.get("query")
                 if isinstance(queries, list) and all(isinstance(q, str) for q in queries):
@@ -379,7 +442,9 @@ class ReplayStream:
         if self.turn == 1:
             text = self.scripted.tool("search", {"query": [self.query, self.query]})
         elif self.turn == 2 and episode.visible:
-            text = self.scripted.tool("visit", {"url": protocol.URI + next(iter(episode.visible)), "goal": "核查正文"})
+            doc_id = next(iter(episode.visible))
+            reference = doc_id if self.scripted.agent == "abseeker" else protocol.URI + doc_id
+            text = self.scripted.tool("visit", {"url": reference, "goal": "核查正文"})
         else:
             text = "<answer>" + json.dumps({"ranked_doc_ids": list(episode.visible)}) + "</answer>"
         return SimpleNamespace(

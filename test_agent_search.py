@@ -62,8 +62,10 @@ class AgentSearchTests(unittest.TestCase):
         return NativeLoop(agent, upstream, "full", **budgets), episode, scripted
 
     def test_submissions_and_short_rankings(self):
-        self.assertEqual(submit('<answer>{"ranked_doc_ids":["Q2","Q2","Q8",{}]}</answer>', {"Q2"}),
-                         (["Q2"], "completed", 2, 1))
+        self.assertEqual(submit('<answer>{"ranked_doc_ids":["Q2","Q2","Q8"]}</answer>', {"Q2"}),
+                         ([], "invalid_submission", 1, 0))
+        self.assertEqual(submit('<answer>{"ranked_doc_ids":["Q2","Q2"]}</answer>', {"Q2"}),
+                         (["Q2"], "completed", 0, 1))
         self.assertEqual(submit("<answer>some prose</answer>", {})[1], "invalid_submission")
         self.assertEqual(submit('<answer>{"ranked_doc_ids":[]}</answer>', {})[1], "empty_submission")
         self.assertEqual(submit('<answer>{"ranked_doc_ids":["unknown"]}</answer>', {})[1], "invalid_submission")
@@ -272,17 +274,69 @@ class AgentSearchTests(unittest.TestCase):
         self.assertEqual(record["context_overflows"], [])
         self.assertEqual(record["status"], "no_submission")
 
+    def test_abseeker_visit_feedback_uses_the_same_instructions_for_invalid_calls(self):
+        native, episode, scripted = self.native_episode("abseeker")
+        turns = iter([
+            scripted.tool("search", {"query": '["文档" "作者"]'}),
+            scripted.tool("search", {"query": ["文档"]}),
+            scripted.tool("visit", {"url": "Q1"}),
+            scripted.tool("visit", {"url": "https://zhquest://doc/Q1", "goal": "核实"}),
+            scripted.tool("visit", {"url": ["Q1", "zhquest://doc/Q999"], "goal": "核实"}),
+            scripted.tool("visit", {"url": "Q1", "goal": "核实"}),
+            scripted.tool("visit", {"url": "zhquest://doc/Q2", "goal": "核实"}),
+            '<answer>{"ranked_doc_ids":["Q1"]}</answer>',
+        ])
+        prompts = []
+
+        def respond(_episode, payload):
+            prompts.append(payload["prompt"])
+            return completion(next(turns))
+
+        result = native.run(episode, "文档", "http://localhost:1/v1", replay_post=respond)
+        failure = 'visit | 未执行\n请从本题 search 结果复制文档 ID 填入 url'
+        self.assertIn('["关键词1","关键词2"]', prompts[0])
+        self.assertIn('search | 未执行', prompts[1])
+        self.assertIn('标准参数：{"query":["关键词1","关键词2"]}', prompts[1])
+        self.assertIn("Q1 | 文档1", prompts[2])
+        self.assertEqual(prompts[3].count(failure), 1)
+        self.assertEqual(prompts[4].count(failure), 2)
+        self.assertEqual(prompts[5].count(failure), 3)
+        feedback = prompts[5].rsplit("<tool_response>", 1)[1].split("</tool_response>", 1)[0]
+        self.assertIn('标准参数：{"url":"文档ID","goal":"要核实的内容"}', feedback)
+        self.assertNotRegex(feedback, r"Q[0-9]+")
+        self.assertNotIn("zhquest://", prompts[0])
+        self.assertNotIn('url="zhquest://doc/Q1"', prompts[5])
+        self.assertIn("visit | 成功 | Q1", prompts[6])
+        self.assertIn("visit | 成功 | Q2", prompts[7])
+        self.assertEqual(len(result["searches"]), 1)
+        self.assertEqual([read["id"] for read in result["reads"]], ["Q1", "Q2"])
+        self.assertEqual(result["ranking"], ["Q1"])
+
+    def test_abseeker_extracts_only_explicit_rankings(self):
+        visible = {"Q1", "Q2"}
+        raw = '<answer>说明 Q9\n```json\n{"ranked_doc_ids":[Q2, // Q9\n"Q1", Q2,]}\n```</answer>'
+        self.assertEqual(submit(raw, visible), (["Q2", "Q1"], "completed", 0, 1))
+        self.assertEqual(submit('<answer>{"ranked_doc_ids":[]</answer>', visible)[1],
+                         "empty_submission")
+        for body in ('Q1, 排除 Q2', '"ranked_doc_ids":["Q1"', '"ranked_doc_ids":[{"id":"Q1"}]',
+                     '"ranked_doc_ids":[Q1,Q9]', '"ranked_doc_ids":[Q1,broken]',
+                     '"ranked_doc_ids":[Q1], "ranked_doc_ids":[Q2]'):
+            with self.subTest(body=body):
+                self.assertEqual(submit(f"<answer>{body}</answer>", visible)[1],
+                                 "invalid_submission")
+
     def test_abseeker_retries_only_invalid_final_rankings(self):
         valid = '<answer>{"ranked_doc_ids":["Q1"]}</answer>'
-        invalid = '<answer>{"ranked_doc_ids":["Q1"]</answer>'
-        for raw in (valid, invalid):
+        missing_brace = '<answer>{"ranked_doc_ids":["Q1"]</answer>'
+        invalid = '<answer>{"ranked_doc_ids":["Q1"</answer>'
+        for raw in (valid, missing_brace, invalid):
             with self.subTest(raw=raw):
                 native, episode, scripted = self.native_episode("abseeker")
                 search_response = completion(scripted.tool("search", {"query": ["文档"]}))
                 final_response = completion(raw)
                 search_response.is_redirect = final_response.is_redirect = False
                 repair_response = MagicMock(is_redirect=False)
-                repair_response.json.return_value = {"choices": [{"text": '{"ranked_doc_ids":["Q2"]}'}]}
+                repair_response.json.return_value = {"choices": [{"text": '{"ranked_doc_ids":["Q2"]'}]}
                 with patch("agent_search_native.requests.Session") as factory:
                     post = factory.return_value.__enter__.return_value.post
                     post.side_effect = [search_response, final_response, repair_response]
@@ -290,7 +344,7 @@ class AgentSearchTests(unittest.TestCase):
                 self.assertEqual(record["raw_submission"], raw)
                 self.assertEqual(record["status"], "completed")
                 self.assertEqual(post.call_args_list[0].kwargs["timeout"], (10, 150))
-                if raw == valid:
+                if raw != invalid:
                     self.assertEqual(post.call_count, 2)
                     self.assertEqual(record["ranking"], ["Q1"])
                     continue
@@ -300,7 +354,7 @@ class AgentSearchTests(unittest.TestCase):
                 self.assertEqual(record["ranking"], ["Q2"])
                 request = post.call_args.kwargs
                 self.assertEqual(request["headers"], {"Authorization": "Bearer example"})
-                self.assertIn("本地搜索", request["json"]["prompt"])
+                self.assertIn("search | 查询", request["json"]["prompt"])
                 schema = request["json"]["structured_outputs"]["json"]
                 self.assertEqual(schema["properties"]["ranked_doc_ids"]["items"]["enum"],
                                  ["Q1", "Q2", "Q3", "Q4", "Q5"])
