@@ -4,8 +4,10 @@ from contextlib import redirect_stdout
 from inspect import signature
 import json
 import os
+import re
 from pathlib import Path
 import sys
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -167,10 +169,48 @@ def visit_observation(episode, urls, goal, *, abseeker=False):
     return "\n\n".join(blocks) or "没有读取到文档。"
 
 
+RANK_TOKENS = 1024
+RANK_TIMEOUT = 150
+RECOVERABLE_STOPS = {
+    "timeout", "stream_timeout", "context_token_limit", "tool_count_limit",
+    "no_final_answer", "no_final_answer_after_tools_disabled", "giveup",
+}
+
+
+def ranking_prompt(episode, query, trajectory, suffix):
+    """Keep the full trajectory when possible. Never add unseen documents."""
+    engine = episode.engine
+    window = getattr(getattr(engine, "args", None), "context_window", None)
+    prompt = trajectory + suffix
+    if not window or len(engine.encode(prompt)) + RANK_TOKENS <= window:
+        return prompt, False
+
+    # Keep the original question and visible candidate list, then fill the
+    # remaining space with the most recent tool feedback.
+    budget = window - RANK_TOKENS
+    header = f"原始问题：{query}\n已见文档：\n"
+    candidates = "".join(f"{doc} | {title}\n" for doc, title in episode.visible.items())
+    if len(engine.encode(header + candidates + suffix)) > budget:
+        candidates = " ".join(episode.visible) + "\n"
+    prefix = header + candidates
+    room = budget - len(engine.encode(prefix + suffix))
+    if room < 0:
+        return None, True
+    feedback = re.findall(r"<tool_response>(.*?)</tool_response>", trajectory, re.S)
+    # Preserve visit evidence ahead of redundant searches when space runs out.
+    evidence = sorted(reversed(feedback), key=lambda block: "visit | 成功" not in block)
+    tokens = engine.encode("\n".join(evidence) if evidence else trajectory)
+    while room > 0:
+        tail = engine.tokenizer.decode(tokens[:room], skip_special_tokens=False)
+        prompt = prefix + tail + suffix
+        excess = len(engine.encode(prompt)) - budget
+        if excess <= 0:
+            return prompt, True
+        room -= excess
+    return prefix + suffix, True
+
+
 def structured_rank_response(endpoint, model, key, episode, prompt):
-    remaining = episode.remaining()
-    if remaining <= 0:
-        return None, "timeout"
     items = {"type": "string"}
     if episode.visible:
         items["enum"] = sorted(episode.visible)
@@ -182,15 +222,14 @@ def structured_rank_response(endpoint, model, key, episode, prompt):
         "required": ["ranked_doc_ids"],
         "additionalProperties": False,
     }
-    connect_timeout = min(3, remaining / 2)
     try:
         with requests.Session() as session:
             session.trust_env = False
             response = session.post(endpoint, json={
                 "model": model, "prompt": prompt, "stream": False, "temperature": 0,
-                "max_tokens": 1024, "structured_outputs": {"json": schema},
+                "max_tokens": RANK_TOKENS, "structured_outputs": {"json": schema},
             }, headers={"Authorization": f"Bearer {key}"} if key else {},
-                timeout=(connect_timeout, remaining - connect_timeout), allow_redirects=False)
+                timeout=(3, RANK_TIMEOUT - 3), allow_redirects=False)
             if response.is_redirect:
                 return None, "inference_error"
             response.raise_for_status()
@@ -201,15 +240,14 @@ def structured_rank_response(endpoint, model, key, episode, prompt):
         return None, "inference_error"
     if isinstance(text, str):
         episode.tokens += len(episode.engine.encode(text))
-    if episode.remaining() <= 0:
-        return text, "timeout"
     if not isinstance(text, str):
         return None, "invalid_submission"
     return text, None
 
 
 class DeadlineResponse:
-    def __init__(self, response, remaining, report_error):
+    def __init__(self, response, remaining, report_error, idle_limit=None):
+        self.idle_limit = idle_limit
         self.response = response
         self.remaining = remaining
         self.report_error = report_error
@@ -237,10 +275,17 @@ class DeadlineResponse:
         if self.http_context_error:
             yield b'data: {"error":{"message":"maximum context length exceeded"}}'
             return
+        last_data = time.monotonic()
         try:
             for line in self.response.iter_lines(**kwargs):
                 if self.remaining() <= 0:
                     raise NativeDeadline("Native episode wall-time limit reached")
+                now = time.monotonic()
+                if self.idle_limit and now - last_data > self.idle_limit:
+                    self.report_error("stream_timeout", "sse")
+                    return
+                if isinstance(line, bytes) and line.startswith(b"data:"):
+                    last_data = now
                 if isinstance(line, bytes) and line.startswith(b"data:") and b'"error"' in line:
                     try:
                         event = json.loads(line[5:])
@@ -251,8 +296,9 @@ class DeadlineResponse:
                             yield b'data: {"error":{"message":"maximum context length exceeded"}}'
                             return
                 yield line
-        except requests.RequestException:
-            self.report_error("stream interrupted", "sse")
+        except requests.RequestException as exc:
+            timed_out = isinstance(exc, requests.Timeout) or "timed out" in str(exc).lower()
+            self.report_error("stream_timeout" if timed_out else "stream interrupted", "sse")
             raise
 
 
@@ -305,6 +351,7 @@ class NativeLoop:
         last_completion = ""
         last_error = None
         context_overflows = []
+        last_prompt = ""
         request_number = peak_prompt_tokens = prompt_tokens = 0
         with requests.Session() as session, open(os.devnull, "w") as quiet:
             session.trust_env = False
@@ -325,6 +372,8 @@ class NativeLoop:
                         "max context", "prompt length", "too many tokens",
                     ))
                     last_error = "context_token_limit" if is_context_error else "inference_error"
+                    if message == "stream_timeout" or "timed out" in message:
+                        last_error = "stream_timeout"
                     if is_context_error:
                         context_overflows.append({
                             "request": request_number, "source": source,
@@ -345,13 +394,18 @@ class NativeLoop:
                         if response.is_redirect:
                             response.close()
                             raise requests.RequestException("Inference endpoint redirected the request")
+                except requests.Timeout:
+                    last_error = "stream_timeout"
+                    raise
                 except requests.RequestException:
                     last_error = "inference_error"
                     raise
-                return DeadlineResponse(response, episode.remaining, report_error)
+                return DeadlineResponse(response, episode.remaining, report_error,
+                                        self.stream_timeouts.get("max_idle_seconds"))
 
             def capture(url, payload, **kwargs):
-                nonlocal last_completion, prompt_tokens, peak_prompt_tokens
+                nonlocal last_completion, prompt_tokens, peak_prompt_tokens, last_prompt
+                last_prompt = payload["prompt"]
                 last_completion = ""
                 prompt_tokens = len(episode.engine.encode(payload["prompt"]))
                 episode.input_tokens += prompt_tokens
@@ -382,6 +436,8 @@ class NativeLoop:
         # strip the answer tags or synthesize a context-limit answer.
         final = last_completion.split("</think>", 1)[-1]
         stop = native_stop
+        if abseeker and episode.remaining() <= 0:
+            stop = "timeout"
         if stop != "timeout":
             if last_error:
                 stop = last_error
@@ -390,6 +446,8 @@ class NativeLoop:
             elif ((result.get("tool_calls") or 0) >= self.budgets["tool_count_max"]
                   or stop == "tool_count_limit_no_tool_or_answer"):
                 stop = "tool_count_limit"
+            elif stop == "empty_response" and abseeker:
+                stop = "no_final_answer"
             elif stop == "empty_response" or (stop == "native_error" and request_number and not last_completion):
                 stop = "inference_error"
             elif stop in {"native_return", "unknown"}:
@@ -397,35 +455,44 @@ class NativeLoop:
         ranking, status, invalid, duplicates = [], "no_submission", 0, 0
         if stop == "answer" or (stop == "no_final_answer_after_tools_disabled" and final.strip()):
             ranking, status, invalid, duplicates = protocol.submit(final, episode.visible)
-        structured = {}
-        if (allow_structured_submission and stop == "answer" and status == "invalid_submission"
-                and result.get("full_traj") and episode.remaining() > 0):
+        original_status = status
+        structured = {"structured_submission_attempted": False}
+        trajectory = result.get("full_traj") or last_prompt
+        trigger = "invalid_submission" if stop == "answer" and status == "invalid_submission" else stop
+        if (allow_structured_submission and trajectory
+                and status in {"invalid_submission", "no_submission"}
+                and (trigger == "invalid_submission" or trigger in RECOVERABLE_STOPS)):
+            started = time.monotonic()
             suffix = native["template"].render(messages=[{
                 "role": "user",
                 "content": ("搜索已结束。根据上面的原始问题和检索证据，按相关程度提交最多50个"
                             "符合全部条件的已见文档ID。只输出含 ranked_doc_ids 的 JSON。"
                             "无符合项时使用空数组。"),
             }], tools=[], add_generation_prompt=True, enable_thinking=False)
-            structured_prompt = result["full_traj"] + suffix
-            structured_prompt_tokens = len(episode.engine.encode(structured_prompt))
-            episode.input_tokens += structured_prompt_tokens
-            peak_prompt_tokens = max(peak_prompt_tokens, structured_prompt_tokens)
-            text, structured_status = structured_rank_response(endpoint, model, key, episode, structured_prompt)
-            structured["original_submission_status"] = status
-            if structured_status is None:
-                ranking, status, invalid, duplicates = protocol.submit(f"<answer>{text}</answer>", episode.visible)
-                structured_status = status
-            structured.update(structured_submission=text, structured_submission_status=structured_status)
+            prompt, clipped = ranking_prompt(episode, query, trajectory, suffix)
+            structured.update(structured_submission_trigger=trigger, structured_prompt_clipped=clipped)
+            text, structured_status = None, "prompt_too_long"
+            if prompt is not None:
+                count = len(episode.engine.encode(prompt))
+                episode.input_tokens += count
+                peak_prompt_tokens = max(peak_prompt_tokens, count)
+                structured.update(structured_submission_attempted=True, structured_prompt_tokens=count)
+                text, structured_status = structured_rank_response(endpoint, model, key, episode, prompt)
+                if structured_status is None:
+                    ranking, status, invalid, duplicates = protocol.submit(f"<answer>{text}</answer>", episode.visible)
+                    structured_status = status
+            structured.update(structured_submission=text, structured_submission_status=structured_status,
+                              structured_submission_seconds=time.monotonic() - started)
         return {
             "searches": episode.searches, "reads": episode.reads, "actions": episode.actions,
             "ranking": ranking, "raw_submission": final, "status": status,
-            **structured,
+            "original_submission_status": original_status, **structured,
             "exploration_stop": stop, "invalid_ids": invalid, "duplicate_ids": duplicates,
             "native_stop": native_stop, "exploration_failed": stop != "answer",
             "context_overflows": context_overflows,
             "peak_prompt_tokens": peak_prompt_tokens,
             "input_tokens": episode.input_tokens, "output_tokens": episode.tokens,
-            "seconds": episode.cfg["timeout"] - episode.remaining(),
+            "seconds": time.monotonic() - episode.started,
             "native_tool_calls": result.get("tool_calls"),
         }
 

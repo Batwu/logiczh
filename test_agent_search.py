@@ -18,7 +18,7 @@ class Tokenizer:
     def encode(self, text, add_special_tokens=False):
         return type("Encoded", (), {"ids": list(map(ord, text))})()
 
-    def decode(self, ids):
+    def decode(self, ids, skip_special_tokens=True):
         return "".join(map(chr, ids))
 
 
@@ -324,6 +324,93 @@ class AgentSearchTests(unittest.TestCase):
             with self.subTest(body=body):
                 self.assertEqual(submit(f"<answer>{body}</answer>", visible)[1],
                                  "invalid_submission")
+
+    def test_abseeker_recovers_interrupted_exploration_once(self):
+        for reason in ("timeout", "stream_timeout", "context_token_limit", "inference_error"):
+            with self.subTest(reason=reason):
+                native, episode, scripted = self.native_episode("abseeker")
+                episode.cfg["timeout"] = None
+                episode.started -= 1900
+                attempts = []
+
+                def respond(url, **kwargs):
+                    if not kwargs["json"]["stream"]:
+                        attempts.append(kwargs)
+                        response = MagicMock(is_redirect=False)
+                        response.json.return_value = {"choices": [{"text": '{"ranked_doc_ids":["Q2"]}'}]}
+                        return response
+                    if not episode.searches:
+                        response = completion(scripted.tool("search", {"query": ["文档"]}))
+                        response.is_redirect = False
+                        return response
+                    if reason == "timeout":
+                        episode.cfg["timeout"] = 1800
+                        response = completion("late")
+                        response.is_redirect = False
+                        return response
+                    if reason == "stream_timeout":
+                        raise requests.ReadTimeout()
+                    return http_error("maximum context length exceeded" if reason == "context_token_limit"
+                                      else "invalid model name")
+
+                with patch("requests.Session.post", side_effect=respond), patch("time.sleep"):
+                    record = native.run(episode, "文档", "http://localhost:1/v1")
+                self.assertEqual(record["exploration_stop"], reason)
+                self.assertTrue(record["exploration_failed"])
+                self.assertEqual(record["original_submission_status"], "no_submission")
+                self.assertGreater(record["seconds"], 1800)
+                if reason == "inference_error":
+                    self.assertFalse(attempts)
+                    self.assertFalse(record["structured_submission_attempted"])
+                    continue
+                self.assertEqual(len(attempts), 1)
+                self.assertEqual(attempts[0]["timeout"], (3, 147))
+                self.assertEqual(attempts[0]["json"]["max_tokens"], 1024)
+                self.assertIn("Q2", attempts[0]["json"]["prompt"])
+                self.assertEqual(record["structured_submission_trigger"], reason)
+                self.assertEqual(record["structured_submission_status"], "completed")
+                self.assertEqual(record["ranking"], ["Q2"])
+
+    def test_abseeker_limit_and_no_answer_preserve_original_stop(self):
+        for reason in ("tool_count_limit_no_tool_or_answer", "giveup", "no_final_answer_after_tools_disabled"):
+            with self.subTest(reason=reason):
+                native, episode, _ = self.native_episode("abseeker")
+                episode.visible["Q1"] = "文档"
+                with patch.dict(native.upstream, solve_query_with_tools=lambda *a, **k: {
+                    "finish_reason": reason, "full_traj": "搜索证据",
+                }), patch("agent_search_native.structured_rank_response",
+                          return_value=(None, "timeout")) as submit_once:
+                    result = native.run(episode, "文档", "http://localhost:1/v1")
+                submit_once.assert_called_once()
+                self.assertEqual(result["native_stop"], reason)
+                self.assertEqual(result["status"], "no_submission")
+                self.assertEqual(result["structured_submission_status"], "timeout")
+                self.assertTrue(result["exploration_failed"])
+
+    def test_abseeker_valid_empty_answer_does_not_trigger_repair(self):
+        native, episode, _ = self.native_episode("abseeker")
+        response = completion('<answer>{"ranked_doc_ids":[]}</answer>')
+        response.is_redirect = False
+        with patch("requests.Session.post", return_value=response) as post:
+            record = native.run(episode, "文档", "http://localhost:1/v1")
+        post.assert_called_once()
+        self.assertEqual(record["status"], "empty_submission")
+        self.assertFalse(record["structured_submission_attempted"])
+
+    def test_abseeker_ranking_budget(self):
+        from agent_search_native import ranking_prompt
+        _, episode, _ = self.native_episode("abseeker")
+        episode.visible = {"Q1": "标题"}
+        episode.engine.args = SimpleNamespace(context_window=1100)
+        trajectory = ("<tool_response>visit | 成功 | Q1 证据</tool_response>"
+                      "<tool_response>" + "搜索" * 200 + "</tool_response>")
+        prompt, clipped = ranking_prompt(episode, "问题", trajectory, "请排名")
+        self.assertTrue(clipped)
+        self.assertLessEqual(len(episode.engine.encode(prompt)) + 1024, 1100)
+        for text in ("问题", "Q1", "标题", "证据", "请排名"):
+            self.assertIn(text, prompt)
+        episode.engine.args.context_window = 1024
+        self.assertEqual(ranking_prompt(episode, "问题", trajectory, "请排名"), (None, True))
 
     def test_abseeker_retries_only_invalid_final_rankings(self):
         valid = '<answer>{"ranked_doc_ids":["Q1"]}</answer>'

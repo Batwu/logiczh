@@ -309,7 +309,11 @@ records that value and checks it against any supplied value. Otherwise the
 manifest records the operator-supplied value, or an unknown window if omitted.
 Use `--max-tokens` or `--tool-count-max` to override the respective upstream
 defaults. The per-query wall deadline comes from `timeout` in the experiment
-configuration. The report merger requires matching windows and budgets.
+configuration. Set `"timeout": null` in a separate agent configuration to remove
+the exploration deadline. This preserves the ABSeeker stream read and idle limits.
+Use `--query-id film:directed_query:ca05e0d1d214d02f02f0` without a sample option
+to repeat a single canonical query. The report merger requires matching windows
+and budgets.
 
 An authenticated inference server can use `AGENT_SEARCH_API_KEY`. For summary mode
 supply `--summary-endpoint`, `--summary-model` and `--summary-revision`, with
@@ -333,6 +337,28 @@ witness-supported query contrasts and clipped p-MRR at 50. Missing ranks are 51.
 The coverage column reports the proportion of document transitions whose document
 appears in at least one of the two Top-50 lists. Historical Search-R1 and DCI scores
 retain the configurations documented in the existing experiment results.
+
+### ABSeeker structured ranking
+
+Live ABSeeker can make one additional structured ranking request after an
+invalid answer, exploration deadline, exhausted stream retries due to timeout,
+context exhaustion, tool limit or termination without a final answer. A valid
+submission (including an empty list), an unrelated inference error and offline
+replay do not trigger this step. It uses the same model, temperature zero,
+a 1,024-token generation limit and at most 50 IDs from visible results. No
+additional tools are called. The request has independent connection and read
+timeouts of 3 and 147 seconds. Total episode time includes this step.
+
+The runner uses the full trajectory or the latest prompt if interrupted. When
+the reported or configured window is too small, it retains the question and
+visible IDs, prioritizing visit evidence and recent tool feedback. If the
+minimum prompt still cannot fit, it records `prompt_too_long` without sending
+a request. Supply the actual context window when the endpoint does not report it.
+
+Check `exploration_stop`, `original_submission_status`, `structured_submission_trigger`,
+`structured_submission_status` and `submission_status` in `per_query.csv`.
+The trace also records the upstream stop, raw submissions, clipping flag and
+structured prompt size. Report a recovered ranking separately from native success.
 
 ### Native loops
 

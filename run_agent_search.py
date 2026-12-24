@@ -81,7 +81,7 @@ class Runtime:
         result = request_model(self.args.summary_endpoint, "/chat/completions", {
             "model": self.args.summary_model, "messages": [{"role": "user", "content": prompt}],
             "max_tokens": limit, "temperature": 0, "stream": False,
-        }, seconds, self.summary_key)
+        }, 150 if seconds == float("inf") else seconds, self.summary_key)
         return result["choices"][0]["message"]["content"], result.get("usage")
 
     def check_endpoint_after_error(self):
@@ -132,6 +132,8 @@ class Episode:
         self.input_tokens = 0
 
     def remaining(self):
+        if self.cfg["timeout"] is None:
+            return float("inf")
         return self.cfg["timeout"] - (time.monotonic() - self.started)
 
     def search(self, queries):
@@ -305,8 +307,10 @@ def evaluate(folder, manifest, gold, evidence):
                          "exploration_stop": stop, "submission_status": record["status"],
                          "original_submission_status": original_status,
                          "structured_submission_status": structured_status,
+                         "structured_submission_trigger": record.get("structured_submission_trigger"),
+                         "structured_submission_seconds": record.get("structured_submission_seconds"),
                          "original_submission_valid": int(original_status in VALID_SUBMISSIONS),
-                         "structured_submission_attempted": int(structured_status is not None),
+                         "structured_submission_attempted": int(record.get("structured_submission_attempted", structured_status is not None)),
                          "structured_submission_valid": (int(structured_status in VALID_SUBMISSIONS)
                                                          if structured_status is not None else None),
                          "context_overflow_count": len(overflows) if overflows is not None else None,
@@ -322,7 +326,7 @@ def evaluate(folder, manifest, gold, evidence):
         summary = {"route": route, "query_count": len(subset)}
         for field in subset[0]:
             if field in {"route", "query_id", "exploration_stop", "submission_status",
-                         "original_submission_status", "structured_submission_status"}:
+                         "original_submission_status", "structured_submission_status", "structured_submission_trigger"}:
                 continue
             values = [row[field] for row in subset if row[field] is not None]
             summary[field] = sum(values) / len(values) if values else None
@@ -422,6 +426,7 @@ def main():
     parser.add_argument("--agent", choices=protocol.AGENTS, default="openseeker-v1")
     parser.add_argument("--system", default="bm25")
     parser.add_argument("--reading", choices=["full", "summary"], default="full")
+    parser.add_argument("--query-id", help="Run a single canonical query")
     parser.add_argument("--sample", choices=["smoke", "logic", "full"], default="smoke")
     parser.add_argument("--workers", type=positive_int, default=1,
                         help="Concurrent query episodes (multiple workers support BM25)")
@@ -483,7 +488,11 @@ def main():
             parser.error(f"unknown retriever: {args.system}")
         started = time.monotonic()
         chosen_pairs = []
-        if args.sample == "logic":
+        if args.query_id:
+            selected = [q for q in queries if q["id"] == args.query_id]
+            if len(selected) != 1 or args.sample != "smoke":
+                parser.error("--query-id requires a canonical ID and cannot be combined with --sample logic/full")
+        elif args.sample == "logic":
             eligible = sorted({e["pair_id"] for e in evidence if e["witness_supported"] and not e["direction_control"]})
             chosen_pairs = sorted(random.Random(base["seed"]).sample(eligible, 12))
             ids = {pairs[i][key] for i in chosen_pairs for key in ("query_a", "query_b")}
@@ -498,6 +507,7 @@ def main():
             context = runtime.context_window(model) if runtime else {"tokens": None, "source": "replay"}
         except ValueError as exc:
             parser.error(str(exc))
+        args.context_window = context["tokens"]
         canonical = [q["text"] for q in queries]
         if args.workers == 1:
             lookup = {row["id"]: row for row in corpus}
