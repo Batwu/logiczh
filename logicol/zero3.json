@@ -1,0 +1,19 @@
+{
+  "bf16": {"enabled": true},
+  "fp16": {"enabled": false},
+  "zero_allow_untested_optimizer": true,
+  "zero_optimization": {
+    "stage": 3,
+    "overlap_comm": false,
+    "contiguous_gradients": true,
+    "reduce_scatter": true,
+    "reduce_bucket_size": 10000000,
+    "stage3_prefetch_bucket_size": 5000000,
+    "stage3_param_persistence_threshold": 100000,
+    "stage3_max_live_parameters": 500000000,
+    "stage3_max_reuse_distance": 500000000,
+    "stage3_gather_16bit_weights_on_model_save": true
+  },
+  "steps_per_print": 100,
+  "wall_clock_breakdown": false
+}

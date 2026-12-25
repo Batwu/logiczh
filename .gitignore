@@ -33,3 +33,6 @@
 !/test_dci.py
 !/test_experiment.py
 !/test_search_r1.py
+
+!/logicol/
+/logicol/__pycache__/
