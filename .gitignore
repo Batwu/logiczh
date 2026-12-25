@@ -24,6 +24,10 @@
 !/run_booldecomposed_zhquest_v3.py
 !/test_logic_composition.py
 !/test_booldecomposed_zhquest_v3.py
+!/run_setcomp_lsr_zhquest_v3.py
+!/test_setcomp_lsr_zhquest_v3.py
+!/run_recursive_lao_zhquest_v3.py
+!/test_recursive_lao_zhquest_v3.py
 !/run_rerank.py
 !/rerank_models.py
 !/requirements-extended.txt

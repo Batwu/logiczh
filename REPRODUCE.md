@@ -207,6 +207,40 @@ This runner uses the completed ITLR `full/plans.json` and the same MPS document 
 
 Outputs are written under `results/zhquest-v3-booldecomposed-annotated-v1/`. Candidate diagnostics record the number of surviving and returned documents, how many candidates and provisional positives a root DIFF removed, and whether subtraction changes the returned order compared with left-side scores on the same survivors. The smoke run checks the candidate sets and scores with a separate dictionary implementation, and ranking exports are read back in both scopes. See [BoolQuestions §6.3](https://aclanthology.org/2024.findings-emnlp.156.pdf#page=8).
 
+## Zero-shot Set-Comp LSR on ZhQuest v3
+
+The adapter uses the annotated atoms and trees from the completed ITLR `full/plans.json` and the existing BGE-M3 Sparse document shards. It evaluates Q2 (intersection, 318 queries), Q3 (union, 271 queries), Q4 (set difference, 290 queries), Q8 (`(A OR B) AND NOT C`, 301 queries), and Q9 (`A AND NOT (B OR C)`, 277 queries). For union, alpha adds the two sparse vectors and beta takes their element-wise maxima. For difference, alpha subtracts the right vector and beta subtracts right-side weights only on dimensions where the left weight is non-positive. Q8 combines the positive branches before difference. Q9 combines the exclusion branches before difference. Both are ZhQuest v3 adaptations that apply the same operators in the order specified by the annotated tree. Signed query weights are retained for exact corpus-wide sparse dot products.
+
+Q2 runs two CPT implementations. `cpt-paper-q2` pairs up to five nonzero terms per side and applies Eq. 6–8. `cpt-code-q2` follows the public `rank_intersection` implementation with `--CPT_topkterms 5` and `--CPT_lambda 1`, pairing up to 15 nonzero terms per side and using the raw product for query pair weights. Both implementations apply the square root of the document term-weight product and rank by the CPT score. The paper lists Addition and Max Pool as intersection ablations in §4.2.2. BGE-M3 replaces SPLADE's encoder and has no SPLADE vocabulary expansion. No domain fine-tuning is performed. Compare each variant against the same-query BGE-M3 Sparse Base results. See the [paper](https://arxiv.org/html/2501.07679v1#S3.SS2) and [author repository](https://github.com/littlewine/compositional-LSR).
+
+```bash
+.venv/bin/python run_setcomp_lsr_zhquest_v3.py --per-template 1
+.venv/bin/python run_setcomp_lsr_zhquest_v3.py
+```
+
+The first command checks scores and Top-1,000 exports with one query from each of Q2, Q3, Q4, Q8, and Q9. The second runs each CPT implementation on the 318 Q2 queries and each of alpha and beta on the 1,139 Q3, Q4, Q8, and Q9 queries. Results are saved under `results/zhquest-v3-setcomp-lsr-v3/itlr/` by scope and variant. Add `--atom-text compact` to either command to use the short property-value expressions and write under `results/zhquest-v3-setcomp-lsr-v3/compact/`.
+
+The compact mode renders atoms as short property–value strings such as `体裁：大众科学` and `作者：史蒂芬·霍金`. A `query_inputs.json` file records the exact text and tree for each selected query.
+
+```bash
+.venv/bin/python run_setcomp_lsr_zhquest_v3.py --atom-text compact --per-template 1
+.venv/bin/python run_setcomp_lsr_zhquest_v3.py --atom-text compact
+```
+
+## Recursive LAO on ZhQuest v3
+
+This separate experiment covers Q1–Q12 using the frozen annotated trees and compact property–value atoms. AND multiplies query polynomials and sums coefficients with identical sorted token tuples, retaining repeated tokens. OR takes the maximum per feature. DIFF preserves nonzero left coefficients and subtracts right coefficients on absent left features. The coefficients are unpruned and the negation weight is 1.
+
+The runner builds a persistent first-order CSC index from the existing BGE-M3 Sparse document shards. It loads document weights directly from that index on later runs. It computes higher-order document features on demand over the whole corpus, taking the square root once after multiplying all document weights in a feature. Singleton features use their original weights. Results are written to `results/zhquest-v3-recursive-lao-v1/`, including Top-1,000 rankings, per-query and per-template metrics, input trees, feature counts and timings.
+
+```bash
+# Verify one query per template against the dense reference and check Top-1,000 export.
+.venv/bin/python run_recursive_lao_zhquest_v3.py --per-template 1
+
+# Start the full evaluation manually.
+.venv/bin/python run_recursive_lao_zhquest_v3.py
+```
+
 ## Shared candidate reranking
 
 Use any completed Base system listed in the configured `systems`. The runner looks for rankings in the extended and original Base output directories. For exported runs on another machine, supply one or more `--base-dir` directories containing `dataset.json` and the per-system result folders.
