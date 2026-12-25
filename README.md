@@ -10,13 +10,15 @@
 | 智能体检索（2） | DCI-Agent-Lite、ABSeeker | [DCI](run_dci.py)、[ABSeeker](run_agent_search.py) |
 | 组合逻辑检索 · 集合（1） | BoolDecomposed | [集合运算](run_booldecomposed_zhquest_v3.py) |
 | 组合逻辑检索 · 分数（1） | ITLR | [分数合成](run_itlr_zhquest_v3.py) |
-| 组合逻辑检索 · 表示（2） | Set-Comp LSR、LogiCoL | [Set-Comp LSR](run_setcomp_lsr_zhquest_v3.py)、[递归适配](run_recursive_lao_zhquest_v3.py)、[LogiCoL 训练与导出](logicol/README.md) |
+| 组合逻辑检索 · 表示（2） | Set-Comp LSR、LogiCoL | [Set-Comp LSR](run_setcomp_lsr_zhquest_v3.py)、[递归适配](run_recursive_lao_zhquest_v3.py)、[LogiCoL 训练与导出](logicol/README.md)、[检索评测](run_logicol_zhquest_v3.py) |
 | 通用重排（2） | BGE-Reranker-v2-m3、Qwen3-Reranker-4B | [共享候选入口](run_rerank.py)、[模型](rerank_models.py) |
 | 组合逻辑重排（2） | NS-IR、OrLog | [共享候选入口](run_rerank.py)、[逻辑重排](logic_rerankers.py) |
 
 基础检索使用[原始配置](experiment_zhquest_v3.json)和[扩展配置](experiment_zhquest_v3_extended.json)。完成全量运行后可用 [summarize_zhquest_v3_base.py](summarize_zhquest_v3_base.py) 汇总。ITLR 和 BoolDecomposed 使用标注的查询分解。Set-Comp LSR 依赖 ITLR 生成的计划和 BGE-M3 Sparse 文档缓存，Recursive LAO 是面向 Q1–Q12 的递归适配，计入同一项。
 
-LogiCoL 当前提供训练与权重导出，尚缺独立的 ZhQuest 检索评测入口。ABSeeker 回放使用固定回复，正式推理需要模型服务。对比重排结果时显式传入 `--base-systems bm25 --top-k 50`，四个方法使用相同的候选池。
+LogiCoL 直接加载训练导出的 `epoch-N` 目录进行检索。运行示例见[独立评测说明](REPRODUCE.md#logicol)。
+
+ABSeeker 回放使用固定回复，正式推理需要模型服务。对比重排结果时显式传入 `--base-systems bm25 --top-k 50`，四个方法使用相同的候选池。
 
 ## 运行测试
 

@@ -38,9 +38,11 @@
 !/experiment_zhquest_v3_agent_search.json
 !/logic_rerankers.py
 !/run_agent_search.py
+!/run_logicol_zhquest_v3.py
 !/run_recursive_lao_zhquest_v3.py
 !/run_setcomp_lsr_zhquest_v3.py
 !/test_agent_search.py
+!/test_logicol_zhquest_v3.py
 !/test_recursive_lao_zhquest_v3.py
 !/test_setcomp_lsr_zhquest_v3.py
 !/zhquest_common.py

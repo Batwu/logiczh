@@ -232,9 +232,38 @@ The runner builds a persistent first-order CSC index from the existing BGE-M3 Sp
 
 ## LogiCoL
 
-Follow the [training and export guide](logicol/README.md) for environment setup,
-data checks and checkpoint export. A separate ZhQuest retrieval evaluation
-entry point for the exported weights is still pending.
+Use the [training and export guide](logicol/README.md) to produce a local
+`epoch-N` directory for Qwen3-Embedding-0.6B or 4B. Transfer the entire directory,
+including the tokenizer, `config.json`, `retrieval.json` and all safetensors
+files. A sharded export also needs its index. Optimizer checkpoints under
+`state/` cannot be used for inference.
+
+Run from the experiment repository with `requirements.txt`, the frozen ZhQuest
+archive and the exported directory. The evaluator loads local files only.
+DeepSpeed and the training corpus are unnecessary for evaluation.
+
+```bash
+# One query from each template, all 21,514 documents.
+python run_logicol_zhquest_v3.py --checkpoint outputs/logicol-0.6B/epoch-10 \
+  --device cuda --batch-size 4 --per-template 1
+
+# All 3,222 queries against the same corpus.
+python run_logicol_zhquest_v3.py --checkpoint outputs/logicol-0.6B/epoch-10 \
+  --device cuda --batch-size 4
+```
+
+The evaluator restores the exported query prefix and maximum length, applies
+left padding, pools the last non-padding token and L2-normalizes the vectors.
+Documents use title, newline and body with outer whitespace stripped. Exact
+float32 dot products determine the Top-1,000 with document ID as the tie-breaker.
+Choose the epoch before evaluation to avoid tuning on test labels.
+
+Results go to `results/zhquest-v3-logicol-v1/<epoch>-<digest>/<scope>/` by
+default. Use `--output-dir` for a specific run directory. Restart with the same
+settings to resume interrupted encoding. A changed checkpoint or query sample
+requires a separate directory. The evaluator verifies `ranking.parquet` after
+writing it. See `per_query.csv`, `summary.csv` and `metrics.json` for the Base
+metrics plus nDCG@50 and Recall@50. Scores are fractions in [0, 1].
 
 ## Shared candidate reranking
 
@@ -261,7 +290,7 @@ The general-purpose baselines use BGE's pair classifier and the Qwen3 reranker's
 
 Run `python -m unittest discover -v` in a clean checkout with
 `requirements-extended.txt` installed. Place the LogiCoL training files
-`train_zh_natural.jsonl` and `corpus.jsonl` under `data/logicol/hybrid/`
+`train_zh_natural.jsonl`, `corpus.jsonl` and `qrels.jsonl` under `data/logicol/hybrid/`
 for the training tests. For real tokenizer checks, cache the
 tokenizer files for each revision in [models.lock.json](models.lock.json) under
 `.cache/huggingface/hub/models--ORG--NAME/snapshots/REVISION/`. Missing

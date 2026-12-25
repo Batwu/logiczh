@@ -54,6 +54,16 @@ bash logicol/launch.sh --resume outputs/run-a/state/epoch-5 --output outputs/run
 
 恢复仅支持相同卡数、模型、分片策略、训练参数和数据，--epochs 表示总轮数。只加载可信的本地状态。保存优化器状态非常占空间，按 4B 模型每个保存点额外预留约 65 GB 或更多。若只需要推理，直接使用 epoch-5 或 epoch-10 中的 Hugging Face AutoModel 和 AutoTokenizer。retrieval.json 给出查询前缀和池化设置。导出目录是基础编码器格式，请勿交给自动回退到均值池化的加载器。
 
+## 在 ZhQuest v3 上评测
+
+将完整的 `epoch-N` 导出目录复制到统一实验仓库，准备好 ZhQuest v3 冻结数据包并安装仓库根目录的 `requirements.txt`。在仓库根目录运行以下命令。独立训练压缩包不含评测脚本。
+
+```bash
+python run_logicol_zhquest_v3.py --checkpoint outputs/logicol-0.6B/epoch-10 --device cuda --batch-size 4
+```
+
+添加 `--per-template 1` 可先验证每种模板的一条查询，仍使用全部文档。4B 权重同样通过 `--checkpoint` 指定。请使用导出目录，勿传入 `state/epoch-N`。结果默认保存在 `results/zhquest-v3-logicol-v1/`，按权重指纹和查询范围分开。
+
 ## 适配说明与实验口径
 
 - 上游 [yanzhen4/LogiCoL](https://github.com/yanzhen4/LogiCoL/tree/c14edb2f772a7bddbbf0d8de493c705ed2675d80)，论文 [Shen et al., EMNLP 2025](https://aclanthology.org/2025.emnlp-main.608/)。logic.py 来自 utils/logic_utils.py，losses.py 取自 model/losses.py 和 utils/tensor_utils.py，删除无关分支并保护无有效对比项的空均值。data.py 和 objective.py 适配上游分组、掩码、跨卡汇总。用 torchrun 和 DeepSpeed 替换 Lightning 训练入口，不依赖上游硬编码路径。上游代码与数据的权利归原作者，未附加再分发授权。
