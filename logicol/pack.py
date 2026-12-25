@@ -4,7 +4,7 @@ import hashlib
 import zipfile
 
 root = Path(__file__).resolve().parent.parent
-package = root/"logicol_zh"
+package = root/"logicol"
 data = root/"data/logicol/hybrid"
 files = sorted(p for p in package.iterdir() if p.suffix in {".py",".json",".sh",".txt",".md"})
 files += [data/name for name in ("train_zh_natural.jsonl","corpus.jsonl","qrels.jsonl","README.md","stats.json")]

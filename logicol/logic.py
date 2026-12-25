@@ -11,7 +11,7 @@ def process_atoms(
     ops: List[str]
     ):
     """
-    Categorize and group atoms by the type of set operations attached to it. 
+    Categorize and group atoms by the type of set operations attached to it.
     """
     assert len(atoms) == len(ops) + 1, "The number of operations should be 1 less than the number of atoms"
 
@@ -52,7 +52,7 @@ def is_subset(
     - The super sets' NOT terms should be a subset of the subset's NOT terms
 
     Note that this function assumes that the query makes sense by itself.
-    e.g. There are no invalid cases like "A and B not B". 
+    e.g. There are no invalid cases like "A and B not B".
     """
 
     superset_and_atoms, superset_or_atoms, superset_not_atoms = process_atoms(superset_atoms, superset_ops)
@@ -61,22 +61,22 @@ def is_subset(
     and_constraint = superset_and_atoms.issubset(subset_and_atoms)
     or_constraint = superset_or_atoms.issuperset(subset_or_atoms)
     not_constraint = superset_not_atoms.issubset(subset_not_atoms)
-    
+
     return and_constraint and or_constraint and not_constraint
 
 def is_strictly_exclusive(
-    left_atoms: List[str], 
+    left_atoms: List[str],
     left_ops: List[str],
     right_atoms: List[str],
     right_ops: List[str]) -> bool:
     """
-    Check if two queries are strictly mutually exclusive or not, 
+    Check if two queries are strictly mutually exclusive or not,
     i.e. There is no way that the results from two queries overlap.
 
     - Any of the AND terms of the right set are found in the NOT terms of the left set.
     - All of the OR terms of the right set are found in the NOT terms of the left set.
     """
-    
+
     left_and_atoms, left_or_atoms, left_not_atoms = process_atoms(left_atoms, left_ops)
     right_and_atoms, right_or_atoms, right_not_atoms = process_atoms(right_atoms, right_ops)
 

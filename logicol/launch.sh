@@ -16,4 +16,4 @@ if [[ "$size" == 0.6B && "$n" == 1 ]]; then
   groups=2
 fi
 exec python -m torch.distributed.run --standalone --nproc-per-node="$n" \
-    --module logicol_zh.train --size "$size" --groups-per-device "$groups" "$@"
+    --module logicol.train --size "$size" --groups-per-device "$groups" "$@"
