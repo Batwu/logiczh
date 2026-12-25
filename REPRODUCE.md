@@ -13,47 +13,36 @@ python run_experiment.py --config experiment_zhquest_v3.json --device cuda
 
 Runs write metrics and Top-1,000 rankings to `results/zhquest-v3-base-bge512-qwen8192-v1/`. Install the PyTorch build for your CUDA environment before running dense models on CUDA. On Apple Silicon, choose `--device mps` for dense encoders that fit in memory.
 
-## Search-R1 setup
+## ABSeeker
 
-Use a Python environment with PyTorch CUDA support. The default BF16 run requires a GPU with native BF16 support. The FP16 option below supports GPUs such as the V100 with a compatible PyTorch CUDA build.
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-python -c 'import torch; assert torch.cuda.is_available(); print(torch.cuda.get_device_name())'
-```
-
-Check out the official source at the pinned revision.
+Install `requirements.txt`. Place the Qwen3-Embedding-0.6B tokenizer JSON at
+the path in [the agent config](experiment_zhquest_v3_agent_search.json) or
+supply `--preview-tokenizer`. Check out the upstream loop and template once.
 
 ```bash
-upstream=external/Search-R1-598e61bd1d36895726d28a8d06b3a15bed19f5d3
-mkdir -p external
-git clone https://github.com/PeterGriffinJin/Search-R1.git "$upstream"
-git -C "$upstream" checkout --detach 598e61bd1d36895726d28a8d06b3a15bed19f5d3
-python -m unittest test_search_r1 test_experiment
+git clone https://github.com/PolarSeeker/ABSeeker.git external/ABSeeker
+git -C external/ABSeeker checkout e9537715686b27617ec535ac8d6ea7bb25dd38cc
+python run_agent_search.py replay --agent abseeker --system bm25 --output results/abseeker-replay
+python run_agent_search.py evaluate --output results/abseeker-replay
 ```
 
-The runner checks the official `infer.py` digest and downloads the official `PeterJinGo/SearchR1-nq_hotpotqa_train-qwen2.5-7b-em-ppo` checkpoint at revision `713cbe32f48a45a855da9cd09a0d980c2e3166e6`. Dense retriever revisions are pinned in [models.lock.json](models.lock.json). Model weights are stored in the Hugging Face cache. Use `--offline` after the required models are cached.
+Replay uses the real BM25 backend and fixed responses for 24 stratified queries.
+It checks the pipeline only. The runner evaluates RRF over visible documents,
+RRF over backend results and the agent's submitted ranking. Use `--sample logic`
+for 12 operator pairs or `--sample full` for all 3,222 queries.
 
-## CUDA runs
+For live inference, serve `PolarSeeker/ABSeeker-4B-RL` at an OpenAI-compatible
+completion endpoint. Set `MODEL_REVISION` to the deployed checkpoint revision,
+`MODEL_TOKENIZER` to its tokenizer JSON path and `AGENT_SEARCH_API_KEY` if required.
+Use the server's actual context window and a separate output directory for each run.
 
 ```bash
-# Two queries per template. Uses BM25 to verify the complete inference pipeline.
-python run_search_r1.py --device cuda --per-template 2 --systems bm25
-
-# V100 smoke test using the same full checkpoint in FP16.
-python run_search_r1.py --device cuda --generator-dtype float16 --per-template 2 --systems bm25
-
-# All 3,222 queries with each configured Base retriever.
-python run_search_r1.py --device cuda
+python run_agent_search.py run --agent abseeker --system bm25 --reading full \
+  --upstream external/ABSeeker --endpoint http://127.0.0.1:8000/v1 \
+  --model-revision "$MODEL_REVISION" --model-tokenizer "$MODEL_TOKENIZER" \
+  --context-window 32768 --output results/abseeker-live
+python run_agent_search.py evaluate --output results/abseeker-live
 ```
-
-Choose individual backends with `--systems` (`bm25`, `bge-small`, `bge-large`, `qwen3-0.6b`, `qwen3-4b`, `qwen3-8b`). On a multi-GPU server, use `--device cuda:0 --retriever-device cuda:1` to put the generator and dense retriever on different GPUs.
-
-The generator loads the full checkpoint at the selected precision and uses greedy decoding. A search returns three documents and a rollout allows four actions, including invalid actions. After the fourth action, the runner scores the collected documents in first-seen order with duplicates removed. Each query is paired with one retrieval on its original text using the same backend. The report contains nDCG@10, Recall@10, MRR@10, ranking files and per-query traces. The dataset's candidate relevance labels are provisional.
-
-BF16 results use `results/zhquest-v3-search-r1-v1/`. FP16 results use `results/zhquest-v3-search-r1-v1-fp16/`. The smoke run adds `-smoke-2-per-template` to the corresponding directory name. Each backend's `config.json` records the generator `dtype` and checkpoint revision.
 
 ## DCI-Agent-Lite
 
@@ -125,7 +114,7 @@ Set `OPENAI_API_KEY` in the process environment before requesting model inferenc
 # Export the corpus and the shared 24-query selection. Runs offline.
 python run_dci.py --backend docker --per-template 2 --prepare-only
 
-# Run the same 24 queries as Search-R1.
+# Run two queries per template.
 python run_dci.py --backend docker --per-template 2
 
 # Run all 3,222 canonical queries.
@@ -207,19 +196,75 @@ This runner uses the completed ITLR `full/plans.json` and the same MPS document 
 
 Outputs are written under `results/zhquest-v3-booldecomposed-annotated-v1/`. Candidate diagnostics record the number of surviving and returned documents, how many candidates and provisional positives a root DIFF removed, and whether subtraction changes the returned order compared with left-side scores on the same survivors. The smoke run checks the candidate sets and scores with a separate dictionary implementation, and ranking exports are read back in both scopes. See [BoolQuestions §6.3](https://aclanthology.org/2024.findings-emnlp.156.pdf#page=8).
 
-## Shared candidate reranking
+## Zero-shot Set-Comp LSR on ZhQuest v3
 
-Use any completed Base system listed in the configured `systems`. The runner looks for rankings in the extended and original Base output directories. For exported runs on another machine, supply one or more `--base-dir` directories containing `dataset.json` and the per-system result folders.
+The adapter uses the annotated atoms and trees from the completed ITLR `full/plans.json` and the existing BGE-M3 Sparse document shards. It evaluates Q2 (intersection, 318 queries), Q3 (union, 271 queries), Q4 (set difference, 290 queries), Q8 (`(A OR B) AND NOT C`, 301 queries), and Q9 (`A AND NOT (B OR C)`, 277 queries). For union, alpha adds the two sparse vectors and beta takes their element-wise maxima. For difference, alpha subtracts the right vector and beta subtracts right-side weights only on dimensions where the left weight is non-positive. Q8 combines the positive branches before difference. Q9 combines the exclusion branches before difference. Both are ZhQuest v3 adaptations that apply the same operators in the order specified by the annotated tree. Signed query weights are retained for exact corpus-wide sparse dot products.
+
+Q2 runs two CPT implementations. `cpt-paper-q2` pairs up to five nonzero terms per side and applies Eq. 6–8. `cpt-code-q2` follows the public `rank_intersection` implementation with `--CPT_topkterms 5` and `--CPT_lambda 1`, pairing up to 15 nonzero terms per side and using the raw product for query pair weights. Both implementations apply the square root of the document term-weight product and rank by the CPT score. The paper lists Addition and Max Pool as intersection ablations in §4.2.2. BGE-M3 replaces SPLADE's encoder and has no SPLADE vocabulary expansion. No domain fine-tuning is performed. Compare each variant against the same-query BGE-M3 Sparse Base results. See the [paper](https://arxiv.org/html/2501.07679v1#S3.SS2) and [author repository](https://github.com/littlewine/compositional-LSR).
 
 ```bash
-# Freeze the same 24-query Top-20 pool for all methods, without loading weights.
-python run_rerank.py --base-systems bm25 bge-large --top-k 20 --per-template 2 --prepare-only
-
-# Rerank the same pools with both general-purpose models.
-python run_rerank.py --base-systems bm25 bge-large --top-k 20 --per-template 2 --device cuda \
-  --methods bge-reranker-v2-m3 qwen3-reranker-4b
+.venv/bin/python run_setcomp_lsr_zhquest_v3.py --per-template 1
+.venv/bin/python run_setcomp_lsr_zhquest_v3.py
 ```
 
-Each Base and K combination freezes query IDs, corpus IDs, original order, source ranking hash, and dataset fingerprint in `candidates.json`. All selected methods rerank those exact candidates. Ties preserve Base order. `--methods base` scores the unmodified candidate order without inference. Omit `--per-template` for full evaluation and use the same `--top-k` across methods in each comparison. Each method writes per-query checkpoints, original candidate coverage, rankings, and nDCG@10, Recall@10 and MRR@10. The comparison CSV includes all completed methods sharing the frozen pool, including methods run in separate invocations. Use a separate `--output-dir` when changing a method's inference settings.
+The first command checks scores and Top-1,000 exports with one query from each of Q2, Q3, Q4, Q8, and Q9. The second runs each CPT implementation on the 318 Q2 queries and each of alpha and beta on the 1,139 Q3, Q4, Q8, and Q9 queries. Results are saved under `results/zhquest-v3-setcomp-lsr-v3/itlr/` by scope and variant. Add `--atom-text compact` to either command to use the short property-value expressions and write under `results/zhquest-v3-setcomp-lsr-v3/compact/`.
 
-The general-purpose baselines use BGE's pair classifier and the Qwen3 reranker's yes/no scoring template with a Chinese task instruction. Both use an 8,192-token input limit per pair.
+The compact mode renders atoms as short property–value strings such as `体裁：大众科学` and `作者：史蒂芬·霍金`. A `query_inputs.json` file records the exact text and tree for each selected query.
+
+```bash
+.venv/bin/python run_setcomp_lsr_zhquest_v3.py --atom-text compact --per-template 1
+.venv/bin/python run_setcomp_lsr_zhquest_v3.py --atom-text compact
+```
+
+### Recursive LAO adaptation of Set-Comp LSR
+
+This recursive adaptation covers Q1–Q12 using the frozen annotated trees and compact property–value atoms. AND multiplies query polynomials and sums coefficients with identical sorted token tuples, retaining repeated tokens. OR takes the maximum per feature. DIFF preserves nonzero left coefficients and subtracts right coefficients on absent left features. The coefficients are unpruned and the negation weight is 1.
+
+The runner builds a persistent first-order CSC index from the existing BGE-M3 Sparse document shards. It loads document weights directly from that index on later runs. It computes higher-order document features on demand over the whole corpus, taking the square root once after multiplying all document weights in a feature. Singleton features use their original weights. Results are written to `results/zhquest-v3-recursive-lao-v1/`, including Top-1,000 rankings, per-query and per-template metrics, input trees, feature counts and timings.
+
+```bash
+# Verify one query per template against the dense reference and check Top-1,000 export.
+.venv/bin/python run_recursive_lao_zhquest_v3.py --per-template 1
+
+# Start the full evaluation manually.
+.venv/bin/python run_recursive_lao_zhquest_v3.py
+```
+
+## LogiCoL
+
+Follow the [training and export guide](logicol/README.md) for environment setup,
+data checks and checkpoint export. A separate ZhQuest retrieval evaluation
+entry point for the exported weights is still pending.
+
+## Shared candidate reranking
+
+Install `requirements-extended.txt` to use the logical rerankers. The CLI defaults to the two general rerankers and Top-20. The comparisons below explicitly use BM25 Top-50. Use any completed Base system listed in the configured `systems`. The runner looks for rankings in the extended and original Base output directories. For exported runs on another machine, supply one or more `--base-dir` directories containing `dataset.json` and the per-system result folders.
+
+```bash
+# Freeze the same 24-query Top-50 pool for all methods, without loading weights.
+python run_rerank.py --base-systems bm25 --top-k 50 --output-dir results/zhquest-v3-unified-rerank --per-template 2 --prepare-only
+
+# Rerank the same pools with both general-purpose models.
+python run_rerank.py --base-systems bm25 --top-k 50 --output-dir results/zhquest-v3-unified-rerank --per-template 2 --device cuda \
+  --methods bge-reranker-v2-m3 qwen3-reranker-4b
+
+# Add the logical methods using exactly the same candidates.
+python run_rerank.py --base-systems bm25 --top-k 50 --output-dir results/zhquest-v3-unified-rerank --per-template 2 \
+  --device cuda:0 --parser-device cuda:1 --methods nsir orlog
+```
+
+Each Base and K combination freezes query IDs, corpus IDs, original order, source ranking hash, and dataset fingerprint in `candidates.json`. All selected methods rerank those exact candidates. Ties preserve Base order. `--methods base` scores the unmodified candidate order without inference. Omit `--per-template` for full evaluation and use the same `--top-k` across methods in each comparison. Each method writes per-query checkpoints, original candidate coverage, rankings, and nDCG@10, Recall@10 and MRR@10. The comparison CSV includes all completed methods sharing the frozen pool, including methods run in separate invocations. Use a separate `--output-dir` when changing a method's inference settings. Full Qwen 32B weights require a high-memory device and substantially more disk; `--parser-device` can place the parser separately from the predicate model.
+
+The general-purpose baselines use BGE's pair classifier and the Qwen3 reranker's yes/no scoring template with a Chinese task instruction. Both use an 8,192-token input limit per pair. The logical adapters keep the respective core scoring procedures and use pinned Chinese models and local Chinese prompts. [NS-IR](https://github.com/xgl-git/NS-IR-main) uses Qwen2.5-32B FOL generation, BGE-large-zh token representations, exact transport, connective attention and the sum of LA and CC cosine scores. The adapter aligns connective signs to actual tokenizer offsets and uses explicit CLS vector shapes. [OrLog](https://github.com/informagi/OrLog) uses Qwen2.5-32B query parsing, Qwen2.5-7B binary predicate logits with candidate text, and ProbLog inference. Invalid OrLog parses and empty NS-IR translations fall back to the frozen Base order and are counted. These are Chinese adaptations with model and prompt substitutions.
+
+## Test prerequisites
+
+Run `python -m unittest discover -v` in a clean checkout with
+`requirements-extended.txt` installed. Place the LogiCoL training files
+`train_zh_natural.jsonl` and `corpus.jsonl` under `data/logicol/hybrid/`
+for the training tests. For real tokenizer checks, cache the
+tokenizer files for each revision in [models.lock.json](models.lock.json) under
+`.cache/huggingface/hub/models--ORG--NAME/snapshots/REVISION/`. Missing
+tokenizers are reported as skipped subtests. Use the ABSeeker checkout above
+for upstream integration tests. The distributed LogiCoL test requires local
+loopback communication.

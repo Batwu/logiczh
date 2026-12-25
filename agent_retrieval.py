@@ -48,7 +48,11 @@ class BM25:
             / (frequency + np.repeat(normalization, np.diff(self.matrix.indptr)))
         )
         self.matrix = self.matrix.astype(np.float32)
-        self.info = {"backend": "bm25", "device": "cpu", **spec}
+        self.info = self.metadata(spec)
+
+    @staticmethod
+    def metadata(spec):
+        return {"backend": "bm25", "device": "cpu", **spec}
 
     def rank(self, queries, k):
         from scipy.sparse import csc_matrix

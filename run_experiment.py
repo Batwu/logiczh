@@ -596,7 +596,7 @@ def main():
     if args.prepare_only:
         return
     if args.m3_smoke_per_template:
-        from run_search_r1 import select_queries
+        from zhquest_common import select_queries
         queries = select_queries(queries, metadata, args.m3_smoke_per_template, config["seed"])
     doc_ids = [r["id"] for r in corpus]
     query_ids = [r["id"] for r in queries]

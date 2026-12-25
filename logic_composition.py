@@ -119,16 +119,3 @@ def raw_scores(tree, scores):
     if tree["op"] == "OR":
         return np.maximum(a, b)
     return a - b
-
-
-def minmax(scores):
-    scores = np.asarray(scores, dtype=np.float32)
-    if not np.isfinite(scores).all():
-        raise ValueError("Non-finite scores")
-    width = float(scores.max() - scores.min())
-    return (scores - scores.min()) / width if width > 0 else np.zeros_like(scores)
-
-
-def esens(original_scores, excluded_scores, beta):
-    # beta=0 preserves original floating-point scores and tie order exactly.
-    return original_scores.copy() if beta == 0 else minmax(original_scores) - beta * minmax(excluded_scores)

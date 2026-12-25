@@ -28,11 +28,22 @@
 !/rerank_models.py
 !/requirements-extended.txt
 !/test_extended_retrieval.py
-!/run_search_r1.py
-!/search_r1_retrieval.py
 !/test_dci.py
 !/test_experiment.py
-!/test_search_r1.py
+
+!/agent_evaluation.py
+!/agent_retrieval.py
+!/agent_search.py
+!/agent_search_native.py
+!/experiment_zhquest_v3_agent_search.json
+!/logic_rerankers.py
+!/run_agent_search.py
+!/run_recursive_lao_zhquest_v3.py
+!/run_setcomp_lsr_zhquest_v3.py
+!/test_agent_search.py
+!/test_recursive_lao_zhquest_v3.py
+!/test_setcomp_lsr_zhquest_v3.py
+!/zhquest_common.py
 
 !/logicol/
 /logicol/__pycache__/

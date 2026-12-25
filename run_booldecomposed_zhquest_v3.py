@@ -14,7 +14,7 @@ import itlr
 import logic_composition as logic
 import run_experiment as base
 import run_itlr_zhquest_v3 as itlr_runner
-from run_search_r1 import select_queries
+from zhquest_common import select_queries
 
 
 OUTPUT = base.ROOT / 'results/zhquest-v3-booldecomposed-annotated-v1'

@@ -1,12 +1,16 @@
+import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
+from logic_rerankers import NSIR, nsir_vectors, parse_orlog, problog_score
 from m3_retrieval import colbert_block, document_representations, open_score_checkpoint, sparse_matrix
 from run_experiment import atomic_json, load_config, pool_embeddings
 from run_rerank import load_candidates
@@ -81,3 +85,61 @@ class ExtendedRetrievalTests(unittest.TestCase):
             pq.write_table(pa.table(data), path)
             with self.assertRaisesRegex(ValueError, "Invalid Top-2 pool"):
                 load_candidates(path, ["q"], {"d1", "d2"}, 2)
+
+    @unittest.skipUnless(importlib.util.find_spec("problog"), "ProbLog optional dependency")
+    def test_orlog_negation_with_repeated_predicate(self):
+        predicates, rules = parse_orlog('{"predicates":{"p1":"甲","p2":"乙"},"expression":"p1 and not (p1 and p2)"}')
+        self.assertEqual(list(predicates), ["p1", "p2"])
+        self.assertAlmostEqual(problog_score(rules, {"p1": 0.6, "p2": 0.25}), 0.45)
+        self.assertAlmostEqual(problog_score(rules, {"p1": 1.0, "p2": 0.0}), 1.0)
+        with self.assertRaises(ValueError):
+            parse_orlog('{"predicates":{"p1":"甲"},"expression":"p1()"}')
+
+    def test_nsir_encodes_operators_and_marks_only_their_first_retained_token(self):
+        from transformers import BertTokenizerFast
+
+        vocab = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]", "甲", "乙", "且", "或", "非", "异"]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vocab.txt"
+            path.write_text("\n".join(vocab) + "\n", encoding="utf-8")
+            tokenizer = BertTokenizerFast(vocab_file=str(path))
+
+        scorer = NSIR.__new__(NSIR)
+        scorer.cache = scorer.parser = None
+        scorer.encoder = SimpleNamespace(
+            tokenizer=tokenizer,
+            device="cpu",
+            model=lambda input_ids, **kwargs: SimpleNamespace(last_hidden_state=input_ids.unsqueeze(-1)),
+        )
+        forms = ["甲∧乙", "甲∨乙", "非甲⊕¬乙", "甲" * 509 + "⊕"]
+        self.addCleanup(NSIR.represent.cache_clear)
+        with patch("logic_rerankers.cached_generation", side_effect=forms), patch(
+            "logic_rerankers.nsir_vectors", side_effect=lambda text, fol, weights: torch.column_stack((fol, weights))
+        ):
+            encoded = [scorer.represent(str(index), "检索查询") for index in range(len(forms))]
+
+        def tokens_with_weights(rows):
+            return [(vocab[int(token_id)], int(weight)) for token_id, weight in rows.tolist()]
+
+        self.assertEqual(tokens_with_weights(encoded[0])[2], ("且", 1))
+        self.assertEqual(tokens_with_weights(encoded[1])[2], ("或", 1))
+        self.assertEqual(tokens_with_weights(encoded[2])[1:-1],
+                         [("非", 0), ("甲", 0), ("异", 1), ("或", 0), ("非", -1), ("乙", 0)])
+        self.assertEqual(tokens_with_weights(encoded[3])[-2:], [("异", 0), ("[SEP]", 0)])
+
+    @unittest.skipUnless(importlib.util.find_spec("ot"), "POT optional dependency")
+    def test_nsir_scores_match_explicit_connective_attention(self):
+        import ot
+        from torch.nn.functional import normalize
+
+        text = torch.tensor([[1., 0.], [0., 1.]])
+        fol = torch.tensor([[0., 1.], [1., 0.]])
+        cost = np.array([[1., 0.], [0., 1.]])
+        transport = torch.as_tensor(ot.emd([0.5, 0.5], [0.5, 0.5], cost), dtype=torch.float32)
+        flags = torch.tensor([0., -1.])
+        weights = flags.expand_as(transport).masked_fill(transport > 0, 0)
+        adjusted = text[:, None, :] + weights[:, :, None] * fol[None, :, :]
+        attention = torch.einsum("nd,mnd->nm", fol, adjusted).softmax(dim=1)
+        explicit = torch.einsum("nm,mnd->nd", attention, adjusted).mean(dim=0)
+        _, actual = nsir_vectors(text, fol, flags)
+        torch.testing.assert_close(actual, normalize(explicit, dim=0))

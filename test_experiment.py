@@ -12,9 +12,20 @@ import torch
 
 from run_experiment import (ROOT, atomic_json, bm25_rank, choose_device, dense_rank, exact_dense_search, metrics_for_ranking,
                             pool_embeddings, tokenize, tokenize_texts, top_indices)
+from zhquest_common import select_queries
 
 
 class RetrievalTests(unittest.TestCase):
+    def test_shared_query_sample(self):
+        queries = [{"id": key} for key in ("d", "b", "c", "a")]
+        metadata = {key: {"template_id": "Q1" if key == "a" else "Q2"} for key in "abcd"}
+        self.assertEqual(select_queries(queries, metadata, None, 42), queries)
+        sample = select_queries(queries, metadata, 2, 42)
+        self.assertEqual(sample, select_queries(queries, metadata, 2, 42))
+        ids = [row["id"] for row in sample]
+        self.assertEqual(ids, sorted(set(ids)))
+        self.assertEqual([metadata[key]["template_id"] for key in ids], ["Q1", "Q2", "Q2"])
+
     def test_npu_selection_and_unavailable_device(self):
         with patch.object(torch.backends.mps, "is_available", return_value=False), \
                 patch.object(torch.cuda, "is_available", return_value=False), \

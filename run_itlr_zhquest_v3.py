@@ -12,7 +12,7 @@ import pyarrow.parquet as pq
 
 import itlr
 import run_experiment as base
-from run_search_r1 import select_queries
+from zhquest_common import select_queries
 from summarize_zhquest_v3_base import checked_ranks
 
 

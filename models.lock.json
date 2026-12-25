@@ -23,11 +23,6 @@
     "revision": "79e7739b6ab944e86d6171e44d24c997fc1e0116",
     "resolved_at_utc": "2026-11-02T05:45:44.603092+00:00"
   },
-  "deo-llm": {
-    "model_id": "Qwen/Qwen2.5-1.5B-Instruct",
-    "revision": "989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
-    "resolved_at_utc": "2026-11-16T04:10:10.327723+00:00"
-  },
   "bge-m3": {
     "model_id": "BAAI/bge-m3",
     "revision": "5617a9f61b028005a4858fdac845db406aefb181"
@@ -51,5 +46,13 @@
   "qwen3-reranker-4b": {
     "model_id": "Qwen/Qwen3-Reranker-4B",
     "revision": "22e683669bc0f0bd69640a1354a6d0aebcfeede5"
+  },
+  "qwen2.5-instruct-32b": {
+    "model_id": "Qwen/Qwen2.5-32B-Instruct",
+    "revision": "5ede1c97bbab6ce5cda5812749b4c0bdf79b18dd"
+  },
+  "qwen2.5-instruct-7b": {
+    "model_id": "Qwen/Qwen2.5-7B-Instruct",
+    "revision": "a09a35458c702b33eeacc393d103063234e8bc28"
   }
 }

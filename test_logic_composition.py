@@ -1,6 +1,6 @@
 import unittest
 import numpy as np
-from logic_composition import parse_query, leaves, trap_text, compose, stable_order, esens
+from logic_composition import parse_query, leaves, trap_text, compose, stable_order
 
 
 class LogicCompositionTests(unittest.TestCase):
@@ -37,13 +37,9 @@ class LogicCompositionTests(unittest.TestCase):
                           {"甲": np.array([True]), "乙": np.array([False])})
         self.assertTrue(mask[0]);self.assertEqual(s[0], -.5)
 
-    def test_esens_normalization_ties_and_zero_beta(self):
-        q = np.array([.4, .7, .7], np.float32)
-        trap = np.array([1., 2., 3.], np.float32)
-        np.testing.assert_array_equal(esens(q, trap, 0), q)
-        np.testing.assert_array_equal(stable_order(esens(q, trap, 0)), [1, 2, 0])
-        np.testing.assert_allclose(esens(q, trap, .2), [0., .9, .8], atol=1e-6)
-        np.testing.assert_array_equal(esens(q, np.ones(3), .2), [0., 1., 1.])
+    def test_stable_tie_order(self):
+        values = np.array([.4, .7, .7], np.float32)
+        np.testing.assert_array_equal(stable_order(values), [1, 2, 0])
 
 
 if __name__ == "__main__":

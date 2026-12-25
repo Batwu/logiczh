@@ -22,7 +22,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from run_experiment import ROOT, atomic_json, digest, file_sha, metrics_for_ranking, prepare_dataset, write_csv
-from run_search_r1 import PRIMARY_METRICS, select_queries
+from zhquest_common import PRIMARY_METRICS, select_queries
 from dci_macos import MacOSRuntime, OFFICIAL_RUNNER, check_macos, run_native, verify_sandbox
 
 RANKING_HEADING = re.compile(r"^\s*(?:#+\s*)?(?:\*\*)?Relevant Documents\b", re.IGNORECASE)
