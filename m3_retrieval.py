@@ -47,6 +47,29 @@ def colbert_block(query_vectors, document_vectors, device):
     return colbert_scores(padded_vectors(query_vectors, device), padded_vectors(document_vectors, device)).cpu().numpy()
 
 
+def colbert_shard(query_blocks, vectors, device, output, block_size=32):
+    import torch
+
+    # Group similar lengths on the NPU so one long document doesn't pad the
+    # whole shard to 8191 tokens. Scatter scores back to original corpus IDs.
+    order = list(range(len(vectors)))
+    if device == "npu":
+        order.sort(key=lambda i: len(vectors[i]))
+    start = 0
+    while start < len(order):
+        end = min(start + block_size, len(order))
+        if device == "npu":
+            while end > start + 1 and (end - start) * len(vectors[order[end - 1]]) > 65536:
+                end -= 1
+        indices = order[start:end]
+        block = padded_vectors([vectors[i] for i in indices], device)
+        scores = torch.empty((output.shape[0], len(indices)), dtype=torch.float32, device=device)
+        for ids, query_batch in query_blocks:
+            scores[ids] = colbert_scores(query_batch, block)
+        output[:, indices] = scores.cpu().numpy()
+        start = end
+
+
 def open_score_checkpoint(folder, signature, modes, shape, shard_size):
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / "state.json"
@@ -192,12 +215,8 @@ def m3_rank_many(documents, queries, systems, config, requested_device, offline,
                     state["scoring_by_mode"]["sparse"] += time.perf_counter() - mode_started
                 if query_blocks:
                     mode_started = time.perf_counter()
-                    for j in range(0, end - start, document_block):
-                        block = padded_vectors(docs["colbert_vecs"][j:j + document_block], device)
-                        block_scores = torch.empty((len(queries), block[0].size(0)), dtype=torch.float32, device=device)
-                        for ids, query_batch in query_blocks:
-                            block_scores[ids] = colbert_scores(query_batch, block)
-                        matrices["colbert"][:, start + j:start + j + block[0].size(0)] = block_scores.cpu().numpy()
+                    colbert_shard(query_blocks, docs["colbert_vecs"], device,
+                                  matrices["colbert"][:, start:end], document_block)
                     state["scoring_by_mode"]["colbert"] += time.perf_counter() - mode_started
                 state["scoring_seconds"] += time.perf_counter() - started
                 if check_reference and (start == 0 or end == len(documents)):

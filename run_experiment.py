@@ -242,6 +242,11 @@ def choose_device(requested):
             return "mps"
         if torch.cuda.is_available():
             return "cuda"
+    if requested in ("auto", "npu"):
+        if hasattr(torch, "npu") and torch.npu.is_available():
+            return "npu"
+        if requested == "npu":
+            raise RuntimeError("NPU requested but unavailable. Check torch_npu and Ascend device access.")
         return "cpu"
     if requested == "mps" and not torch.backends.mps.is_available():
         raise RuntimeError("MPS requested but not available in this process")
@@ -347,6 +352,8 @@ def encode_texts(texts, tokenizer, model, spec, config, device, folder, kind, si
             batch_size = max(1, batch_size // 2)
             if device == "mps":
                 torch.mps.empty_cache()
+            elif device == "npu":
+                torch.npu.empty_cache()
             LOG.warning("Memory pressure: reducing encoding batch size to %s", batch_size)
             continue
         vectors[indices] = encoded
@@ -385,10 +392,11 @@ def dense_rank(documents, query_texts, system, config, output, device_arg, offli
         model_path, local_files_only=True, trust_remote_code=spec.get("trust_remote_code", False),
         padding_side="left" if spec["pooling"] == "last_token" else "right",
     )
+    attention = "eager" if device == "npu" else "sdpa"
     model = AutoModel.from_pretrained(
         model_path, local_files_only=True, torch_dtype=dtype,
         trust_remote_code=spec.get("trust_remote_code", False),
-        **({} if spec.get("trust_remote_code") else {"attn_implementation": "sdpa"}),
+        **({} if spec.get("trust_remote_code") else {"attn_implementation": attention}),
     ).to(device).eval()
     model.config.use_cache = False
     folder = output / system / "embeddings"
@@ -408,9 +416,14 @@ def dense_rank(documents, query_texts, system, config, output, device_arg, offli
     details = {"model": lock, "device": device, "dtype": str(dtype), "pooling": spec["pooling"], "dimension": spec["dimension"],
                "query_prefix": spec["query_prefix"], "max_length": model_max_length(config, spec), "document_encoding": doc_stats,
                "query_encoding": query_stats, "search_seconds": time.perf_counter() - started, "search": "exact normalized float32 dot product; no ANN"}
+    if device == "npu":
+        details.update(device_name=torch.npu.get_device_name(), device_index=torch.npu.current_device(),
+                       attention=model.config._attn_implementation)
     del model
     if device == "mps":
         torch.mps.empty_cache()
+    elif device == "npu":
+        torch.npu.empty_cache()
     return ranks, values, details
 
 
@@ -506,7 +519,7 @@ def write_comparison(output, config):
 
 def environment():
     packages = {}
-    for name in ["numpy", "scipy", "pyarrow", "jieba", "torch", "transformers", "huggingface_hub", "safetensors"]:
+    for name in ["numpy", "scipy", "pyarrow", "jieba", "torch", "torch_npu", "transformers", "huggingface_hub", "safetensors"]:
         try:
             packages[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
@@ -532,7 +545,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=DEFAULT_CONFIG)
     parser.add_argument("--systems", nargs="+", help="Run only these systems from the selected configuration")
-    parser.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
+    parser.add_argument("--device", choices=["auto", "cpu", "mps", "cuda", "npu"], default="auto")
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--download-only", action="store_true")
     parser.add_argument("--offline", action="store_true")

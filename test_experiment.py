@@ -10,11 +10,24 @@ from unittest.mock import Mock, patch
 import numpy as np
 import torch
 
-from run_experiment import (ROOT, atomic_json, bm25_rank, dense_rank, exact_dense_search, metrics_for_ranking,
+from run_experiment import (ROOT, atomic_json, bm25_rank, choose_device, dense_rank, exact_dense_search, metrics_for_ranking,
                             pool_embeddings, tokenize, tokenize_texts, top_indices)
 
 
 class RetrievalTests(unittest.TestCase):
+    def test_npu_selection_and_unavailable_device(self):
+        with patch.object(torch.backends.mps, "is_available", return_value=False), \
+                patch.object(torch.cuda, "is_available", return_value=False), \
+                patch.object(torch, "npu", create=True) as npu:
+            npu.is_available.return_value = True
+            self.assertEqual(choose_device("auto"), "npu")
+            self.assertEqual(choose_device("npu"), "npu")
+            self.assertEqual(choose_device("cpu"), "cpu")
+            npu.is_available.return_value = False
+            self.assertEqual(choose_device("auto"), "cpu")
+            with self.assertRaisesRegex(RuntimeError, "NPU requested"):
+                choose_device("npu")
+
     def test_metrics_multiple_relevant_and_missing(self):
         result = metrics_for_ranking(["x", "a", "y", "b"], {"a", "b", "c"})
         ideal = 1 + 1 / math.log2(3) + 1 / math.log2(4)

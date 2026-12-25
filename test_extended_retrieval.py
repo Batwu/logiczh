@@ -46,6 +46,8 @@ class ExtendedRetrievalTests(unittest.TestCase):
             np.testing.assert_array_equal(reopened["colbert"][:, :2], [[1, 2], [3, 4]])
             with self.assertRaisesRegex(ValueError, "Incompatible"):
                 open_score_checkpoint(root, "other", ["colbert"], (2, 4), 2)
+            # Release both memory maps before TemporaryDirectory unlinks files on NFS.
+            del matrices, reopened
 
     def test_document_shard_reuses_all_three_heads(self):
         from unittest.mock import Mock
