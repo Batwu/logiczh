@@ -1,8 +1,8 @@
 {
-  "experiment_id": "zhquest-3.4-base-bge512-qwen8192-v1",
+  "experiment_id": "zhquest-3.4-base-bge512-qwen8192-v2",
   "data_dir": "data/releases/C-SCIR",
   "dataset_sha256": "aa03e7777438915cabdbd60c7e7e438e67b49726333eb97cbe379ac9a62d238e",
-  "output_dir": "results/zhquest-3.4-base-bge512-qwen8192-v1",
+  "output_dir": "results/zhquest-3.4-base-bge512-qwen8192-v2",
   "encoding_version": 2,
   "systems": ["bm25", "bge-small", "bge-large", "qwen3-0.6b", "qwen3-4b", "qwen3-8b"],
   "document_format": "title\\ntext",
@@ -33,7 +33,7 @@
       "dimension": 1024,
       "max_length": 8192,
       "batch_size": 2,
-      "query_prefix": "Instruct: Given a Chinese search query, retrieve relevant articles about films or books that satisfy the query.\nQuery:"
+      "query_prefix": "Instruct: Given a Chinese search query, retrieve film or book entries that satisfy the requirements expressed in the query.\nQuery:"
     },
     "qwen3-4b": {
       "model_id": "Qwen/Qwen3-Embedding-4B",
@@ -41,7 +41,7 @@
       "dimension": 2560,
       "max_length": 8192,
       "batch_size": 1,
-      "query_prefix": "Instruct: Given a Chinese search query, retrieve relevant articles about films or books that satisfy the query.\nQuery:"
+      "query_prefix": "Instruct: Given a Chinese search query, retrieve film or book entries that satisfy the requirements expressed in the query.\nQuery:"
     },
     "qwen3-8b": {
       "model_id": "Qwen/Qwen3-Embedding-8B",
@@ -49,7 +49,7 @@
       "dimension": 4096,
       "max_length": 8192,
       "batch_size": 1,
-      "query_prefix": "Instruct: Given a Chinese search query, retrieve relevant articles about films or books that satisfy the query.\nQuery:"
+      "query_prefix": "Instruct: Given a Chinese search query, retrieve film or book entries that satisfy the requirements expressed in the query.\nQuery:"
     }
   }
 }

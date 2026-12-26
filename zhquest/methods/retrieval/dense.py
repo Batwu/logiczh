@@ -67,18 +67,23 @@ class DenseRetriever:
 
 
 def load_retriever(system, config, documents, queries, output, device_arg, offline,
-                   runtime_batch_size=None, resolver=resolve_model):
+                   runtime_batch_size=None, resolver=None, *, export=None):
     import torch
 
     spec = config["models"][system]
-    path, lock = resolver(system, spec, offline=offline)
+    path, lock = (resolver or resolve_model)(system, spec, offline=offline)
     device = choose_device(device_arg)
     dtype = precision(device)
     torch.manual_seed(config["seed"])
     torch.set_num_threads(config["torch_threads"])
-    tokenizer, model = load_dense(path, spec, device, dtype)
+    revision = lock["revision"]
     folder = output / system / "embeddings"
-    signature = dense_signature(config, lock["revision"], device, dtype, digest(documents), digest(queries))
+    if export is not None:
+        revision = digest({"backbone": lock, "checkpoint": export.revision})
+        system = "logicol"
+        folder = output / "embeddings"
+    tokenizer, model = load_dense(path, spec, device, dtype, weights_path=export.path if export else None)
+    signature = dense_signature(config, revision, device, dtype, digest(documents), digest(queries))
     # Batch boundaries can change without changing the length-sorted resume order.
     if runtime_batch_size is not None:
         spec = {**spec, "batch_size": runtime_batch_size}

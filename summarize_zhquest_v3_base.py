@@ -17,8 +17,8 @@ from zhquest.evaluation.metrics import METRICS
 from zhquest.evaluation.reports import write_csv
 
 
-OUTPUT = ROOT / "results/zhquest-3.4-base-unified-v1"
-IMPORTED_QWEN = "results/zhquest-3.4-qwen-cuda-4b-b2-8b-b1"
+OUTPUT = ROOT / "results/zhquest-3.4-base-unified-v2"
+IMPORTED_QWEN = "results/zhquest-3.4-qwen-cuda-4b-b2-8b-b1-v2"
 DATASET_FIELDS = ("dataset_sha256", "corpus_count", "query_count", "qrel_count")
 
 

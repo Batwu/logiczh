@@ -32,7 +32,7 @@ Run from the repository root with Python and PyArrow. No model weights, inferenc
 python -m zhquest.evaluation results --output reports/cscir-all
 
 # Recompute a single ranking or restrict multiple runs to common templates.
-python -m zhquest.evaluation results/zhquest-3.4-base-bge512-qwen8192-v1/bm25/ranking.parquet --output reports/bm25
+python -m zhquest.evaluation results/zhquest-3.4-base-bge512-qwen8192-v2/bm25/ranking.parquet --output reports/bm25
 python -m zhquest.evaluation "$BASE_RUN" "$ALPHA_RUN" --templates Q3 Q4 Q8 Q9 --output reports/alpha
 
 # Import an earlier 3.4 export by specifying the individual method directory.
@@ -53,7 +53,7 @@ Each new run and each offline `run-*/per_pair.csv` contains one row per route an
 
 ## Full-corpus retrieval contracts
 
-[The retrieval package](zhquest/methods/retrieval/) implements all 12 Base systems and local LogiCoL inference. The CLI commands below still select the original settings. Compare the model ID and locked revision, document formatting, exact query prefix, token limits, padding, pooling, normalization, scoring rule and tie order against `main` at `f74d6ae`. LogiCoL uses that revision’s training and export contract and the standalone evaluation adapter from `3ceed11`. Keep the current release and evaluation protocol fixed for comparisons.
+[The retrieval package](zhquest/methods/retrieval/) implements all 12 Base systems and local LogiCoL inference. Use the [C-SCIR query templates](ARCHITECTURE.md#查询指令与输入模板) for both queries and atomic texts. Base, LogiCoL, general reranking and the Base audit use fresh `v2` output directories. When switching from older instructions, regenerate the affected rankings and keep prior results separate. Offline evaluation alone cannot change a model's inputs.
 
 ```bash
 python -m unittest -v zhquest.methods.retrieval.test_retrieval test_experiment test_extended_retrieval test_logicol_zhquest_v3
@@ -70,7 +70,7 @@ python run_experiment.py --config experiment_zhquest_v3.json --systems bm25 --de
 python run_experiment.py --config experiment_zhquest_v3.json --device cuda
 ```
 
-Runs write metrics and Top-1,000 rankings to `results/zhquest-3.4-base-bge512-qwen8192-v1/`. Install the PyTorch build for your CUDA environment before running dense models on CUDA. On Apple Silicon, choose `--device mps` for dense encoders that fit in memory.
+Runs write metrics and Top-1,000 rankings to `results/zhquest-3.4-base-bge512-qwen8192-v2/`. Install the PyTorch build for your CUDA environment before running dense models on CUDA. On Apple Silicon, choose `--device mps` for dense encoders that fit in memory.
 
 ## ABSeeker
 
@@ -223,7 +223,7 @@ Start the full 3,212-query run manually after the smoke run exits. The full run 
 
 ## Unified Base results
 
-Run `python summarize_zhquest_v3_base.py` after Base jobs finish. It reads completed runs from the original and extended ZhQuest 3.4 Base directories and the imported `results/zhquest-3.4-qwen-cuda-4b-b2-8b-b1/` run, when present. It writes `results/zhquest-3.4-base-unified-v1/{RESULTS.md,comparison.csv,audit.json}`. It checks the release fingerprint and manifest, complete canonical query coverage, Top-1,000 rankings, and the recorded metrics and all groups against the nine recomputed metrics. Older summaries without PairAcc are checked on their original eight metrics. The audit records the source and execution settings, including batch size. Pending and benchmark-only systems are listed separately. For duplicate systems, source priority is extended, imported CUDA, then original.
+Run `python summarize_zhquest_v3_base.py` after Base jobs finish. It reads completed runs from the original and extended ZhQuest 3.4 Base directories and the imported `results/zhquest-3.4-qwen-cuda-4b-b2-8b-b1-v2/` run, when present. It writes `results/zhquest-3.4-base-unified-v2/{RESULTS.md,comparison.csv,audit.json}`. It checks the release fingerprint and manifest, complete canonical query coverage, Top-1,000 rankings, and the recorded metrics and all groups against the nine recomputed metrics. Older summaries without PairAcc are checked on their original eight metrics. The audit records the source and execution settings, including batch size. Pending and benchmark-only systems are listed separately. For duplicate systems, source priority is extended, imported CUDA, then original.
 
 Report scores in comparison tables and experiment analyses on a 100-point scale with two decimal places. Multiply the original metric by 100 and round half up. Omit the percent sign. Compute differences and comparisons from the original precision. The Base comparison Markdown and CSV use this display scale. The audit and per-run metrics retain the original precision for recomputation.
 
@@ -297,26 +297,35 @@ files. A sharded export also needs its index. Optimizer checkpoints under
 `state/` cannot be used for inference.
 
 Run from the experiment repository with `requirements.txt`, the checked-in ZhQuest
-release and the exported directory. The evaluator loads local files only.
+release and the exported directory. Inference also needs the pinned Qwen3-Embedding
+configuration and tokenizer for the matching size in the local Hugging Face cache.
+A previous Base run supplies them. To prepare the complete baseline snapshot,
+run `python run_experiment.py --systems qwen3-0.6b --download-only` or substitute
+`qwen3-4b`. LogiCoL inference reads only local files and takes all encoder weights
+from the export.
 DeepSpeed and the training corpus are unnecessary for evaluation.
 
 ```bash
 # One query from each template, all 21,514 documents.
 python run_logicol_zhquest_v3.py --checkpoint outputs/logicol-0.6B/epoch-10 \
-  --device cuda --batch-size 4 --per-template 1
+  --device cuda --per-template 1
 
 # All 3,212 queries against the same corpus.
 python run_logicol_zhquest_v3.py --checkpoint outputs/logicol-0.6B/epoch-10 \
-  --device cuda --batch-size 4
+  --device cuda
 ```
 
-The evaluator restores the exported query prefix and maximum length, applies
-left padding, pools the last non-padding token and L2-normalizes the vectors.
-Documents use title, newline and body with outer whitespace stripped. Exact
-float32 dot products determine the Top-1,000 with document ID as the tie-breaker.
+LogiCoL uses the same inference path as Qwen3-Embedding of the matching size.
+Both apply instruction B with `Instruct: {B}\nQuery:{query}`, an 8,192-token
+limit, left padding, last-token pooling, FP32 L2 normalization and exact dot
+products. Documents keep the full `{title}\n{text}` including outer whitespace.
+Ties follow corpus order. The initial batch sizes are 2 for 0.6B and 1 for 4B.
+Use `--batch-size` to override this at runtime. Compare `training_retrieval`
+with `retrieval` in `config.json` to see the exported training settings and
+the actual inference settings. The training recipe and export format are unchanged.
 Choose the epoch before evaluation to avoid tuning on test labels.
 
-Results go to `results/zhquest-3.4-logicol-v1/<epoch>-<digest>/<scope>/` by
+Results go to `results/zhquest-3.4-logicol-v2/<epoch>-<digest>/<scope>/` by
 default. Use `--output-dir` for a specific run directory. Restart with the same
 settings to resume interrupted encoding. A changed checkpoint or query sample
 requires a separate directory. The evaluator verifies `ranking.parquet` after
@@ -342,7 +351,7 @@ python run_rerank.py --base-systems bm25 --top-k 50 --output-dir results/zhquest
 
 Each Base and K combination freezes query IDs, corpus IDs, original order, source ranking hash, and dataset fingerprint in `candidates.json`. All selected methods rerank those exact candidates. Ties preserve Base order. `--methods base` scores the unmodified candidate order without inference. Omit `--per-template` for full evaluation and use the same `--top-k` across methods in each comparison. Each method writes per-query checkpoints, original candidate coverage, rankings, and all applicable metrics. Recall at the pool depth must equal candidate recall. The comparison CSV includes all completed methods sharing the frozen pool, including methods run in separate invocations. Use a separate `--output-dir` when changing a method's inference settings. Full Qwen 32B weights require a high-memory device and substantially more disk; `--parser-device` can place the parser separately from the predicate model.
 
-The general-purpose baselines use BGE's pair classifier and the Qwen3 reranker's yes/no scoring template with a Chinese task instruction. Both use an 8,192-token input limit per pair. The logical adapters keep the respective core scoring procedures and use pinned Chinese models and local Chinese prompts. [NS-IR](https://github.com/xgl-git/NS-IR-main) uses Qwen2.5-32B FOL generation, BGE-large-zh token representations, exact transport, connective attention and the sum of LA and CC cosine scores. The adapter aligns connective signs to actual tokenizer offsets and uses explicit CLS vector shapes. [OrLog](https://github.com/informagi/OrLog) uses Qwen2.5-32B query parsing, Qwen2.5-7B binary predicate logits with candidate text, and ProbLog inference. Invalid OrLog parses and empty NS-IR translations fall back to the frozen Base order and are counted. These are Chinese adaptations with model and prompt substitutions.
+The general-purpose baselines use BGE's unprefixed query-document classifier and the Qwen3 reranker's yes/no scoring template with English instruction B. Both use an 8,192-token input limit per pair. The logical adapters keep the respective core scoring procedures and use pinned Chinese models and local Chinese prompts. [NS-IR](https://github.com/xgl-git/NS-IR-main) uses Qwen2.5-32B FOL generation, BGE-large-zh token representations, exact transport, connective attention and the sum of LA and CC cosine scores. The adapter aligns connective signs to actual tokenizer offsets and uses explicit CLS vector shapes. [OrLog](https://github.com/informagi/OrLog) uses Qwen2.5-32B query parsing, Qwen2.5-7B binary predicate logits with candidate text, and ProbLog inference. Invalid OrLog parses and empty NS-IR translations fall back to the frozen Base order and are counted. These are Chinese adaptations with model and prompt substitutions.
 
 ## Test prerequisites
 

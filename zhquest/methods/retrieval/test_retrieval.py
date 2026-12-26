@@ -15,6 +15,7 @@ from ..base import MethodInput
 from ..cache import checked_m3_signature, m3_signature
 from ..config import EXTENDED_CONFIG, ROOT, load_config
 from ..registry import DENSE, M3
+from ..resources import precision
 from .batch import BaseSearch
 from .bm25 import BM25
 from .core import Ranking, document_text, retrieve
@@ -42,12 +43,17 @@ class RetrievalTests(unittest.TestCase):
             np.testing.assert_array_equal(result.ranks[i], indices)
             np.testing.assert_array_equal(result.scores[i], scores)
 
+    def test_inference_precision(self):
+        self.assertEqual(precision("cpu"), torch.float32)
+        for device in ("mps", "cuda", "cuda:1", "npu:0"):
+            self.assertEqual(precision(device), torch.float16)
+
     def test_dense_model_contracts(self):
         from transformers import AutoModel, AutoTokenizer
         bge = "为这个句子生成表示以用于检索相关文章："
-        qwen = ("Instruct: Given a Chinese search query, retrieve relevant articles about films or books "
-                "that satisfy the query.\nQuery:")
-        e5 = "Instruct: 检索满足中文查询中各项条件的电影或图书条目。\nQuery: "
+        qwen = ("Instruct: Given a Chinese search query, retrieve film or book entries that satisfy "
+                "the requirements expressed in the query.\nQuery:")
+        e5 = qwen + " "
         expected = {
             "bge-small": ("cls", 512, 512, 32, bge),
             "bge-base": ("cls", 512, 768, 16, bge),
@@ -83,6 +89,39 @@ class RetrievalTests(unittest.TestCase):
                     retrieve(backend, documents, ["题面"], 50)
                 self.assertEqual([c.args for c in encode.call_args_list],
                                  [(["\n 原文 "], "documents"), ([prefix + "题面"], "queries")])
+
+    def test_reranker_inputs(self):
+        from rerank_models import PointwiseReranker, QWEN_PREFIX, QWEN_SUFFIX
+
+        docs = [{"title": "甲", "text": "正文"}]
+        with patch("rerank_models.LoadedModel") as loader:
+            loaded = loader.return_value
+            tok = loaded.tokenizer
+            tok.encode.side_effect = [[41], [42]]
+            tok.return_value = {"input_ids": [[5, 6]]}
+            loaded.binary_scores.return_value = [.75]
+            reranker = PointwiseReranker("qwen3-reranker-4b", "cpu", True, 1)
+            self.assertEqual(reranker.score("题面", docs), ([.75], {}))
+            self.assertEqual(tok.call_args.args, ([
+                "<Instruct>: Given a Chinese search query, retrieve film or book entries that satisfy "
+                "the requirements expressed in the query.\n<Query>: 题面\n<Document>: 甲\n正文"],))
+            self.assertEqual([call.args[0] for call in tok.encode.call_args_list], [QWEN_PREFIX, QWEN_SUFFIX])
+            loaded.binary_scores.assert_called_once_with([[41, 5, 6, 42]], "no", "yes")
+        with patch("rerank_models.LoadedModel") as loader:
+            loaded = loader.return_value
+            loaded.tokenizer.return_value.to.return_value = {}
+            loaded.model.return_value.logits = torch.tensor([.25])
+            reranker = PointwiseReranker("bge-reranker-v2-m3", "cpu", True, 1)
+            self.assertEqual(reranker.score("题面", docs), ([.25], {}))
+            self.assertEqual(loaded.tokenizer.call_args.args, (["题面"], ["甲\n正文"]))
+            self.assertIsNone(reranker.info["instruction"])
+
+    def test_stale_prefix_rejected(self):
+        path = self.root / "stale.json"
+        self.config["models"]["qwen3-4b"]["query_prefix"] += " "
+        path.write_text(json.dumps(self.config))
+        with self.assertRaisesRegex(ValueError, "query_prefix"):
+            load_config(path)
 
     @staticmethod
     def representations(texts, **options):

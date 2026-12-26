@@ -10,6 +10,7 @@ from .cache import (
 )
 from .config import DEFAULT_CONFIG, EXTENDED_CONFIG, ROOT, load_config
 from .encoding import encode_texts, model_max_length
+from .instructions import validate_query_prefix
 from .resources import choose_device, load_dense, load_m3
 
 
@@ -31,6 +32,7 @@ def open_base(system, corpus, queries, dataset, path, lock):
     result = json.loads((folder / 'metrics.json').read_text())
     details = result['details']
     spec = config['models'][system]
+    validate_query_prefix(system, spec)
     is_m3 = spec.get('m3_mode') == 'dense'
     if (result['system'] != system or details['model']['revision'] != lock['revision']
             or details['model']['model_id'] != lock['model_id']

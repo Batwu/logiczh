@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 
+from .instructions import validate_query_prefix
 from .registry import BASE, M3, get_method
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -54,10 +55,12 @@ def load_config(path=DEFAULT_CONFIG, _parents=()):
         positive(config[key], key)
     for name in config["systems"]:
         if name == "bm25":
+            validate_query_prefix(name, config["bm25"])
             continue
         spec = config["models"].get(name, {})
         if not spec.get("model_id"):
             raise ValueError(f"Missing model_id for {name}")
+        validate_query_prefix(name, spec)
         positive(spec.get("batch_size"), "batch_size")
         positive(spec.get("max_length", config["max_length"]), "max_length")
         if name in M3:

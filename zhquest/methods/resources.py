@@ -91,14 +91,10 @@ def _select_device(requested):
     return "cpu"
 
 
-def precision(device, *, prefer_bf16=False):
+def precision(device):
     import torch
     if device == "cpu":
         return torch.float32
-    if prefer_bf16 and device.startswith("cuda"):
-        with torch.cuda.device(device if ":" in device else torch.cuda.current_device()):
-            if torch.cuda.is_bf16_supported():
-                return torch.bfloat16
     return torch.float16
 
 
@@ -120,7 +116,35 @@ def load_m3(path, device, dtype):
     return BGEM3FlagModel(path, devices=[device], use_fp16=dtype == "float16")
 
 
-def load_dense(model_path, spec, device, dtype):
+def checked_qwen_config(model_path, weights_path, tokenizer, spec):
+    """Use the pinned backbone configuration and reject incompatible training exports."""
+    from transformers import AutoConfig, AutoTokenizer
+
+    base = AutoConfig.from_pretrained(model_path, local_files_only=True)
+    tuned = AutoConfig.from_pretrained(weights_path, local_files_only=True)
+    fields = ("model_type", "vocab_size", "hidden_size", "intermediate_size", "num_hidden_layers",
+              "num_attention_heads", "num_key_value_heads", "head_dim", "hidden_act", "rms_norm_eps",
+              "max_position_embeddings", "rope_theta", "rope_scaling", "attention_bias")
+    different = [key for key in fields if getattr(base, key, None) != getattr(tuned, key, None)]
+    if different or base.model_type != "qwen3" or base.hidden_size != spec["dimension"]:
+        raise ValueError(f"Incompatible LogiCoL architecture for {spec['model_id']}: {different}")
+    if base.max_position_embeddings < spec["max_length"]:
+        raise ValueError("Insufficient Qwen3 context length")
+
+    def tokenization(tok):
+        # Runtime padding and truncation are set by the shared encoder.
+        backend = json.loads(tok.backend_tokenizer.to_str())
+        backend.pop("padding", None)
+        backend.pop("truncation", None)
+        return backend, tok.pad_token_id, tok.bos_token_id, tok.eos_token_id, tok.unk_token_id
+
+    exported = AutoTokenizer.from_pretrained(weights_path, local_files_only=True, padding_side="left")
+    if tokenization(tokenizer) != tokenization(exported):
+        raise ValueError(f"Incompatible LogiCoL tokenizer for {spec['model_id']}")
+    return base
+
+
+def load_dense(model_path, spec, device, dtype, *, weights_path=None):
     from transformers import AutoModel, AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(
@@ -128,17 +152,27 @@ def load_dense(model_path, spec, device, dtype):
         padding_side="left" if spec["pooling"] == "last_token" else "right",
     )
     attention = "eager" if device.startswith("npu") else "sdpa"
+    options = {}
+    if weights_path is not None:
+        options.update(config=checked_qwen_config(model_path, weights_path, tokenizer, spec),
+                       use_safetensors=True, output_loading_info=True)
     model = AutoModel.from_pretrained(
-        model_path, local_files_only=True, torch_dtype=dtype,
+        weights_path or model_path, local_files_only=True, torch_dtype=dtype, **options,
         trust_remote_code=spec.get("trust_remote_code", False),
         **({} if spec.get("trust_remote_code") else {"attn_implementation": attention}),
-    ).to(device).eval()
+    )
+    if weights_path is not None:
+        model, info = model
+        for key in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs"):
+            if info.get(key):
+                raise ValueError(f"Incompatible LogiCoL weights ({key}): {info[key]}")
+    model = model.to(device).eval()
     model.config.use_cache = False
     return tokenizer, model
 
 
 def read_export(folder):
-    """Validate the inference contract written by logicol.train.export."""
+    """Validate the training metadata and weights written by logicol.train.export."""
     for name in ("retrieval.json", "config.json", "tokenizer_config.json", "tokenizer.json"):
         if not (folder / name).is_file():
             raise ValueError(f"Missing {name} in {folder}. Use an exported epoch directory, not state/epoch-N.")
@@ -167,26 +201,6 @@ def read_export(folder):
     files = {p.name: file_sha(p) for p in sorted(folder.iterdir())
              if p.is_file() and p.suffix in {".json", ".safetensors", ".txt", ".model"}}
     return retrieval, files
-
-
-def load_encoder(folder, device):
-    from transformers import AutoModel, AutoTokenizer
-
-    tokenizer = AutoTokenizer.from_pretrained(folder, local_files_only=True, padding_side="left")
-    if tokenizer.pad_token_id is None:
-        tokenizer.pad_token = tokenizer.eos_token
-    if tokenizer.pad_token_id is None:
-        raise ValueError("Exported tokenizer has no padding or EOS token")
-    dtype = precision(device, prefer_bf16=True)
-    model, info = AutoModel.from_pretrained(
-        folder, local_files_only=True, use_safetensors=True, output_loading_info=True,
-        torch_dtype=dtype, attn_implementation="eager" if device.startswith("npu") else "sdpa",
-    )
-    for key in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs"):
-        if info.get(key):
-            raise ValueError(f"Incompatible LogiCoL weights ({key}): {info[key]}")
-    model.config.use_cache = False
-    return tokenizer, model.to(device).eval()
 
 
 MODEL_IDS = {

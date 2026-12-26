@@ -62,7 +62,7 @@ zhquest/
       bm25.py            # 离线检索和智能体共用的稀疏矩阵打分实现
       dense.py           # 8 个密集模型与 LogiCoL 共用向量索引和精确搜索
       m3.py              # BGE-M3 三路编码、文档分片与分数矩阵断点
-      logicol.py         # 训练导出检查、专用输入格式与权重指纹
+      logicol.py         # 训练导出检查、Qwen3 基座匹配与权重指纹
   evaluation/
     __main__.py          # 离线批量复算和跨运行汇总
     evaluator.py         # 在线导出后和离线评测共用入口
@@ -90,13 +90,13 @@ logicol/                 # 保留独立训练、导出和训练数据依赖
 | 04 | BGE-base-zh-v1.5 | `bge-base` | 通用密集检索，使用[扩展配置](experiment_zhquest_v3_extended.json) |
 | 05 | BGE-large-zh-v1.5 | `bge-large` | 通用密集检索，文档向量也可供逻辑组合使用 |
 | 06 | BGE-M3 Dense | `bge-m3-dense` | M3 联合编码，提供密集向量和精确检索 |
-| 07 | Qwen3-Embedding-0.6B | `qwen3-0.6b` | 通用密集检索，保留[原始配置](experiment_zhquest_v3.json)中的指令与池化 |
+| 07 | Qwen3-Embedding-0.6B | `qwen3-0.6b` | 通用密集检索，使用[统一配置](experiment_zhquest_v3.json)中的指令 B 和最后有效 token 池化 |
 | 08 | Qwen3-Embedding-4B | `qwen3-4b` | 同一编码器接口，单独锁定权重版本和维度 |
 | 09 | Qwen3-Embedding-8B | `qwen3-8b` | 同一编码器接口，单独设置批大小 |
 | 10 | Multilingual-E5-large-instruct | `m-e5-large-instruct` | 通用密集检索，保留均值池化和专用前缀 |
 | 11 | GTE-Qwen2-1.5B-instruct | `gte-qwen2-1.5b` | 通用密集检索，保留模型加载配置与最后有效 token 池化 |
 | 12 | BGE-M3 ColBERT | `bge-m3-colbert` | M3 联合编码，使用[多向量打分](zhquest/methods/retrieval/m3.py)，保留分片与断点 |
-| 13 | LogiCoL | `logicol` | [加载本地导出权重](zhquest/methods/retrieval/logicol.py)，遵守 `retrieval.json`，复用密集编码与精确检索 |
+| 13 | LogiCoL | `logicol` | [加载本地导出权重](zhquest/methods/retrieval/logicol.py)，复用同规模 Qwen3-Embedding 的推理配置与检索流程 |
 | 14 | BoolDecomposed | `booldecomposed` | [集合组合](run_booldecomposed_zhquest_v3.py)，需要标注树、原子向量和成员掩码，允许短榜和空榜 |
 | 15 | ITLR | `itlr` | [分数组合](itlr.py)，需要标注树和每个原子对全库文档的分数 |
 | 16 | Set-Comp LSR | `setcomp-lsr` | [稀疏组合](run_setcomp_lsr_zhquest_v3.py)和[递归 LAO](run_recursive_lao_zhquest_v3.py)作为同一方法的不同变体 |
@@ -113,19 +113,47 @@ logicol/                 # 保留独立训练、导出和训练数据依赖
 
 [Base 入口](run_experiment.py)使用 [BaseSearch](zhquest/methods/retrieval/batch.py) 调度。文档按 ID 排列，输入为标题、换行符和正文。文档不加查询指令。模型参数以[基础配置](experiment_zhquest_v3.json)、[扩展配置](experiment_zhquest_v3_extended.json)和[权重锁](models.lock.json)为准。单独的 [LogiCoL 入口](run_logicol_zhquest_v3.py)处理本地权重、抽样和落盘，也使用同一检索流程。
 
+#### 查询指令与输入模板
+
+- **指令 A** 采用 [BAAI 中文检索指令](https://huggingface.co/BAAI/bge-small-zh-v1.5)，原文为 `为这个句子生成表示以用于检索相关文章：`
+- **指令 B** 由本研究针对 ZhQuest 电影和图书检索任务设计，原文为 `Given a Chinese search query, retrieve film or book entries that satisfy the requirements expressed in the query.`
+
+下表用 `\n` 表示实际换行，`{document}` 表示 `{title}\n{text}`。文档保留首尾空白，标题为空时也保留换行。查询前缀由[指令模块](zhquest/methods/instructions.py)校验，原子查询使用同一模型的模板。
+
+| 模型或方法 | 输入模板 |
+| --- | --- |
+| BM25、BGE-M3 Sparse / Dense / ColBERT | `{query}` |
+| BGE-small / base / large-zh-v1.5 | `{A}{query}` |
+| Qwen3-Embedding 0.6B / 4B / 8B、LogiCoL 0.6B / 4B | `Instruct: {B}\nQuery:{query}` |
+| Multilingual-E5-large-instruct、GTE-Qwen2-1.5B-instruct | `Instruct: {B}\nQuery: {query}` |
+| BGE-Reranker-v2-m3 | `(query, document)` 文本对 |
+| Qwen3-Reranker-4B | `<Instruct>: {B}\n<Query>: {query}\n<Document>: {document}` |
+
+Qwen3-Embedding 和 LogiCoL 在 `Query:` 后直接拼接查询，E5 和 GTE 多一个空格。[Qwen3-Reranker](rerank_models.py) 在表中输入外保留系统提示和回答模板，继续用 no / yes 两个 token 的分数计算相关性。智能体和组合逻辑重排的专用提示词保持原样。
+
+#### 全库编码与检索
+
 | 方法 | 索引与输入 | 编码和打分 |
 | --- | --- | --- |
 | BM25 | jieba 默认词典，HMM 开启，保留全文和查询词频，只保留含 Unicode 字母或数字的词元 | `k1=1.2`、`b=0.75`，IDF 为 `ln(1+(N-df+0.5)/(df+0.5))`。文档饱和词频乘 IDF 和线性查询词频，再按词求和。无匹配时全库零分 |
-| BGE-small / base / large | 中文检索前缀，最长 512，右侧补齐 | CLS 池化，维度分别为 512、768、1024 |
-| Qwen3-Embedding 0.6B / 4B / 8B | 英文电影与图书检索指令，保留 `Query:` 后原始空白设置，最长 8192，左侧补齐 | 最后一个有效 token，维度分别为 1024、2560、4096 |
-| Multilingual-E5-large-instruct | 中文检索指令，最长 512，右侧补齐 | 按注意力掩码求均值，1024 维 |
-| GTE-Qwen2-1.5B-instruct | 中文检索指令，最长 8192，左侧补齐，按配置允许加载锁定快照内的模型代码 | 最后一个有效 token，1536 维 |
+| BGE-small / base / large | 指令 A，最长 512，右侧补齐 | CLS 池化，维度分别为 512、768、1024 |
+| Qwen3-Embedding 0.6B / 4B / 8B | 指令 B，最长 8192，左侧补齐 | 最后一个有效 token，维度分别为 1024、2560、4096 |
+| Multilingual-E5-large-instruct | 指令 B，最长 512，右侧补齐 | 按注意力掩码求均值，1024 维 |
+| GTE-Qwen2-1.5B-instruct | 指令 B，最长 8192，左侧补齐，按配置允许加载锁定快照内的模型代码 | 最后一个有效 token，1536 维 |
 | BGE-M3 三种模式 | 同一权重锁，最长 8192，默认批大小 8。官方 `encode_queries` 和 `encode_corpus` 只打开所选输出头 | Dense 取向量点积，Sparse 对词项权重做稀疏点积，ColBERT 对每个有效查询 token 取文档有效 token 的最大相似度，再对查询 token 求均值。三路独立排名 |
-| LogiCoL | 固定训练导出的 `epoch-N`。保持训练时的 `(title + "\n" + text).strip()`，从 `retrieval.json` 读取指令和截断长度 | Qwen3 左侧补齐，最后有效 token 池化，沿用训练导出的归一化约定 |
+| LogiCoL | 指令 B，最长 8192，左侧补齐。按基座加载本地 `epoch-N` 权重 | 最后有效 token，0.6B 为 1024 维，4B 为 2560 维 |
 
 通用密集检索和 LogiCoL 将向量转换为 FP32 后做 L2 归一化，分块逐一计算与全库的点积。动态工具查询单独编码，避免覆盖固定测试查询的向量。M3 延迟到打分时逐片加载或构建文档表示，每片 128 篇，共享同一批次的模型和分片。恢复时重新核对模式、文档、查询、模型和环境签名。保留 [旧模块导入路径](m3_retrieval.py)。
 
-本次以 `main` 的 `f74d6ae` 为复现基准，核对上述参数、模型调用和算子。该版本只有 LogiCoL 的[训练编码](logicol/objective.py)与[权重导出](logicol/train.py)，独立检索另按第一阶段 `3ceed11` 的导出加载约定核对。旧版 3,222 条查询和 C-SCIR 的 3,212 条查询范围不同。复现验收关注相同输入下的方法与模型使用方式，跨数据版本或硬件的历史分数不作为验收条件。相关测试见[检索接口](zhquest/methods/retrieval/test_retrieval.py)、[基础检索](test_experiment.py)、[扩展检索](test_extended_retrieval.py)和 [LogiCoL](test_logicol_zhquest_v3.py)。
+#### LogiCoL 与 Qwen3-Embedding 的对照
+
+同规模、同设备、同一查询集合下，唯一替换的是编码器权重。按导出的 `hidden_size` 选择 `qwen3-0.6b` 或 `qwen3-4b`，默认批大小分别为 2 和 1。两者调用同一 [load_retriever](zhquest/methods/retrieval/dense.py)，共用输入、截断、排序分批、池化、归一化、精确检索和同分规则。允许显式覆盖运行批大小。8B 仅作为基础模型参评。
+
+[加载器](zhquest/methods/resources.py)从本地锁定快照读取基座配置和分词器，核对导出架构、分词器、完整权重分片和加载报告。只有权重来自指定轮次。缓存签名包含基座版本、导出文件摘要、推理配置和有序输入。
+
+[训练](logicol/train.py)沿用原指令、默认 512 token 截断和原有导出格式。`retrieval.json` 作为训练记录校验，保存在结果的 `training_retrieval`，实际推理参数保存在 `retrieval`。即使训练时关闭指令，推理也使用指令 B。基础检索、基础结果汇总、LogiCoL 和重排默认写入 `v2` 目录，旧排名可离线复算原指标。要对比新指令的效果，需重新检索或重排。
+
+验收核对相同输入、相同权重下两条推理路径的行为，以及替换权重后加载的实际参数。相关测试见[检索接口](zhquest/methods/retrieval/test_retrieval.py)、[基础检索](test_experiment.py)、[扩展检索](test_extended_retrieval.py)和 [LogiCoL](test_logicol_zhquest_v3.py)。
 
 ### 公共接口与配置
 
@@ -142,7 +170,7 @@ with create_method("bm25", device="cpu", offline=True) as method:
 | 调用选项 | 适用范围和默认行为 |
 | --- | --- |
 | `config`、`offline`、`device`、`batch_size` | Base 自动选择原始或扩展配置。保留 JSON 继承、权重版本锁、模型专用前缀和长度。运行时批大小覆盖不改原配置。BM25 使用 CPU |
-| `checkpoint` | LogiCoL 只读本地训练导出。校验检索约定、分词器、完整 safetensors 及权重加载报告 |
+| `checkpoint` | LogiCoL 读取本地锁定基座配置与分词器，校验训练导出及权重加载报告 |
 | `backbone`、`variant` | 单方法调用时 BoolDecomposed 默认 BGE-large，ITLR 默认 BGE-base。Set-Comp LSR 使用 BGE-M3 Sparse，默认跑四个原始变体，也可指定单个变体。指定 `recursive-lao` 进入递归适配。组合方法沿用 Base 设备、精度和输入设置 |
 | `backbone`、`base_dir`、`top_k`、`parser_device` | 重排默认 BM25 Top-50，候选来源限 12 个 Base 系统。逻辑重排可单独配置解析模型设备。保留原顺序的 `base` 对照单独输出 |
 | `mode`、`output` | 智能体须显式选模式。ABSeeker 指定目录并选 `replay`、`run` 或 `evaluate`，正式推理需服务和分词器。DCI 选 `prepare`、`verify` 或 `run`，保留原生隔离和 1–50 篇限制。离线模式禁止调用在线智能体 |
@@ -186,7 +214,7 @@ with create_method("bm25", device="cpu", offline=True) as method:
 
 ### 设备、权重与缓存
 
-- `auto` 依次尝试 MPS、CUDA、NPU、CPU。显式指定的设备不可用或编号越界时中止。支持 `cuda:N` 和 `npu:N`。通用编码默认 CPU FP32、加速器 FP16，LogiCoL 在支持的 CUDA 设备上优先 BF16。保留 NPU 的 eager 注意力与密集编码显存不足时的批大小减半重试。
+- `auto` 依次尝试 MPS、CUDA、NPU、CPU。显式指定的设备不可用或编号越界时中止。支持 `cuda:N` 和 `npu:N`。通用密集编码与 LogiCoL 均使用 CPU FP32、加速器 FP16。保留 NPU 的 eager 注意力与密集编码显存不足时的批大小减半重试。
 - 远程权重通过 `models.lock.json` 固定仓库与提交，BGE-M3 三种模式共用同一版本。新增版本在写锁内再次检查。离线加载只读已锁定的本地快照。Hugging Face 默认缓存位于 `.cache/huggingface`，尊重预设的 `HF_HOME`。外部模型服务与 DCI 运行环境各自管理资源。
 - 密集向量沿用原有签名，包含配置、权重版本、设备、精度、有序语料及查询文本摘要。断点按稳定长度顺序记录进度，先刷新向量再更新状态。只读复用要求进度完整、维度和类型匹配。BGE-M3 文档分片单独校验模型、模式、编码设置、代码和依赖版本，查询打分断点再加入查询摘要。签名匹配时可恢复 `f74d6ae` 和 `3ceed11` 的同格式 M3 打分断点，组合方法可只读复用对应文档分片。
 - 原子向量缓存绑定 Base 签名、原子文本、前缀和实现摘要，ITLR 与 BoolDecomposed 可以共用。逻辑重排生成缓存按解析设备分目录，按模型版本和完整提示词区分。候选清单保留来源排名摘要和 K。保留既有目录和专用断点格式。实现摘要变化时，已有完成目录可能拒绝续跑，应保留历史结果并使用新目录。历史评测清单仍可离线复算。

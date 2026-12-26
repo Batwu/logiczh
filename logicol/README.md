@@ -52,22 +52,22 @@ bash logicol/launch.sh --save-state --output outputs/run-a
 bash logicol/launch.sh --resume outputs/run-a/state/epoch-5 --output outputs/run-b --save-state
 ```
 
-恢复仅支持相同卡数、模型、分片策略、训练参数和数据，--epochs 表示总轮数。只加载可信的本地状态。保存优化器状态非常占空间，按 4B 模型每个保存点额外预留约 65 GB 或更多。若只需要推理，直接使用 epoch-5 或 epoch-10 中的 Hugging Face AutoModel 和 AutoTokenizer。retrieval.json 给出查询前缀和池化设置。导出目录是基础编码器格式，请勿交给自动回退到均值池化的加载器。
+恢复仅支持相同卡数、模型、分片策略、训练参数和数据，--epochs 表示总轮数。只加载可信的本地状态。保存优化器状态非常占空间，按 4B 模型每个保存点额外预留约 65 GB 或更多。评测时使用 epoch-5 或 epoch-10 导出的模型权重。retrieval.json 记录训练时的查询前缀、截断长度和池化设置。导出目录是基础编码器格式，请勿交给自动回退到均值池化的加载器。
 
-## 在 ZhQuest v3 上评测
+## 在 C-SCIR（ZhQuest 3.4）上评测
 
-将完整的 `epoch-N` 导出目录复制到统一实验仓库，准备好 ZhQuest v3 冻结数据包并安装仓库根目录的 `requirements.txt`。在仓库根目录运行以下命令。独立训练压缩包不含评测脚本。
+将完整的 `epoch-N` 导出目录复制到统一实验仓库，准备好 C-SCIR 四表数据集并安装仓库根目录的 `requirements.txt`。本地缓存需包含同规模 Qwen3-Embedding 锁定版本的配置和分词器，准备方法见[复现指南](../REPRODUCE.md#logicol)。在仓库根目录运行以下命令。独立训练压缩包不含评测脚本。
 
 ```bash
-python run_logicol_zhquest_v3.py --checkpoint outputs/logicol-0.6B/epoch-10 --device cuda --batch-size 4
+python run_logicol_zhquest_v3.py --checkpoint outputs/logicol-0.6B/epoch-10 --device cuda
 ```
 
-添加 `--per-template 1` 可先验证每种模板的一条查询，仍使用全部文档。4B 权重同样通过 `--checkpoint` 指定。请使用导出目录，勿传入 `state/epoch-N`。结果默认保存在 `results/zhquest-v3-logicol-v1/`，按权重指纹和查询范围分开。
+添加 `--per-template 1` 可先验证每种模板的一条查询，仍使用全部文档。4B 权重同样通过 `--checkpoint` 指定。请使用导出目录，勿传入 `state/epoch-N`。结果默认保存在 `results/zhquest-3.4-logicol-v2/`，按权重指纹和查询范围分开。
 
 ## 适配说明与实验口径
 
 - 上游 [yanzhen4/LogiCoL](https://github.com/yanzhen4/LogiCoL/tree/c14edb2f772a7bddbbf0d8de493c705ed2675d80)，论文 [Shen et al., EMNLP 2025](https://aclanthology.org/2025.emnlp-main.608/)。logic.py 来自 utils/logic_utils.py，losses.py 取自 model/losses.py 和 utils/tensor_utils.py，删除无关分支并保护无有效对比项的空均值。data.py 和 objective.py 适配上游分组、掩码、跨卡汇总。用 torchrun 和 DeepSpeed 替换 Lightning 训练入口，不依赖上游硬编码路径。上游代码与数据的权利归原作者，未附加再分发授权。
 - 按原子条件集合分组，组内保留完整有序查询，包括 A NOT B 与 B NOT A。随机重组用列表，避免重复键覆盖。alpha=0.5，混合组不计算逻辑约束。原子查询可重复出现在多个组中。当前数据含 990 条查询、14,650 篇文档、55,945 对正例。227 组中有 82 个逻辑组，1,187 个采样位置。原论文数据已经筛选并中文化，未重新标注或按集合运算重算 Gold。
 - 使用 data/logicol/hybrid/train_zh_natural.jsonl 的 nl_query 和 documents，按 corpus.jsonl 的 idx 取标题和正文。qrels.jsonl 仅用于一致性验证。每组对比使用原代码的子集正例传播，互斥使用 strict 模式。逻辑关系基于有序原子与算符，保留上游关系判断规则。温度 0.1 沿用上游实际函数默认值。损失为 SupCon + 0.2 × subset + 0.1 × exclusion，后两者内部 scale 为 0.5，margin 分别为 0.2、0.1。只在组内建立逻辑关系，跨卡共享对比文档。用 --subset-weight 0 --exclusion-weight 0 可做保留子集正例传播的消融。
-- Qwen3-Embedding 使用左填充、最后有效 token、L2 归一化。查询指令为通用中文维基实体检索任务的英文指令，可用 --instruction 修改或传入空字符串关闭。文档不加指令。评测时明确记录前缀与截断长度。
+- Qwen3-Embedding 使用左填充、最后有效 token、L2 归一化。训练查询指令默认为通用中文维基实体检索任务的英文指令，可用 --instruction 修改或传入空字符串关闭。文档不加指令。评测时固定使用与同规模 Qwen3-Embedding 一致的指令 B 和 8192 token 上限。训练原值和推理参数分别记录在 `training_retrieval` 与 `retrieval`。
 - 用 python -m logicol.pack 重新生成 dist/logicol-zh-train.zip。包里只包含训练必需数据和概况，完整语料构建记录在原工程 data/logicol/ 下。

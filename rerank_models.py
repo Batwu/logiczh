@@ -1,12 +1,14 @@
 """Text-only ZhQuest rerankers using fixed Hugging Face revisions."""
 from zhquest.methods.resources import LENGTHS, MODEL_IDS, RerankerWeights
 from zhquest.methods.cache import cached_generation
+from zhquest.methods.instructions import TASK_INSTRUCTION as INSTRUCTION
 
 
-INSTRUCTION = "检索满足查询所列条件的中文电影或图书条目。"
 QWEN_PREFIX = ('<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and '
                'the Instruct provided. Note that the answer can only be "yes" or "no".<|im_end|>\n<|im_start|>user\n')
 QWEN_SUFFIX = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+
+
 class LoadedModel(RerankerWeights):
     def binary_scores(self, input_ids, negative, positive):
         import torch
@@ -40,7 +42,8 @@ class PointwiseReranker:
         self.batch_size = batch_size
         self.max_length = LENGTHS[method]
         self.loaded = LoadedModel(method, "classifier" if method.startswith("bge-") else "causal", device, offline)
-        self.info = {"model": self.loaded.lock, "max_length": self.max_length}
+        self.info = {"model": self.loaded.lock, "max_length": self.max_length,
+                     "instruction": None if method.startswith("bge-") else INSTRUCTION}
 
     def score(self, query, documents):
         import torch

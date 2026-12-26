@@ -13,6 +13,8 @@ import torch
 
 import run_logicol_zhquest_v3 as runner
 from zhquest.contracts import Dataset, Labels
+from zhquest.methods.instructions import QWEN_PREFIX
+from zhquest.methods.retrieval.dense import load_retriever
 from logicol.objective import encode
 from logicol.train import export
 
@@ -54,17 +56,26 @@ class LogiCoLRetrievalTests(unittest.TestCase):
         export(self.model, self.tokenizer, self.checkpoint, False, 0,
                SimpleNamespace(instruction="电影", max_length=8))
 
+        self.base = self.path / "base"
+        self.model.save_pretrained(self.base)
+        self.tokenizer.save_pretrained(self.base)
+        self.config = runner.load_config()
+        self.config["models"]["qwen3-0.6b"]["dimension"] = 32
+        self.enterContext(patch.object(runner, "load_config", return_value=self.config))
+        self.resolve = self.enterContext(patch("zhquest.methods.retrieval.dense.resolve_model",
+                                              return_value=(self.base, {"revision": "a" * 40})))
+
     def reference(self, texts):
-        tokens = self.tokenizer(texts, padding=True, truncation=True, max_length=8, return_tensors="pt")
+        tokens = self.tokenizer(texts, padding=True, truncation=True, max_length=8192, return_tensors="pt")
         with torch.inference_mode():
             return encode(self.model, tokens).numpy()
 
     @patch.object(runner, "load_dataset", side_effect=lambda _: dataset())
-    def test_training_parity_ranking_and_resume(self, _):
+    def test_qwen_parity_ranking_and_resume(self, _):
         out = self.path / "full"
-        runner.run(self.checkpoint, out, "cpu", batch_size=2)
-        docs = self.reference(["甲\n" + ("电影 " * 12).strip(), "乙\n导演", "丙"])
-        queries = self.reference(["Instruct: 电影\nQuery:" + q for q in ["甲", "乙 导演", "丙"]])
+        runner.run(self.checkpoint, out, "cpu")
+        docs = self.reference(["甲\n" + ("电影 " * 12), "乙\n导演", "\n丙"])
+        queries = self.reference([QWEN_PREFIX + q for q in ["甲", "乙 导演", "丙"]])
         for name, expected in [("documents", docs), ("queries", queries)]:
             actual = np.load(out / "embeddings" / f"{name}.npy")
             np.testing.assert_allclose(actual, expected, atol=1e-6)
@@ -76,7 +87,12 @@ class LogiCoLRetrievalTests(unittest.TestCase):
             self.assertEqual([r["corpus_id"] for r in rows], [f"d{j+1}" for j in order])
             np.testing.assert_allclose([r["score"] for r in rows], scores[order], atol=1e-6)
         result = json.loads((out / "metrics.json").read_text())
-        self.assertEqual(result["document_encoding"]["truncated_count"], 1)
+        self.assertEqual(result["document_encoding"]["truncated_count"], 0)
+        self.assertEqual(result["training_retrieval"]["max_length"], 8)
+        self.assertEqual(result["training_retrieval"]["instruction"], "电影")
+        self.assertEqual(result["retrieval"]["max_length"], 8192)
+        self.assertEqual(result["retrieval"]["query_prefix"], QWEN_PREFIX)
+        self.assertEqual((result["backbone"], result["batch_size"]), ("qwen3-0.6b", 2))
         self.assertEqual(result["summary"][0]["recall_at_50"], 1)
         with patch.object(type(self.model), "forward", side_effect=AssertionError("re-encoded")):
             runner.run(self.checkpoint, out, "cpu", batch_size=1)
@@ -97,11 +113,67 @@ class LogiCoLRetrievalTests(unittest.TestCase):
         out = runner.run(folder, self.path / "sample", "cpu", per_template=1)
         result = json.loads((out / "metrics.json").read_text())
         self.assertEqual((result["query_count"], result["document_count"]), (2, 3))
-        self.assertEqual(result["retrieval"]["query_prefix"], "")
-        np.testing.assert_allclose(np.load(out / "embeddings/queries.npy")[:1], self.reference(["甲"]), atol=1e-6)
+        self.assertEqual(result["training_retrieval"]["query_prefix"], "")
+        self.assertEqual(result["retrieval"]["query_prefix"], QWEN_PREFIX)
+        np.testing.assert_allclose(np.load(out / "embeddings/queries.npy")[:1], self.reference([QWEN_PREFIX + "甲"]), atol=1e-6)
         next(folder.glob("model-*.safetensors")).unlink()
         with self.assertRaisesRegex(ValueError, "incomplete"):
             runner.read_export(folder)
+
+    def test_only_weights_change(self):
+        docs, queries = ["\n 原文 ", "乙\n导演"], ["题面"]
+        self.config["models"]["qwen3-0.6b"]["dimension"] = 1024
+        self.config["models"]["qwen3-4b"]["dimension"] = 32
+        base = load_retriever("qwen3-4b", self.config, docs, queries, self.path, "cpu", True)
+        with torch.no_grad():
+            self.model.embed_tokens.weight[2, 0].add_(1)
+        self.model.save_pretrained(self.checkpoint)
+        tuned, settings = runner.load_logicol(runner.Export.inspect(self.checkpoint), self.config,
+                                              docs, queries, self.path, "cpu")
+        self.assertEqual(settings["backbone"], "qwen3-4b")
+        self.assertEqual(tuned.spec["batch_size"], 1)
+        self.assertEqual(tuned.spec, base.spec)
+        self.assertEqual(tuned.details, base.details)
+        self.assertEqual(tuned.tokenizer.name_or_path, str(self.base))
+        self.assertNotEqual(base.signature, tuned.signature)
+        self.assertFalse(torch.equal(tuned.model.embed_tokens.weight, base.model.embed_tokens.weight))
+        torch.testing.assert_close(tuned.model.embed_tokens.weight, self.model.embed_tokens.weight)
+        for backend in [base, tuned]:
+            with patch.object(backend, "encode", wraps=backend.encode) as encode_text:
+                runner.retrieve(backend, docs, queries, 50)
+            self.assertEqual([call.args for call in encode_text.call_args_list],
+                             [(docs, "documents"), ([QWEN_PREFIX + "题面"], "queries")])
+
+    def test_incompatible_backbone_and_tokenizer(self):
+        path = self.checkpoint / "config.json"
+        original = json.loads(path.read_text())
+
+        def load():
+            runner.load_logicol(runner.Export.inspect(self.checkpoint), self.config, ["甲"], ["乙"],
+                                 self.path, "cpu")
+
+        path.write_text(json.dumps({**original, "hidden_size": 4096}))
+        with self.assertRaisesRegex(ValueError, "Unsupported"):
+            load()
+        self.resolve.assert_not_called()
+        path.write_text(json.dumps({**original, "num_attention_heads": 8}))
+        with self.assertRaisesRegex(ValueError, "num_attention_heads"):
+            load()
+        path.write_text(json.dumps(original))
+        self.tokenizer.add_tokens(["新词"])
+        self.tokenizer.save_pretrained(self.checkpoint)
+        with self.assertRaisesRegex(ValueError, "tokenizer"):
+            load()
+
+    def test_missing_parameter_never_falls_back_to_base(self):
+        from safetensors.torch import save_file
+
+        state = self.model.state_dict()
+        del state["norm.weight"]
+        save_file(state, self.checkpoint / "model.safetensors", metadata={"format": "pt"})
+        with self.assertRaisesRegex(ValueError, "missing_keys"):
+            runner.load_logicol(runner.Export.inspect(self.checkpoint), self.config,
+                                 ["甲"], ["乙"], self.path, "cpu")
 
     def test_invalid_export(self):
         with self.assertRaisesRegex(ValueError, "epoch"):
