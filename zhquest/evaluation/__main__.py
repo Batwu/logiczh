@@ -45,6 +45,8 @@ def comparison_rows(folder, name, report):
                 row.update(pair_count=group["pair_count"], transitions=group["transitions"])
                 for field in ("pmrr", "coverage"):
                     row[f"{field}_at_{group['k']}"] = group[field]
+                if group["k"] == 50:
+                    row.update(positive_hit_at_50=group["positive_hit"], negative_hit_at_50=group["negative_hit"])
         yield row
 
 

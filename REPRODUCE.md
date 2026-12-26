@@ -26,6 +26,8 @@ Keep `evaluation.json`, `queries.parquet` and `ranking.parquet` together. Rerank
 
 Inspect `comparison.csv` and each run's `report.json`, `per_query.csv`, `summary.csv`, `contrast.csv` and `diagnostics.csv`. Compare identical query sets, pair selections and, for rerankers, candidate fingerprints. Separate replay from live runs. The primary scores are nDCG and Recall at 10 and 50. Supplementary metrics include MRR@10, MAP@100, Recall@100/1000, pMRR and witness coverage at 10/50/1000. An unrequested depth is blank. A valid short list has zero gain for missing positions. A failed query contributes zero and remains in the denominator. See [the protocol](ARCHITECTURE.md) for grouping and costs.
 
+For each route, `comparison.csv` includes `positive_hit_at_50` (higher is better) and `negative_hit_at_50` (lower is better). The K=50 rows of `contrast.csv` and the `contrast` section in `report.json` break these down by contrast type as `positive_hit` and `negative_hit`. Both use all eligible witnesses as the denominator. A document found on both sides counts in both rates and once in Coverage. Read the rates alongside coverage, returned lengths and failure rates. Existing rankings need no migration.
+
 ## Original Base retrieval
 
 Install `requirements.txt` in a Python virtual environment. The original configuration includes BM25, BGE-small, BGE-large and three Qwen3-Embedding sizes.

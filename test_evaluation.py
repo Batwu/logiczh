@@ -53,6 +53,8 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(stats["under_50_rate"], 1)
         self.assertFalse(stats["run_failed"])
         self.assertEqual(report["contrast"][6]["pmrr"], 0)
+        self.assertEqual(report["contrast"][4]["positive_hit"], 1/3)
+        self.assertEqual(report["contrast"][4]["negative_hit"], 0)
         output = self.root / "copy"
         self.assertEqual(score_saved(self.run, self.data, output), report)
         for filename in ("summary.csv", "per_query.csv", "contrast.csv", "diagnostics.csv", "report.json"):
@@ -79,6 +81,51 @@ class EvaluationTests(unittest.TestCase):
         self.assertIsNone(scores[8]["pmrr"])
         self.assertEqual(contrast_scores(rankings, self.data.labels, 50, ["p"], {"b"})[0]["pmrr"], 0)
         self.assertIsNone(contrast_scores(rankings, self.data.labels, 50, [])[0]["pmrr"])
+
+    def test_directional_hits_use_all_witnesses_and_label_direction(self):
+        # Reverse the pair endpoints. The true/false sides still come from the witness.
+        self.data.labels.pairs["q"].update(query_a="b", query_b="c")
+        rankings = {"a": ["1"], "b": ["1", "4"], "c": []}
+        rows = contrast_scores(rankings, self.data.labels, 1000)
+        at50 = {r["contrast_type"]: r for r in rows if r["k"] == 50}
+        # One hit on both sides, one miss on both sides, one negative-only hit.
+        self.assertEqual(at50["overall"]["positive_hit"], 1/3)
+        self.assertEqual(at50["overall"]["negative_hit"], 2/3)
+        self.assertEqual(at50["overall"]["coverage"], 2/3)
+        self.assertEqual(at50["logic"]["positive_hit"], 0.5)
+        self.assertEqual(at50["replace"]["negative_hit"], 1)
+        self.assertIsNone(at50["add_remove"]["negative_hit"])
+        for row in rows:
+            if row["k"] != 50:
+                self.assertIsNone(row["positive_hit"])
+                self.assertIsNone(row["negative_hit"])
+
+    def test_hit_cutoff_and_requested_depth(self):
+        docs = [str(i) for i in range(3, 52)] + ["1", "2"]
+        rankings = {"a": docs, "b": docs[:-2] + ["2", "1"]}
+        row = contrast_scores(rankings, self.data.labels, 1000)[4]
+        self.assertEqual(row["positive_hit"], 0.5)
+        self.assertEqual(row["negative_hit"], 0.5)
+        self.assertEqual(row["coverage"], 1)
+        shallow = contrast_scores({"a": ["1"], "b": ["2"]}, self.data.labels, 20)[4]
+        self.assertIsNone(shallow["positive_hit"])
+        self.assertIsNone(shallow["negative_hit"])
+
+    def test_offline_hits_from_saved_rankings(self):
+        self.export([("a", "1", 1, None), ("b", "4", 1, None)])
+        states = [query_state("a", 1), query_state("b", 1), query_state("c", 0)]
+        finish_run(self.run, self.data, "test", self.ids, 50, states=states, pair_ids=["p"])
+        output = self.root / "offline"
+        recompute(discover([self.run / "ranking.parquet"]), self.data, output)
+        with (output / "comparison.csv").open(encoding="utf-8-sig") as stream:
+            row = next(csv.DictReader(stream))
+        self.assertEqual(float(row["positive_hit_at_50"]), 0.5)
+        self.assertEqual(float(row["negative_hit_at_50"]), 0)
+        self.assertNotIn("positive_hit_at_10", row)
+        with (output / "run-001/contrast.csv").open(encoding="utf-8-sig") as stream:
+            group = next(r for r in csv.DictReader(stream) if r["k"] == "50" and r["contrast_type"] == "logic")
+        self.assertEqual(group["positive_hit"], row["positive_hit_at_50"])
+        self.assertEqual(group["negative_hit"], row["negative_hit_at_50"])
 
     def test_reject_invalid_ranks_scores_states_and_hashes(self):
         states = [query_state("a", 2)]
@@ -135,6 +182,8 @@ class EvaluationTests(unittest.TestCase):
         with (output / "comparison.csv").open(encoding="utf-8-sig") as stream:
             rows = list(csv.DictReader(stream))
         self.assertEqual([r["pair_count"] for r in rows], ["0", "0"])
+        self.assertEqual(rows[0]["positive_hit_at_50"], "")
+        self.assertEqual(rows[0]["negative_hit_at_50"], "")
         self.assertEqual(rows[0]["query_count"], "2")
         self.assertEqual(rows[0]["mode"], "replay")
         with self.assertRaises(FileExistsError):

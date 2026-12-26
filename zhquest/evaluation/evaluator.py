@@ -76,7 +76,8 @@ def evaluate_files(folder, data, output, manifest, states, templates=None):
     if pairs is None:
         pairs = [pid for pid, pair in data.labels.pairs.items()
                  if pair["query_a"] in selected and pair["query_b"] in selected]
-    report = {"pair_ids_sha256": digest(sorted(pairs)), "evaluation_version": 1, "inputs": manifest, "query_ids_sha256": digest(sorted(ids)),
+    report = {"pair_ids_sha256": digest(sorted(pairs)), "evaluation_version": 2, "inputs": manifest,
+              "query_ids_sha256": digest(sorted(ids)),
               "templates": sorted({data.metadata[q]["template_id"] for q in ids}, key=lambda t: int(t[1:])),
               "summary": [], "contrast": [], "diagnostics": []}
     all_rows = []

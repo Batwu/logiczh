@@ -325,7 +325,8 @@ def evaluate(folder, manifest, data):
         summaries.append(summary)
     logic = [{"route": row["route"], "pair_count": row["pair_count"], "transitions": row["transitions"],
               "pmrr_at_50_x100": 100 * row["pmrr"] if row["pmrr"] is not None else None,
-              "top50_either_side": row["coverage"]}
+              "top50_either_side": row["coverage"], "positive_hit_at_50": row["positive_hit"],
+              "negative_hit_at_50": row["negative_hit"]}
              for row in report["contrast"] if row["k"] == 50 and row["contrast_type"] == "overall"]
     write_csv(folder / "comparison.csv", summaries)
     write_csv(folder / "logic.csv", logic)

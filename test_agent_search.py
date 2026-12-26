@@ -118,6 +118,10 @@ class AgentSearchTests(unittest.TestCase):
             evaluate(*args)
             self.assertEqual(expected, (folder / "logic.csv").read_text())
             self.assertIn("rrf_visible,1,1,0.0,1.0", expected)
+            with (folder / "logic.csv").open(encoding="utf-8-sig") as stream:
+                for row in csv.DictReader(stream):
+                    self.assertEqual(row["positive_hit_at_50"], "1.0")
+                    self.assertEqual(row["negative_hit_at_50"], "1.0")
             self.assertNotIn("\nbase,", expected)
 
     def test_visit_extracts_visible_document_ids_from_urls(self):
