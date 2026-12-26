@@ -60,6 +60,22 @@ class CompositionTests(unittest.TestCase):
         offline = score_saved(folder, self.data, self.root / "offline")
         self.assertEqual(offline["summary"], metrics["summary"])
 
+    def test_dense_backbones_and_default_match_across_entry_points(self):
+        import run_composition
+
+        systems = ["bge-small", "bge-base", "bge-large", "bge-m3-dense", "qwen3-0.6b",
+                   "qwen3-4b", "qwen3-8b", "m-e5-large-instruct", "gte-qwen2-1.5b"]
+        with patch.object(run_composition, "run_dense") as run:
+            for name in ("booldecomposed", "itlr"):
+                self.assertCountEqual(create_method(name).spec.backbones, systems)
+                run_composition.main([name])
+                self.assertEqual(run.call_args.args[2], ["qwen3-4b"])
+                run_composition.main([name, "--systems", *systems])
+                self.assertEqual(run.call_args.args[2], systems)
+                for system in systems:
+                    create_method(name, backbone=system).run()
+                    self.assertEqual(run.call_args.args[2], [system])
+
     def test_dense_inputs_original_not_and_empty_results(self):
         docs = np.array([[1, 0], [.8, .6], [.6, .8], [0, 1], [-1, 0], [0, -1]], np.float32)
         vectors = {"甲": [1, 0], "乙": [0, 1], "丙": [1, 0]}
@@ -68,9 +84,10 @@ class CompositionTests(unittest.TestCase):
         with patch.object(dense, "find_base", return_value=ROOT / "base"), \
                 patch.object(dense, "resolve_model", return_value=("locked", {})) as resolver, \
                 patch.object(dense, "open_base", return_value=base), patch.object(dense, "atom_vectors", encoder):
-            outputs = [create_method(name, backbone="bge-large", per_template=1).run()
+            outputs = [create_method(name, per_template=1).run()
                        for name in ("booldecomposed", "itlr")]
         self.assertEqual(encoder.call_count, 2)
+        self.assertEqual(encoder.call_args.args[0], "qwen3-4b")
         self.assertEqual(encoder.call_args_list[0], encoder.call_args_list[1])
         self.assertEqual(encoder.call_args.args[1], sorted(vectors))
         self.assertEqual(resolver.call_args.kwargs, {"offline": True})
@@ -81,12 +98,12 @@ class CompositionTests(unittest.TestCase):
         self.assertEqual(trees["q10"]["right"]["op"], "AND")
         for plan in read(numeric, "plans.json")["plans"]:
             self.assertEqual(plan["ast"], self.data.annotations[plan["query_id"]])
-        states = pq.read_table(boolean / "bge-large/queries.parquet").to_pylist()
+        states = pq.read_table(boolean / "qwen3-4b/queries.parquet").to_pylist()
         empty = next(row for row in states if row["query_id"] == "q4")
         self.assertEqual((empty["status"], empty["returned_count"], empty["gold_removed_by_difference"]),
                          ("completed", 0, 1))
         for output in outputs:
-            self.check_report(output / "bge-large")
+            self.check_report(output / "qwen3-4b")
 
     def test_setcomp_runs_recursive_lao_on_all_templates_and_reuses_index(self):
         cfg = {**load_config(EXTENDED_CONFIG), "top_k": 2, "output_dir": str(self.root / "base")}

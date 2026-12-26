@@ -202,7 +202,7 @@ with create_method("bm25", device="cpu", offline=True) as method:
 | --- | --- |
 | `config`、`offline`、`device`、`batch_size` | Base 自动选择原始或扩展配置。保留 JSON 继承、权重版本锁、模型专用前缀和长度。运行时批大小覆盖不改原配置。BM25 使用 CPU |
 | `checkpoint` | LogiCoL 读取本地锁定基座配置与分词器，校验训练导出及权重加载报告 |
-| `backbone` | 单方法调用时 BoolDecomposed 默认 BGE-large，ITLR 默认 BGE-base。Set-Comp LSR 固定使用 BGE-M3 Sparse。组合方法沿用 Base 设备、精度和输入设置 |
+| `backbone` | BoolDecomposed 和 ITLR 共用九个可选密集基座，命令行和 Python 接口均默认使用 Qwen3-Embedding-4B（`qwen3-4b`）。Set-Comp LSR 固定使用 BGE-M3 Sparse。组合方法沿用 Base 设备、精度和输入设置 |
 | `backbone`、`base_dir`、`top_k`、`parser_device` | 重排默认 BM25 Top-50，候选来源限 12 个 Base 系统。逻辑重排可单独配置解析模型设备。保留原顺序的 `base` 对照单独输出 |
 | `mode`、`output` | 智能体须显式选模式。ABSeeker 指定目录并选 `replay`、`run` 或 `evaluate`，正式推理需服务和分词器。DCI 选 `prepare`、`verify` 或 `run`，保留原生隔离和 1–50 篇限制。离线模式禁止调用在线智能体 |
 

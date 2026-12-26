@@ -4,7 +4,7 @@ import logging
 
 from .config import (DEFAULT_CONFIG, EXTENDED_CONFIG, MethodConfig, configure_environment,
                      load_agent_config, load_config)
-from .registry import BASE, get_method
+from .registry import BASE, DEFAULT_COMPOSITION_BACKBONE, get_method
 from .resources import device_scope
 
 
@@ -38,7 +38,7 @@ def arguments(cfg):
     elif spec.annotated:
         args.append(cfg.name)
         if cfg.name != "setcomp-lsr":
-            option("--systems", cfg.backbone or ("bge-base" if cfg.name == "itlr" else spec.backbones[0]))
+            option("--systems", cfg.backbone or DEFAULT_COMPOSITION_BACKBONE)
     elif cfg.name == "logicol":
         if not cfg.checkpoint.is_dir():
             raise ValueError(f"Missing checkpoint directory: {cfg.checkpoint}")

@@ -29,6 +29,8 @@ DENSE = ("bge-small", "bge-base", "bge-large", "qwen3-0.6b", "qwen3-4b", "qwen3-
          "m-e5-large-instruct", "gte-qwen2-1.5b")
 M3 = ("bge-m3-sparse", "bge-m3-dense", "bge-m3-colbert")
 BASE = ("bm25", *DENSE, *M3)
+COMPOSITION_BACKBONES = (*DENSE, "bge-m3-dense")
+DEFAULT_COMPOSITION_BACKBONE = "qwen3-4b"
 RERANK_DEPTH = 50
 RERANKERS = ("bge-reranker-v2-m3", "qwen3-reranker-4b", "nsir", "orlog")
 _SPECS = (
@@ -36,9 +38,8 @@ _SPECS = (
     *(MethodSpec(key, "dense", "run_experiment") for key in DENSE),
     *(MethodSpec(key, "m3", "run_experiment") for key in M3),
     MethodSpec("logicol", "checkpoint", "run_logicol_zhquest_v3"),
-    MethodSpec("booldecomposed", "composition", "run_composition",
-               backbones=("bge-large", "bge-m3-dense")),
-    MethodSpec("itlr", "composition", "run_composition", backbones=(*DENSE, "bge-m3-dense")),
+    MethodSpec("booldecomposed", "composition", "run_composition", backbones=COMPOSITION_BACKBONES),
+    MethodSpec("itlr", "composition", "run_composition", backbones=COMPOSITION_BACKBONES),
     MethodSpec("setcomp-lsr", "composition", "run_composition", backbones=("bge-m3-sparse",)),
     MethodSpec("abseeker", "agent", "run_agent_search", 50, ("bm25",),
                routes=("rrf_visible", "rrf_backend", "agent_ranking")),

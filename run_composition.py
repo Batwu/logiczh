@@ -4,7 +4,7 @@ import argparse
 import logging
 
 from zhquest.methods.config import ROOT
-from zhquest.methods.registry import get_method
+from zhquest.methods.registry import DEFAULT_COMPOSITION_BACKBONE, get_method
 from zhquest.methods.composition.dense import run_dense
 from zhquest.methods.composition.sparse import run_sparse
 
@@ -18,7 +18,7 @@ def main(argv=None):
         if name != "setcomp-lsr":
             systems = get_method(name).backbones
             command.add_argument("--systems", nargs="+", choices=systems,
-                                 default=["bge-base"] if name == "itlr" else systems)
+                                 default=[DEFAULT_COMPOSITION_BACKBONE], help="Dense backbones (default: %(default)s)")
     args = parser.parse_args(argv)
     if args.per_template is not None and args.per_template < 1:
         parser.error("--per-template must be positive")

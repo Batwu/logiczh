@@ -259,14 +259,12 @@ The three subcommands of [run_composition.py](run_composition.py) call the [comp
 ```python
 from zhquest.methods import create_method
 
-for name, options in [
-    ("booldecomposed", {"backbone": "bge-large"}),
-    ("itlr", {"backbone": "bge-large"}),
-    ("setcomp-lsr", {}),
-]:
-    with create_method(name, per_template=1, **options) as method:
+for name in ("booldecomposed", "itlr", "setcomp-lsr"):
+    with create_method(name, per_template=1) as method:
         print(method.run())
 ```
+
+BoolDecomposed and ITLR both default to Qwen3-Embedding-4B (`qwen3-4b`) for the main comparison. Complete the corresponding Base run first. Both methods accept the same nine dense backbones via `--systems` on the CLI or `backbone` in Python. Use the same backbone for both to compare their composition rules on matching atom and document vectors.
 
 Run the offline regression tests without model weights using the test environment described below.
 
@@ -284,12 +282,10 @@ The runner uses the exact positive `text` of each ATOM in `queries.ast_json`. It
 
 ```bash
 # One query per template, all documents, with an independent score and export check.
-.venv/bin/python run_composition.py itlr \
-  --systems bge-base bge-small bge-large qwen3-0.6b bge-m3-dense --per-template 1
+.venv/bin/python run_composition.py itlr --per-template 1
 
 # Run all queries.
-.venv/bin/python run_composition.py itlr \
-  --systems bge-large bge-m3-dense
+.venv/bin/python run_composition.py itlr
 ```
 
 Keep the completed Base results, offline model weights and document vector cache available. The runner uses the device, precision, pooling, query prefix and input budget recorded for the Base. BGE-M3 uses its official dense query head and reads the dense arrays from the joint document shards. Other dense models use the existing `documents.npy` and encode only the distinct atomic texts. Plans, metrics and Top-1,000 Parquet rankings are written under `results/zhquest-3.4-itlr-annotated-v1/`, with separate directories for smoke and full evaluation. The nine metric definitions match the 3.4 Base evaluator.
@@ -304,10 +300,10 @@ For BoolDecomposed, at output depth `k=1000`, every atom retrieves `2k=2000` doc
 
 ```bash
 # Validate one query per template over the full corpus.
-.venv/bin/python run_composition.py booldecomposed --systems bge-large bge-m3-dense --per-template 1
+.venv/bin/python run_composition.py booldecomposed --per-template 1
 
 # Start the full evaluation manually when ready.
-.venv/bin/python run_composition.py booldecomposed --systems bge-large bge-m3-dense
+.venv/bin/python run_composition.py booldecomposed
 ```
 
 Outputs are written under `results/zhquest-3.4-booldecomposed-annotated-v1/`. Candidate diagnostics record the number of surviving and returned documents, how many candidates and provisional positives a root DIFF removed, and whether subtraction changes the returned order compared with left-side scores on the same survivors. The smoke run checks the candidate sets and scores with a separate dictionary implementation, and ranking exports are read back in both scopes. See [BoolQuestions §6.3](https://aclanthology.org/2024.findings-emnlp.156.pdf#page=8).
