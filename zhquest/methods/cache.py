@@ -14,11 +14,11 @@ def cache_dir(*parts):
 
 
 @contextmanager
-def directory_lock(folder, filename=".lock"):
+def directory_lock(folder, filename=".lock", *, blocking=True):
     import fcntl
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / filename).open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        fcntl.flock(lock, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
 
 

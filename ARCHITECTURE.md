@@ -19,7 +19,8 @@ flowchart TB
     T --> K
     R --> O["排名与逐查询状态"]
     L --> O
-    A --> O
+    A --> H["逐题轨迹 · 终止原因与工具开销"]
+    H --> O
     K --> O
     D --> G["评测专用 · 相关性标注和分组信息"]
     G --> E["评测层 · 校验、计分、对比"]
@@ -36,7 +37,7 @@ flowchart TB
 
 ### 目录与迁移边界
 
-模型方法层第二阶段将 13 项全库检索迁入 [retrieval/](zhquest/methods/retrieval/)，第三阶段将 3 项组合逻辑检索迁入 [composition/](zhquest/methods/composition/)。根目录保留原命令行入口。2 项智能体检索和 4 项重排仍通过第一阶段的公共接口调用原执行流程。
+模型方法层第二阶段将 13 项全库检索迁入 [retrieval/](zhquest/methods/retrieval/)，第三阶段将 3 项组合逻辑检索迁入 [composition/](zhquest/methods/composition/)。第四阶段将 2 项智能体检索的运行和评测衔接迁入 [agents/](zhquest/methods/agents/)。根目录保留原命令行入口和上游运行环境适配器。4 项重排仍通过第一阶段的公共接口调用原执行流程。
 
 ```text
 zhquest/
@@ -73,6 +74,14 @@ zhquest/
       itlr.py            # 原树、公式解析与数值逻辑运算
       setcomp.py         # 模板形状、alpha、beta 和两种 CPT
       recursive_lao.py   # 一阶 CSC 索引与递归高阶特征
+    agents/
+      core.py            # 宿主输入、抽样、逐题断点、路径与排名校验
+      abseeker.py        # 上游循环调度、运行清单、进程隔离
+      episode.py         # 模型调用、回放、搜索与文档阅读
+      retrieval.py       # 智能体工具使用的本地索引
+      protocol.py        # 提示词、工具定义、提交校验和 RRF
+      abseeker_results.py # 三路排名、探索和提交诊断、运行对比
+      dci.py             # 语料导出、隔离执行、路径解析与失败状态
   evaluation/
     __main__.py          # 离线批量复算和跨运行汇总
     evaluator.py         # 在线导出后和离线评测共用入口
@@ -94,7 +103,7 @@ logicol/                 # 保留独立训练、导出和训练数据依赖
 
 | 编号 | 模型或方法 | 评测标识 | 当前实现与接入方式 |
 | --- | --- | --- | --- |
-| 01 | BM25 | `bm25` | [离线检索](zhquest/methods/retrieval/bm25.py)和[智能体工具](agent_retrieval.py)调用同一索引构建和查询打分实现 |
+| 01 | BM25 | `bm25` | [离线检索](zhquest/methods/retrieval/bm25.py)和[智能体工具](zhquest/methods/agents/retrieval.py)调用同一索引构建和查询打分实现 |
 | 02 | BGE-M3 Sparse | `bge-m3-sparse` | [M3 联合编码](zhquest/methods/retrieval/m3.py)，保留稀疏特征和文档分片 |
 | 03 | BGE-small-zh-v1.5 | `bge-small` | [通用密集检索](zhquest/methods/retrieval/dense.py)，使用原始配置 |
 | 04 | BGE-base-zh-v1.5 | `bge-base` | 通用密集检索，使用[扩展配置](experiment_zhquest_v3_extended.json) |
@@ -110,8 +119,8 @@ logicol/                 # 保留独立训练、导出和训练数据依赖
 | 14 | BoolDecomposed | `booldecomposed` | [集合组合](zhquest/methods/composition/booldecomposed.py)，需要标注树、原子向量和成员掩码，允许短榜和空榜 |
 | 15 | ITLR | `itlr` | [分数组合](zhquest/methods/composition/itlr.py)，需要标注树和每个原子对全库文档的分数 |
 | 16 | Set-Comp LSR | `setcomp-lsr` | [稀疏组合](zhquest/methods/composition/setcomp.py)和[递归 LAO](zhquest/methods/composition/recursive_lao.py)作为同一方法的不同变体 |
-| 17 | DCI-Agent-Lite | `dci-agent-lite` | [DCI](run_dci.py)，保留只读语料目录、运行隔离、超时、路径解析和失败状态 |
-| 18 | ABSeeker | `abseeker` | [智能体循环](agent_search_native.py)和[轨迹评测](run_agent_search.py)，保留检索、阅读、提交及三路排名 |
+| 17 | DCI-Agent-Lite | `dci-agent-lite` | [DCI 运行适配](zhquest/methods/agents/dci.py)，保留只读语料目录、运行隔离、超时、路径解析和失败状态 |
+| 18 | ABSeeker | `abseeker` | [调度](zhquest/methods/agents/abseeker.py)和[轨迹评测](zhquest/methods/agents/abseeker_results.py)，保留检索、阅读、提交及三路排名 |
 | 19 | BGE-Reranker-v2-m3 | `bge-reranker-v2-m3` | [通用重排器](rerank_models.py)，对冻结候选逐对打分 |
 | 20 | Qwen3-Reranker-4B | `qwen3-reranker-4b` | 同一打分接口，保留 yes/no 提示词及分数计算 |
 | 21 | NS-IR | `nsir` | [NS-IR](logic_rerankers.py)，保留逻辑式生成、对齐、打分和回退记录 |
@@ -183,6 +192,27 @@ Qwen3-Embedding 和 LogiCoL 在 `Query:` 后直接拼接查询，E5 和 GTE 多�
 | Recursive LAO | Q1–Q12 | 交集做多项式乘法，合并同类项并保留重复词项。并集逐特征取最大值，差集仅扣除左侧缺失的特征。高阶文档乘积只开一次平方根，以 FP64 累加后排序。`timings.csv` 保留各阶特征数和编译、检索时间 |
 
 [组合检索回归测试](zhquest/methods/composition/test_composition.py)通过公开方法入口检查密集输入、否定作用域、空榜、稀疏输出头、变体样本、索引复用和离线复算。`--per-template` 仍对完整语料执行各算子的独立参考检查。命令见[复现指南](REPRODUCE.md#annotated-composition)。
+
+### 第四阶段的智能体检索
+
+[共享流程](zhquest/methods/agents/core.py)由宿主运行，沿用 [DCI 命令](run_dci.py)、[ABSeeker 命令](run_agent_search.py)和 `create_method`。两种方法独立选择模型、工具和并发方式。
+
+1. **准备和抽样**。`AgentRun` 加载冻结数据，按模板、题对、完整集合或单题 ID 选题，写入 `sample.json`。工作进程只接收题目 ID、题面和方法所需的工具输入。语料仅投影 `id/title/text`。分组、AST、对照关系和正负例留在宿主。
+2. **冻结配置**。同一输出目录通过文件锁保护。DCI 遇到并发写入立即退出，ABSeeker 等待已有写入完成。`config.json` 或 `manifest.json` 记录各自的模型、运行参数与实现指纹。配置变化时使用新目录。
+3. **逐题执行与恢复**。`TraceStore` 按查询 ID 的摘要定位记录，检查已有轨迹的题目身份，只分派待运行查询。每完成一题就原子写入，允许并发任务乱序结束。DCI 保留 `runs/<摘要>/launch.json`，ABSeeker 保留 `traces/<摘要>.json`。
+4. **生成排名**。按冻结的题目顺序将记录转为 `QueryResult`。`publish` 按注册表检查每条查询的路径和请求深度，分批写出 `ranking.parquet`，再通过 `finish_run` 保存 `queries.parquet`、`evaluation.json` 和指标。空榜保留状态，失败按原协议计分。评测标签只参与宿主的诊断和评测。
+
+| 复现约定 | DCI-Agent-Lite | ABSeeker |
+| --- | --- | --- |
+| 模型和协议 | `gpt-5.4-nano`，high 推理，level3 上下文，`read,bash`。保留 [IR 提示适配](dci_ir.py)及官方脚本摘要校验 | `PolarSeeker/ABSeeker-4B-RL`，保留[上游循环](agent_search_native.py)、对话模板、流式请求、上下文限制和结构化提交恢复 |
+| 工具输入 | 只读 `QID.txt` 语料和单题临时目录。保留 [macOS Seatbelt](dci_macos.py) 与 Docker 只读挂载 | BM25 每个子查询检索 100 篇，展示前 5 篇。预览和摘要上限各 512 token，允许全文或摘要阅读 |
+| 并发和默认预算 | 每题独立进程，宿主最多 4 路线程并发，每题 300 轮、5400 秒 | 默认单进程，BM25 可用 `spawn` 多进程，每题 1800 秒。生成和工具次数沿用上游默认值或显式参数 |
+| 恢复条件 | 复用 `completed`、`turn_limit`、`timeout`。重试 `launcher_error` 和 `agent_error` | 已保存的轨迹可直接复用。`evaluate` 读取原轨迹生成排名，不发起推理。`replay` 使用固定回复并单独标识 |
+| 输出路径 | `default` 从相关文档段解析合法文件路径，按首次出现去重，默认最多 50 篇 | 一次探索生成 `rrf_visible`、`rrf_backend`、`agent_ranking` 三路 Top-50。RRF 按去重子查询累加 `1/(60+rank)`，同分先按 QID 后缀再按完整 ID。最终提交只接受已见文档 |
+
+两路 RRF 按探索状态判断失败，最终排名按提交状态判断。合法空提交不会触发补交。三路共享同一份模型调用、工具调用和耗时记录，统计成本时只计一次。DCI 的启动失败、轮次耗尽和超时保留原始原因。
+
+[共享回归测试](zhquest/methods/agents/test_agents.py)覆盖输入字段、断点恢复、身份校验、写锁、空榜、独立路径状态和离线复算。运行及历史轨迹复算见[复现指南](REPRODUCE.md#agent-retrieval)。
 
 ### 公共接口与配置
 

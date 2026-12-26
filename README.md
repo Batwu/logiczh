@@ -4,7 +4,7 @@
 
 运行 `python run_experiment.py --prepare-only` 可校验四表并冻结全量查询清单。实验直接读取仓库内的发布目录，无需原始 ZIP。构建、打包与 MTEB 验证见[发布规范](DATASET_SCHEMA.md)。3.4 使用独立的结果目录，旧版排名和向量请单独保留。
 
-[三层架构设计](ARCHITECTURE.md)说明 22 项方法如何共享数据和评测、哪些执行流程需要单独保留，以及如何分阶段迁移。13 项全库检索已迁入 [retrieval/](zhquest/methods/retrieval/)，共用[索引构建、编码和检索流程](ARCHITECTURE.md#全库检索的复现约定)。3 项组合逻辑检索已迁入 [composition/](zhquest/methods/composition/)。下表中的入口均接入[模型方法层公共接口](ARCHITECTURE.md#公共接口与配置)和统一评测层。运行 `python -c "from zhquest.methods import METHODS; print(*METHODS)"` 可列出全部方法标识，无需加载权重。
+[三层架构设计](ARCHITECTURE.md)说明 22 项方法如何共享数据和评测、哪些执行流程需要单独保留，以及如何分阶段迁移。13 项全库检索已迁入 [retrieval/](zhquest/methods/retrieval/)，共用[索引构建、编码和检索流程](ARCHITECTURE.md#全库检索的复现约定)。3 项组合逻辑检索已迁入 [composition/](zhquest/methods/composition/)，2 项智能体检索共用 [agents/](zhquest/methods/agents/) 的抽样、断点和评测流程。下表中的入口均接入[模型方法层公共接口](ARCHITECTURE.md#公共接口与配置)和统一评测层。运行 `python -c "from zhquest.methods import METHODS; print(*METHODS)"` 可列出全部方法标识，无需加载权重。
 
 | 类别 | 模型或方法 | 入口 |
 | --- | --- | --- |
@@ -22,7 +22,7 @@
 
 LogiCoL 使用同规模 Qwen3-Embedding 的配置、分词器和检索流程，权重来自训练导出的 `epoch-N`。各模型的[查询指令与输入模板](ARCHITECTURE.md#查询指令与输入模板)按 C-SCIR 实验统一。运行示例见[独立评测说明](REPRODUCE.md#logicol)。
 
-ABSeeker 回放使用固定回复，正式推理需要模型服务。重排默认使用 Top-50，指定 `--base-systems bm25` 可共用一份候选池。DCI 最多返回 50 篇。
+[智能体检索](ARCHITECTURE.md#第四阶段的智能体检索)保留各自的工具、执行预算与模型配置。ABSeeker 回放使用固定回复，正式推理需要模型服务。重排默认使用 Top-50，指定 `--base-systems bm25` 可共用一份候选池。DCI 最多返回 50 篇。
 
 ## 运行测试
 

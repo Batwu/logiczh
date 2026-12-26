@@ -72,6 +72,32 @@ python run_experiment.py --config experiment_zhquest_v3.json --device cuda
 
 Runs write metrics and Top-1,000 rankings to `results/zhquest-3.4-base-bge512-qwen8192-v2/`. Install the PyTorch build for your CUDA environment before running dense models on CUDA. On Apple Silicon, choose `--device mps` for dense encoders that fit in memory.
 
+## Agent retrieval
+
+The [agent hosts](zhquest/methods/agents/) share the verified C-SCIR inputs, query selection, checkpoint handling and ranking export. The original CLI commands and output layouts remain available. After completing the prerequisites below, run the following offline checks from the repository root.
+
+```bash
+python -m unittest -v zhquest.methods.agents.test_agents test_agent_search test_dci
+```
+
+For a matched sample of two queries per template, use the public method interface. DCI preparation exports the corpus and freezes the sample. ABSeeker replay uses fixed replies, the upstream loop and the real local BM25 tool. Neither example requests live inference.
+
+```python
+from pathlib import Path
+from zhquest.methods import create_method
+
+with create_method("dci-agent-lite", mode="prepare", per_template=2,
+                   output=Path("results/agents/dci-smoke"), offline=True) as method:
+    print(method.run())
+with create_method("abseeker", mode="replay", sample="smoke",
+                   output=Path("results/agents/abseeker-smoke"), offline=True) as method:
+    print(method.run())
+```
+
+Use a fresh directory when the recorded configuration or implementation digest changes. For an interrupted run with the same settings, repeat the original command. DCI keeps completed, timed-out and turn-limited launches under `runs/<digest>/launch.json` and retries launcher or agent errors. ABSeeker reuses all saved query traces under `traces/<digest>.json`. Its `evaluate` command reconstructs all three routes from these traces, including compatible older runs. It rewrites the ranking and reports in that directory. Copy an archived run first if those files must remain unchanged.
+
+For either agent, use `python -m zhquest.evaluation RUN_DIR --output NEW_REPORT_DIR` to recompute metrics from previously exported rankings and states without invoking the model or rebuilding rankings. Treat all three ABSeeker routes as one exploration when reporting total inference cost.
+
 ## ABSeeker
 
 Install `requirements.txt`. Place the Qwen3-Embedding-0.6B tokenizer JSON at
