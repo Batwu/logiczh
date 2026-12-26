@@ -13,7 +13,8 @@ from zhquest.evaluation.evaluator import score_saved
 from zhquest.io import atomic_json
 from .. import QueryResult, create_method
 from ..cache import directory_lock
-from . import core, dci
+from . import core
+from .dci import runner as dci
 from .abseeker_results import evaluate
 
 

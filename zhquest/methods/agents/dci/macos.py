@@ -10,7 +10,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from dci_ir import DCI_RUNNER_SHA256
+from .prompt import DCI_RUNNER_SHA256
 from zhquest.methods.config import ROOT
 from zhquest.io import file_sha
 
@@ -27,6 +27,10 @@ SYSTEM_READ = (
 def seatbelt_profile(read_dirs, executables, scratch):
     dirs = {Path(path).resolve() for path in (*SYSTEM_READ, *read_dirs, scratch)}
     files = {alias for path in map(Path, executables) for alias in (path.absolute(), path.resolve())}
+    # Homebrew Node reads its OpenSSL configuration before starting Pi.
+    for prefix in ("/opt/homebrew", "/usr/local"):
+        for version in ("openssl@3", "openssl@4"):
+            files.add(Path(prefix) / "etc" / version / "openssl.cnf")
     files.update(Path(path) for path in ("/dev/null", "/dev/urandom", "/dev/random"))
     parents = {parent for path in dirs | files for parent in path.parents}
 
@@ -37,6 +41,8 @@ def seatbelt_profile(read_dirs, executables, scratch):
     return "\n".join([
         "(version 1)", "(deny default)", '(import "system.sb")',
         "(allow process-exec* process-fork sysctl-read)",
+        # The official Pi RPC client terminates its child on normal shutdown.
+        "(allow signal (target children))",
         "(allow network-outbound)", "(allow mach-lookup)",
         rules("allow file-read* file-map-executable", "subpath", dirs),
         rules("allow file-read* file-map-executable", "literal", files),
@@ -144,6 +150,11 @@ doc="$1"
 errors="$2"
 shift 2
 /usr/bin/head -c 1 "$doc" >/dev/null
+/bin/sleep 3 &
+child=$!
+kill -TERM "$child"
+wait "$child" 2>/dev/null && exit 33
+test "$?" -eq 143
 for private_path in "$@"; do
     if /usr/bin/head -c 1 "$private_path" >/dev/null 2>"$errors"; then exit 31; fi
     /usr/bin/grep -Eq 'Operation not permitted|Permission denied' "$errors"

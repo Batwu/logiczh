@@ -8,9 +8,9 @@
   "runtime_context_level": "level3",
   "tools": "read,bash",
   "max_turns": 300,
-  "max_concurrency": 4,
+  "max_concurrency": 10,
   "timeout_seconds": 5400,
   "node_max_old_space_size_mb": 8192,
   "max_ranked_documents": 50,
-  "corpus_hint": "The corpus is a flat directory of UTF-8 Chinese texts. Each file is named QID.txt, with the title on the first line and the original body below. Search Chinese terms with rg and inspect matching passages. Rank documents by how well they satisfy the whole query, including its conjunction, disjunction or exclusion conditions. Use file paths such as Q123.txt or /corpus/Q123.txt in Relevant Documents."
+  "corpus_hint": "The corpus is a flat directory of UTF-8 Chinese texts. Each file is named QID.txt, with the title on the first line and the original body below. Search Chinese terms with rg and inspect matching passages. Rank documents by how well they satisfy the whole query. Use file paths such as Q123.txt or /corpus/Q123.txt in Relevant Documents."
 }

@@ -12,20 +12,21 @@ import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from dci_macos import MacOSRuntime, OFFICIAL_RUNNER, run_native, verify_sandbox
+from .macos import MacOSRuntime, OFFICIAL_RUNNER, run_native, verify_sandbox
 from zhquest.io import atomic_json, digest, freeze_json
-from ..base import QueryResult
-from ..cache import cache_dir, directory_lock
-from ..retrieval.core import document_text
-from ..config import ROOT
-from .core import AgentRun, TraceStore, publish
+from ...base import QueryResult
+from ...cache import cache_dir, directory_lock
+from ...retrieval.core import document_text
+from ...config import ROOT
+from ..core import AgentRun, TraceStore, publish
 
 
 RANKING_HEADING = re.compile(r"^\s*(?:#+\s*)?(?:\*\*)?Relevant Documents\b", re.IGNORECASE)
 RANKING_END = re.compile(r"^\s*(?:#+\s*)?(?:\*\*)?(?:Explanation|Exact Answer|Confidence)\b", re.IGNORECASE)
 RANKED_PATH = re.compile(r"^\s*\d+[.)]\s+(.*?)\s*$")
 QID = re.compile(r"Q[1-9][0-9]*")
-CORPUS_FILE = re.compile(rf"(?:\./)?(?:/?corpus/)?({QID.pattern})\.txt")
+CORPUS_FILE = re.compile(r"(?:\./)?(?:/?corpus/|\{/?corpus\}/)?(" + QID.pattern + r")\.txt")
+COMPLETED = ("completed", "completed_cleanup_error")
 
 
 def export_corpus(cache, corpus, dataset_sha):
@@ -46,7 +47,7 @@ def export_corpus(cache, corpus, dataset_sha):
 def parse_ranking(text, corpus_ids, limit, corpus_dir=None):
     ranking = {}
     inside_section = False
-    for line in text.splitlines():
+    for line in text.replace("\\n", "\n").splitlines():
         if RANKING_HEADING.match(line):
             inside_section = True
             continue
@@ -58,13 +59,33 @@ def parse_ranking(text, corpus_ids, limit, corpus_dir=None):
         if row:
             path = row[1].strip("`")
             if corpus_dir is not None:
-                path = path.removeprefix(str(corpus_dir) + "/")
+                for prefix in (f"{corpus_dir}/", f"{{{corpus_dir}}}/"):
+                    if path.startswith(prefix):
+                        path = path[len(prefix):]
+                        break
             match = CORPUS_FILE.fullmatch(path)
             if match and match[1] in corpus_ids:
                 ranking.setdefault(match[1], None)
         if len(ranking) == limit:
             break
     return list(ranking)
+
+
+def agent_status(result, max_turns, *, native):
+    """Recognize the pinned Pi shutdown error only after a complete IR response."""
+    stderr = result.get("launcher_stderr_tail") or ""
+    if f"Reached max_turns={max_turns};" in stderr:
+        return "turn_limit"
+    if result.get("run_status") != "completed" or result.get("run_error"):
+        return "agent_error"
+    code = result.get("launcher_returncode")
+    if code in (None, 0):
+        return "completed"
+    if (native and code == 1 and "client.stop()" in stderr and "self.proc.terminate()" in stderr
+            and stderr.rstrip().endswith("PermissionError: [Errno 1] Operation not permitted")
+            and any(RANKING_HEADING.match(line) for line in (result.get("final_text") or "").splitlines())):
+        return "completed_cleanup_error"
+    return "agent_error"
 
 
 def require_api_key():
@@ -109,7 +130,7 @@ def launch(work, query, corpus_dir, image_id, config, native, api_base_url, nati
     )
     name = f"zhquest-dci-{attempt}"
     paths = folder if native else Path("/run/query")
-    shutil.copyfile(ROOT / "dci_ir.py", folder / "dci_ir.py")
+    shutil.copyfile(Path(__file__).with_name("prompt.py"), folder / "dci_ir.py")
     adapter = ["-I", str(paths / "dci_ir.py"), str((native.dci / OFFICIAL_RUNNER) if native else OFFICIAL_RUNNER),
                str(config["max_ranked_documents"])]
     agent_relative = Path("home/pi-agent")
@@ -156,21 +177,18 @@ def launch(work, query, corpus_dir, image_id, config, native, api_base_url, nati
     official_path = folder / "official" / query_id / "result.json"
     result = json.loads(official_path.read_text()) if official_path.is_file() else {}
     if status == "completed":
-        if (result.get("run_status") != "completed" or result.get("run_error")
-                or result.get("launcher_returncode") not in (None, 0)):
-            status = "agent_error"
-        elif f"Reached max_turns={config['max_turns']};" in result.get("launcher_stderr_tail", ""):
-            status = "turn_limit"
+        status = agent_status(result, config["max_turns"], native=native is not None)
     return {
         "query_id": query_id, "status": status, "returncode": returncode, "attempt": attempt,
         "elapsed_seconds": time.monotonic() - start, "turn_count": result.get("turn_count"),
         "tool_metrics": result.get("tool_metrics", {}), "agent_usage": result.get("agent_usage", {}),
-        "final_text": result.get("final_text", "") if status == "completed" else "",
+        "launcher_returncode": result.get("launcher_returncode"),
+        "final_text": result.get("final_text", "") if status in COMPLETED else "",
     }
 
 
 def retrieve(work, queries, corpus_dir, image_id, config, native=None, api_base_url=None, *, native_runner=run_native):
-    store = TraceStore(work, "launch.json", ("completed", "turn_limit", "timeout"))
+    store = TraceStore(work, "launch.json", (*COMPLETED, "turn_limit", "timeout"))
 
     def dispatch(todo):
         with ThreadPoolExecutor(max_workers=config["max_concurrency"]) as pool:
@@ -199,7 +217,7 @@ def query_results(records, corpus_ids, limit, corpus_dir):
         ranking = parse_ranking(record["final_text"], corpus_ids, limit, corpus_dir)
         usage = record.get("agent_usage") or {}
         yield QueryResult(
-            qid, ranking, status="completed" if record["status"] == "completed" else "failed",
+            qid, ranking, status="completed" if record["status"] in COMPLETED else "failed",
             elapsed_seconds=record["elapsed_seconds"],
             diagnostics={"execution_status": record["status"], "turns": record["turn_count"],
                          "tool_calls": (record.get("tool_metrics") or {}).get("call_count"),

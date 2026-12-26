@@ -6,8 +6,8 @@ import argparse
 from pathlib import Path
 import sys
 
-from dci_macos import check_macos, run_native
-from zhquest.methods.agents.dci import docker_image, openai_base_url, run
+from zhquest.methods.agents.dci.macos import check_macos, run_native
+from zhquest.methods.agents.dci.runner import docker_image, openai_base_url, run
 from zhquest.methods.config import AGENT_CONFIGS, load_agent_config
 
 

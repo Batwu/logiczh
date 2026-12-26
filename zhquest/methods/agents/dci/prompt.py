@@ -14,6 +14,8 @@ def adapt_prompt(prompt, limit):
     before, heading, tail = prompt.rpartition("Relevant Documents (ranked by relevance, most relevant first; maximum 20):")
     if not heading or tail.count("list at most 20 documents;") != 1:
         raise ValueError("Unexpected DCI retrieval instructions")
+    for i, example in enumerate(("Q123", "Q456", "Q789"), 1):
+        tail = tail.replace(f"{{corpus}}/path/to/doc{i}.txt", f"{example}.txt")
     return (before + heading.replace("maximum 20", f"maximum {limit}")
             + tail.replace("list at most 20 documents;", f"list at most {limit} documents;"))
 

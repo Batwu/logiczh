@@ -22,9 +22,6 @@
 /data/releases/C-SCIR/*/*
 !/data/releases/C-SCIR/*/test.parquet
 !/REPRODUCE.md
-!/Dockerfile.dci
-!/dci_macos.py
-!/dci_ir.py
 !/test_evaluation.py
 !/experiment_zhquest_v3.json
 !/experiment_zhquest_v3_extended.json
@@ -43,7 +40,6 @@
 !/run_rerank.py
 !/requirements-extended.txt
 !/test_extended_retrieval.py
-!/test_dci.py
 !/test_experiment.py
 
 !/agent_search_native.py

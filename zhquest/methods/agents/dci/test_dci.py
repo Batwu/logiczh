@@ -3,18 +3,45 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import Mock, patch
 
 import pyarrow.parquet as pq
 
-from dci_ir import adapt_prompt
+from .prompt import adapt_prompt
 from zhquest.contracts import Dataset, Labels
-from dci_macos import MacOSRuntime
-from zhquest.methods.agents.dci import export_corpus, openai_base_url, parse_ranking, retrieve, score_run
+from .macos import MacOSRuntime
+from .runner import agent_status, export_corpus, openai_base_url, parse_ranking, retrieve, score_run
 from zhquest.methods.config import ROOT
 
 
 class DCITests(unittest.TestCase):
+    def test_ten_concurrent_queries_get_independent_sandboxes(self):
+        config = json.loads((ROOT / "experiment_zhquest_v3_dci.json").read_text())
+        self.assertEqual(config["max_concurrency"], 10)
+        ready = Barrier(10, timeout=10)
+        queries = [{"id": str(i), "text": "查询"} for i in range(10)]
+
+        def simulate(command, **options):
+            self.assertEqual(command[command.index("--max-concurrency") + 1], "1")
+            folder = Path(command[2]).parent
+            qid = json.loads((folder / "query.jsonl").read_text())["query_id"]
+            ready.wait()
+            result = folder / "official" / qid / "result.json"
+            result.parent.mkdir(parents=True)
+            result.write_text(json.dumps({"run_status": "completed", "launcher_returncode": 0}))
+            return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            native = MacOSRuntime(root / "dci", root / "pi", root / "venv", root / "python", ())
+            launch = Mock(side_effect=simulate)
+            records = retrieve(root / "runs", queries, root / "corpus", None, config, native, native_runner=launch)
+            self.assertEqual([r["status"] for r in records], ["completed"] * 10)
+            profiles = {Path(call.args[0][2]) for call in launch.call_args_list}
+            self.assertEqual(len(profiles), 10)
+            self.assertTrue(all(p.name == "seatbelt.sb" and p.is_file() for p in profiles))
+
     def test_export_preserves_text_and_reuses_corpus(self):
         doc = {"id": "Q123", "title": "片名", "text": "首段\n\n次段"}
         with tempfile.TemporaryDirectory() as tmp:
@@ -51,6 +78,37 @@ class DCITests(unittest.TestCase):
         ])
         self.assertEqual(parse_ranking(final, {"Q1", "Q2", "Q3"}, 20, Path("/var/test/corpus")), ["Q1", "Q3"])
 
+    def test_official_placeholders_and_path_boundaries(self):
+        text = "\n".join([
+            "Relevant Documents:", "1. {corpus}/Q4.txt", "2. {/var/data}/Q2.txt",
+            "3. {/corpus}/Q4.txt", "4. {/other}/Q1.txt", "5. ../Q1.txt",
+            "6. {corpus}/../Q1.txt", "7. {corpus}/Q99.txt", "8. Q3.txt",
+            "Explanation: sources", "1. Q1.txt",
+        ])
+        for final in (text, text.replace("\n", "\\n")):
+            self.assertEqual(parse_ranking(final, {"Q1", "Q2", "Q3", "Q4"}, 50, Path("/var/data")),
+                             ["Q4", "Q2", "Q3"])
+
+    def test_only_the_output_examples_and_depth_change(self):
+        query = "查询中原样保留 {corpus}/path/to/doc1.txt"
+        examples = "\n".join(f"{i}. {{corpus}}/path/to/doc{i}.txt" for i in range(1, 4))
+        text = (query + "\nRelevant Documents (ranked by relevance, most relevant first; maximum 20):\n"
+                + examples + "\nlist at most 20 documents;")
+        self.assertEqual(adapt_prompt(text, 50), text.replace(examples, "1. Q123.txt\n2. Q456.txt\n3. Q789.txt")
+                         .replace("20", "50"))
+
+    def test_only_known_native_shutdown_failure_keeps_completed_answers(self):
+        stderr = "client.stop()\nself.proc.terminate()\nPermissionError: [Errno 1] Operation not permitted\n"
+        result = dict(run_status="completed", launcher_returncode=1, launcher_stderr_tail=stderr,
+                      final_text="Relevant Documents:\n1. Q1.txt")
+        self.assertEqual(agent_status(result, 300, native=True), "completed_cleanup_error")
+        self.assertEqual(agent_status(result, 300, native=False), "agent_error")
+        for change in [dict(run_error="API failed"), dict(run_status="failed"), dict(final_text=""),
+                       dict(launcher_stderr_tail="permission denied"), dict(launcher_returncode=2)]:
+            self.assertEqual(agent_status({**result, **change}, 300, native=True), "agent_error")
+        result["launcher_stderr_tail"] = "Reached max_turns=300; sent RPC abort\n" + stderr
+        self.assertEqual(agent_status(result, 300, native=True), "turn_limit")
+
     def test_launch_and_evaluate_one_query_using_official_output_shape(self):
         config = json.loads((ROOT / "experiment_zhquest_v3_dci.json").read_text())
         query = {"id": "book:query", "text": "图书组合查询"}
@@ -76,7 +134,7 @@ class DCITests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            with patch("zhquest.methods.agents.dci.subprocess.run", side_effect=complete) as launch:
+            with patch("zhquest.methods.agents.dci.runner.subprocess.run", side_effect=complete) as launch:
                 records = retrieve(root / "runs", [query], root / "corpus", "test-image", config)
                 self.assertEqual(records, retrieve(root / "runs", [query], root / "corpus", "test-image", config))
                 self.assertEqual(launch.call_count, 1)
@@ -92,7 +150,7 @@ class DCITests(unittest.TestCase):
         config = json.loads((ROOT / "experiment_zhquest_v3_dci.json").read_text())
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            with patch("zhquest.methods.agents.dci.subprocess.run", side_effect=[
+            with patch("zhquest.methods.agents.dci.runner.subprocess.run", side_effect=[
                 subprocess.TimeoutExpired("docker run", 5400),
                 subprocess.CompletedProcess("docker rm", 0),
             ]) as launch:
