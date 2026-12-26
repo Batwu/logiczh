@@ -1,17 +1,18 @@
 """Live retrieval over the same ZhQuest corpus and settings as the Base runs."""
 from __future__ import annotations
 
-import fcntl
-import json
 import time
 from collections import Counter
 
 import numpy as np
 
-from run_experiment import (
-    ROOT, digest, encode_texts, exact_dense_search, model_max_length,
-    pool_embeddings, resolve_model, tokenize, top_indices,
+from zhquest.io import digest
+from zhquest.methods.cache import cache_dir as project_cache, dense_signature, directory_lock, open_vectors
+from zhquest.methods.encoding import (
+    encode_texts, exact_dense_search, model_max_length, pool_embeddings, tokenize, top_indices,
 )
+from zhquest.methods.config import ROOT
+from zhquest.methods.resources import choose_device, load_dense, precision, resolve_model
 
 
 class BM25:
@@ -20,7 +21,7 @@ class BM25:
         from scipy.sparse import csr_matrix
 
         self.tokenizer = jieba.Tokenizer()
-        self.tokenizer.tmp_dir = str(ROOT / ".cache")
+        self.tokenizer.tmp_dir = str(project_cache())
         self.tokenizer.initialize()
         self.hmm = spec["hmm"]
         self.vocab = {}
@@ -74,7 +75,7 @@ class BM25:
 class DenseRetriever:
     def __init__(self, system, documents, canonical, config, device, cache_dir, offline):
         import torch
-        from transformers import AutoModel, AutoTokenizer
+        device = choose_device(device)
 
         spec = config["models"][system]
         model_path, lock = resolve_model(system, spec, offline)
@@ -82,35 +83,16 @@ class DenseRetriever:
         self.prefix = spec["query_prefix"]
         self.max_length = model_max_length(config, spec)
         self.pooling = spec["pooling"]
-        dtype = torch.float32 if device == "cpu" else torch.float16
+        dtype = precision(device)
         torch.set_num_threads(config["torch_threads"])
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            model_path, local_files_only=True,
-            padding_side="left" if self.pooling == "last_token" else "right",
-        )
-        self.model = AutoModel.from_pretrained(
-            model_path, local_files_only=True, torch_dtype=dtype, attn_implementation="sdpa",
-        ).to(device).eval()
-        self.model.config.use_cache = False
-
-        signature = digest({
-            "config": config, "revision": lock["revision"], "device": device,
-            "dtype": str(dtype), "documents": digest(documents), "queries": digest(canonical),
-        })
+        self.tokenizer, self.model = load_dense(model_path, spec, device, dtype)
+        signature = dense_signature(config, lock["revision"], device, dtype, digest(documents), digest(canonical))
         base_dir = ROOT / config["output_dir"] / system / "embeddings"
-        state_path = base_dir / "documents.state.json"
-        state = json.loads(state_path.read_text()) if state_path.is_file() else {}
-        vector_path = base_dir / "documents.npy"
-        if (state.get("signature") == signature and state.get("completed") == len(documents)
-                and vector_path.is_file()):
-            self.documents = np.load(vector_path, mmap_mode="r", allow_pickle=False)
-            if self.documents.shape != (len(documents), spec["dimension"]) or self.documents.dtype != np.float32:
-                raise ValueError(f"Invalid completed Base vectors: {vector_path}")
-        else:
+        self.documents, _ = open_vectors(base_dir, "documents", signature,
+                                         (len(documents), spec["dimension"]), readonly=True)
+        if self.documents is None:
             folder = cache_dir / system / signature
-            folder.mkdir(parents=True, exist_ok=True)
-            with (folder / ".lock").open("a") as cache_lock:
-                fcntl.flock(cache_lock, fcntl.LOCK_EX)
+            with directory_lock(folder):
                 self.documents, _ = encode_texts(
                     documents, self.tokenizer, self.model, spec, config, device,
                     folder, "documents", signature,

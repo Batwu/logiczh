@@ -11,7 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from dci_ir import DCI_RUNNER_SHA256
-from run_experiment import ROOT, file_sha
+from zhquest.methods.config import ROOT
+from zhquest.io import file_sha
 
 SANDBOX = "/usr/bin/sandbox-exec"
 

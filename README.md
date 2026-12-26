@@ -4,7 +4,7 @@
 
 运行 `python run_experiment.py --prepare-only` 可校验四表并冻结全量查询清单。实验直接读取仓库内的发布目录，无需原始 ZIP。构建、打包与 MTEB 验证见[发布规范](DATASET_SCHEMA.md)。3.4 使用独立的结果目录，旧版排名和向量请单独保留。
 
-[三层架构设计](ARCHITECTURE.md)说明 22 项方法如何共享数据和评测、哪些执行流程需要单独保留，以及如何分阶段迁移。下表中的入口均接入统一评测层。
+[三层架构设计](ARCHITECTURE.md)说明 22 项方法如何共享数据和评测、哪些执行流程需要单独保留，以及如何分阶段迁移。下表中的入口均接入[模型方法层公共接口](ARCHITECTURE.md#公共接口与配置)和统一评测层。运行 `python -c "from zhquest.methods import METHODS; print(*METHODS)"` 可列出全部方法标识，无需加载权重。
 
 | 类别 | 模型或方法 | 入口 |
 | --- | --- | --- |

@@ -8,32 +8,34 @@ import math
 import time
 from pathlib import Path
 
-import numpy as np
-
 from rerank_models import LENGTHS, PointwiseReranker
-from run_experiment import (
-    DEFAULT_CONFIG, ROOT, atomic_json, choose_device, digest, export_ranking,
-    file_sha, load_config, write_csv,
-)
+from zhquest.methods.base import MethodInput, QueryResult, write_results
+from zhquest.methods.config import DEFAULT_CONFIG, EXTENDED_CONFIG, ROOT, load_config, device_name
+from zhquest.methods.resources import choose_device, empty_device_cache
+from zhquest.methods.cache import cache_dir, methods_hash
+from zhquest.methods.registry import RERANKERS as METHODS, RERANK_DEPTH
+from zhquest.io import atomic_json, digest, file_sha, freeze_json
+from zhquest.evaluation.reports import write_csv
 from zhquest.data.candidates import load_candidates, ranking_source
 from zhquest.data.dataset import load_dataset
 from zhquest.data.sampling import freeze_sample, select_queries
-from zhquest.io import freeze_json
 from zhquest.evaluation.evaluator import finish_run
-from zhquest.evaluation.rankings import query_state
-
-
-METHODS = (*LENGTHS, "nsir", "orlog")
 
 
 def run_method(method, scorer, output, pool, queries, corpus, data, config):
+    """Keep the direct runner API used by existing evaluation scripts."""
+    inputs = MethodInput.for_candidates(queries, corpus.values(), pool)
+    return _run_method(method, scorer, output, inputs, data, config)
+
+
+def _run_method(method, scorer, output, inputs, data, config):
     output.mkdir(parents=True, exist_ok=True)
     freeze_json(output / "config.json", {**config, "method": method, "model_settings": scorer.info if scorer else {}})
     partial = output / "per_query"
     partial.mkdir(exist_ok=True)
-    doc_ids = list(corpus)
-    doc_indices = {doc: idx for idx, doc in enumerate(doc_ids)}
-    rankings, values, states = [], [], []
+    queries, pool = inputs.queries, inputs.candidates
+    corpus = {doc["id"]: doc for doc in inputs.corpus}
+    results = []
     fallbacks = 0
     for idx, row in enumerate(queries):
         qid = row["id"]
@@ -60,36 +62,35 @@ def run_method(method, scorer, output, pool, queries, corpus, data, config):
         order = list(range(len(base_docs))) if scorer is None or fallback else sorted(
             range(len(base_docs)), key=lambda i: -scores[i]
         )
-        rankings.append([doc_indices[base_docs[i]] for i in order])
-        values.append([scores[i] for i in order])
-        states.append(query_state(qid, len(order), fallback=fallback, elapsed_seconds=saved.get("elapsed_seconds"),
-                                  fallback_reason=str(saved["trace"]["fallback"]) if fallback else None))
+        results.append(QueryResult(
+            qid, [base_docs[i] for i in order], [scores[i] for i in order], fallback=fallback,
+            elapsed_seconds=saved.get("elapsed_seconds"),
+            diagnostics={"fallback_reason": str(saved["trace"]["fallback"]) if fallback else None},
+        ))
         if (idx + 1) % 25 == 0:
             logging.info("%s: %d/%d queries", method, idx + 1, len(queries))
-    ranks = np.asarray(rankings, dtype=np.int32)
-    export_ranking(output / "ranking.parquet", ranks, np.asarray(values, dtype=np.float32),
-                   doc_ids, [q["id"] for q in queries])
+    states = write_results(output / "ranking.parquet", results)
     report = finish_run(output, data, method, config["query_ids"], config["top_k"], states=states,
                         candidate_sha256=config["candidate_sha256"], variant=config["base_system"])
     atomic_json(output / "metrics.json", {"summary": report["summary"], "fallbacks": fallbacks,
                                           "candidate_recall": report["diagnostics"][0]["candidate_recall"], **config})
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default="experiment_zhquest_v3_extended.json")
+    parser.add_argument("--config", default=EXTENDED_CONFIG)
     parser.add_argument("--base-systems", nargs="+", required=True, help="Any systems in the Base configuration")
     parser.add_argument("--base-dir", action="append", type=Path, help="Repeat to search multiple Base result directories")
     parser.add_argument("--methods", nargs="+", choices=("base", *METHODS), default=list(LENGTHS))
-    parser.add_argument("--top-k", type=int, default=50)
+    parser.add_argument("--top-k", type=int, default=RERANK_DEPTH)
     parser.add_argument("--per-template", type=int)
     parser.add_argument("--batch-size", type=int, default=2)
-    parser.add_argument("--device", default="auto")
-    parser.add_argument("--parser-device", help="Optional separate device for the Qwen 32B FOL/query parser")
+    parser.add_argument("--device", type=device_name, default="auto")
+    parser.add_argument("--parser-device", type=device_name, help="Optional separate device for the Qwen 32B FOL/query parser")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--prepare-only", action="store_true", help="Freeze candidates without model inference")
     parser.add_argument("--output-dir", type=Path, default=Path("results/zhquest-3.4-rerank-v1"))
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.top_k < 10 or args.batch_size < 1 or (args.per_template is not None and args.per_template < 1):
         parser.error("Require top-k >= 10, batch-size >= 1 and positive per-template")
     config = load_config(args.config)
@@ -116,13 +117,14 @@ def main():
         settings = {"base_system": system, "top_k": args.top_k, "dataset_sha256": dataset["dataset_sha256"],
                     "source_ranking_sha256": file_sha(source), "candidate_sha256": digest(pool), "query_ids": ids}
         freeze_json(folder / "candidates.json", {"settings": settings, "candidates": pool})
-        outputs[system] = (folder, pool, settings)
+        inputs = MethodInput.for_candidates(queries, data.corpus, pool)
+        outputs[system] = (folder, inputs, settings)
         logging.info("%s: froze %d Top-%d candidate lists in %s", system, len(ids), args.top_k, folder)
     if args.prepare_only:
         return
-    score_cache = ROOT / ".cache" / "zhquest-rerank-generation" / parser_device.replace(":", "-")
-    score_cache.mkdir(parents=True, exist_ok=True)
+    score_cache = cache_dir("zhquest-rerank-generation", parser_device.replace(":", "-"))
     code = {name: file_sha(ROOT / name) for name in ("run_rerank.py", "rerank_models.py", "logic_rerankers.py")}
+    code["zhquest/methods"] = methods_hash()
     for method in dict.fromkeys(("base", *args.methods)):
         if method == "nsir":
             from logic_rerankers import NSIR
@@ -133,11 +135,13 @@ def main():
         else:
             scorer = None if method == "base" else PointwiseReranker(method, device, args.offline, args.batch_size)
         runtime = {"device": device, "batch_size": args.batch_size} if scorer is not None else {}
-        for folder, pool, settings in outputs.values():
-            run_method(method, scorer, folder / method, pool, queries, corpus, data,
+        for folder, inputs, settings in outputs.values():
+            _run_method(method, scorer, folder / method, inputs, data,
                        {**settings, "source_sha256": code, **runtime})
         del scorer
         gc.collect()
+        for target in {device, parser_device}:
+            empty_device_cache(target)
     for folder, _, settings in outputs.values():
         comparison = []
         for method in ("base", *METHODS):
@@ -149,6 +153,7 @@ def main():
                 raise ValueError(f"Candidate mismatch in completed metrics: {path}")
             comparison.extend({"method": method, **row} for row in metrics["summary"])
         write_csv(folder / "comparison.csv", comparison)
+    return ROOT / args.output_dir
 
 
 if __name__ == "__main__":

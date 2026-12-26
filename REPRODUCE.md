@@ -6,6 +6,23 @@ The collection has 21,514 documents and 3,212 queries. Only the 49,633 explicit 
 
 Use fresh 3.4 result directories and rebuild the Base document representations for the selected systems. The runners sort document and query IDs lexicographically. Each `sample.json` pins the dataset and corpus order fingerprints, seed, selected query IDs, templates, pair selection and annotation mode. Each template has its own deterministic random stream, so supported subsets match across methods.
 
+## Shared method API
+
+Use the [registry](zhquest/methods/registry.py) for a single method or the commands below for joint runs. From the repository root, this example runs BM25 and reranks a frozen Top-50 sample using an already downloaded model.
+
+```python
+from zhquest.methods import create_method
+
+with create_method("bm25", offline=True, device="cpu") as retriever:
+    base = retriever.run()
+
+with create_method("bge-reranker-v2-m3", backbone="bm25", base_dir=base,
+                   top_k=50, per_template=1, offline=True) as reranker:
+    output = reranker.run()
+```
+
+Use `create_method("setcomp-lsr", variant="recursive-lao", per_template=1)` for recursive LAO after building the full sparse document cache. The original Set-Comp entry also accepts `--variants alpha beta cpt-paper-q2 cpt-code-q2` or a subset. For a local LogiCoL export use `create_method("logicol", checkpoint="path/to/epoch-1", device="cpu")`. Call `.run()` on the returned method. Agent runs require an explicit mode. The execution hosts retain the same output layouts and input fingerprints. Save older outputs separately when a source fingerprint changes.
+
 ## Offline evaluation
 
 Run from the repository root with Python and PyArrow. No model weights, inference service, external checkouts or prior metric values are needed for new exports.

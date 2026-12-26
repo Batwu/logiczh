@@ -1,7 +1,6 @@
 """Run or replay ZhQuest agent retrieval, then score the saved common trajectory."""
 import argparse
 import csv
-import fcntl
 import json
 import multiprocessing
 import re
@@ -17,12 +16,15 @@ import agent_search_native as native_protocol
 from zhquest.data.dataset import load_dataset
 from zhquest.evaluation.evaluator import finish_run
 from zhquest.evaluation.metrics import metrics_for_ranking
-from zhquest.evaluation.rankings import RANKING_SCHEMA, write_table
-from run_experiment import ROOT, atomic_json, digest, file_sha, load_config, write_csv
+from zhquest.methods.config import AGENT_CONFIGS, ROOT, load_config, load_agent_config
+from zhquest.methods.cache import cache_dir, directory_lock, methods_hash
+from zhquest.methods.base import MethodInput, QueryResult, write_results
+from zhquest.io import atomic_json, digest, file_sha
+from zhquest.evaluation.reports import write_csv
 from zhquest.data.sampling import freeze_sample, select_pairs, select_queries
 from agent_retrieval import BM25, ZhQuestRetriever
 
-DEFAULT = ROOT / "experiment_zhquest_v3_agent_search.json"
+DEFAULT = AGENT_CONFIGS["abseeker"]
 VALID_SUBMISSIONS = {"completed", "empty_submission"}
 
 
@@ -258,7 +260,7 @@ def compare(folders, output):
 
 
 def evaluate(folder, manifest, data):
-    rows, ranks = [], []
+    outputs = []
     gold = data.labels.positive
     for qid in manifest["queries"]:
         record = json.loads((folder / "traces" / f"{digest(qid)}.json").read_text())
@@ -278,8 +280,9 @@ def evaluate(folder, manifest, data):
         for route, ranking in results.items():
             failed = submission_failed if route == "agent_ranking" else exploration_failed
             pool = deep if route == "rrf_backend" else visible
-            rows.append({"route": route, "query_id": qid, "status": "failed" if failed else "completed",
-                         "elapsed_seconds": record["seconds"], "fallback": False, "returned_count": len(ranking),
+            outputs.append(QueryResult(
+                qid, ranking, route=route, status="failed" if failed else "completed",
+                elapsed_seconds=record["seconds"], diagnostics={
                          "model_calls": record.get("model_calls"), "tool_calls": record.get("native_tool_calls"),
                          "pool_size": len(pool), "pool_recall": len(pool & gold[qid]) / len(gold[qid]),
                          "visible_pool": len(visible), "backend_pool": len(deep),
@@ -304,10 +307,8 @@ def evaluate(folder, manifest, data):
                          "peak_prompt_tokens": record.get("peak_prompt_tokens"),
                          "exploration_failed": int(exploration_failed),
                          "submission_failed": int(submission_failed),
-                         "failed": int(failed)})
-            ranks.extend({"route": route, "query_id": qid, "corpus_id": doc, "rank": rank}
-                         for rank, doc in enumerate(ranking, 1))
-    write_table(folder / "ranking.parquet", ranks, RANKING_SCHEMA)
+                         "failed": int(failed)}))
+    rows = write_results(folder / "ranking.parquet", outputs)
     report = finish_run(folder, data, manifest.get("agent", "abseeker"), manifest["queries"], 50,
                         states=rows, routes=protocol.ROUTES, pair_ids=manifest["pairs"],
                         mode=manifest.get("mode", "run"), variant=manifest.get("system"))
@@ -360,7 +361,7 @@ def init_worker(args, cfg, base, corpus, canonical, preview_path):
     native = native_protocol.NativeLoop(args.agent, args.upstream, args.reading,
                                         max_tokens=args.max_tokens, tool_count_max=args.tool_count_max)
     retriever = ZhQuestRetriever(corpus, canonical, args.system, base, args.device,
-                                 ROOT / ".cache/agent-search", offline=True)
+                                 cache_dir("agent-search"), offline=True)
     lookup = {row["id"]: row for row in corpus}
     _worker_state = (args, cfg, lookup, retriever, preview, native, runtime)
 
@@ -396,7 +397,7 @@ def parallel_records(queries, workers, initargs):
                     pending[pool.submit(run_worker_query, query)] = query["id"]
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["replay", "run", "evaluate", "compare"])
     parser.add_argument("--config", type=Path, default=DEFAULT)
@@ -422,7 +423,7 @@ def main():
     parser.add_argument("--summary-endpoint")
     parser.add_argument("--summary-model")
     parser.add_argument("--summary-revision")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.workers > 1 and (args.mode not in {"run", "replay"} or args.system != "bm25"):
         parser.error("--workers above 1 requires run or replay with --system bm25")
     if args.context_window is not None and args.mode != "run":
@@ -432,8 +433,8 @@ def main():
             parser.error("compare requires --runs and a separate --output")
         compare(args.runs, args.output)
         return
-    cfg = json.loads(args.config.read_text())
-    implementation = [file_sha(Path(__file__)), file_sha(Path(protocol.__file__)),
+    cfg = load_agent_config(args.agent, args.config)
+    implementation = [methods_hash(), file_sha(Path(__file__)), file_sha(Path(protocol.__file__)),
                       file_sha(Path(native_protocol.__file__)), file_sha(ROOT / "agent_retrieval.py"),
                       file_sha(ROOT / "agent_evaluation.py"), file_sha(ROOT / "zhquest/data/sampling.py")]
     native = None
@@ -449,18 +450,17 @@ def main():
             parser.error("summary run requires --summary-model, --summary-revision and --summary-endpoint")
     base = load_config(cfg["dataset_config"])
     data = load_dataset(base)
-    corpus, queries, dataset = data.corpus, data.queries, data.summary
+    inputs = MethodInput.from_dataset(data, args.agent)
+    corpus, queries, dataset = data.corpus, inputs.queries, data.summary
     pair_sha = dataset["manifest"]["files"]["contrast_pairs/test.parquet"]["sha256"]
-    args.output.mkdir(parents=True, exist_ok=True)
-    with (args.output / ".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with directory_lock(args.output):
         manifest_path = args.output / "manifest.json"
         if args.mode == "evaluate":
             manifest = json.loads(manifest_path.read_text())
             if manifest["dataset"] != dataset or manifest["pair_sha256"] != pair_sha:
                 raise ValueError("Evaluation dataset differs from the recorded manifest")
             evaluate(args.output, manifest, data)
-            return
+            return args.output
         if args.system not in cfg["systems"]:
             parser.error(f"unknown retriever: {args.system}")
         started = time.monotonic()
@@ -488,7 +488,7 @@ def main():
         if args.workers == 1:
             lookup = {row["id"]: row for row in corpus}
             retriever = ZhQuestRetriever(corpus, canonical, args.system, base, args.device,
-                                         ROOT / ".cache/agent-search", offline=True)
+                                         cache_dir("agent-search"), offline=True)
             retriever_info = retriever.info
         else:
             retriever_info = BM25.metadata(base["bm25"])
@@ -528,6 +528,7 @@ def main():
             "queries_per_hour": 3600 * len(todo) / elapsed if todo and elapsed else None,
         })
         evaluate(args.output, manifest, data)
+    return args.output
 
 
 if __name__ == "__main__":

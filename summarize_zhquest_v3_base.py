@@ -10,13 +10,13 @@ import numpy as np
 import pyarrow.parquet as pq
 
 from zhquest.data.dataset import load_dataset
-from run_experiment import (
-    DEFAULT_CONFIG, METRICS, ROOT, atomic_json, digest, evaluate,
-    load_config, write_csv,
-)
+from zhquest.io import atomic_json, digest
+from zhquest.methods.config import DEFAULT_CONFIG, EXTENDED_CONFIG, ROOT, load_config
+from zhquest.evaluation.grouping import evaluate
+from zhquest.evaluation.metrics import METRICS
+from zhquest.evaluation.reports import write_csv
 
 
-EXTENDED_CONFIG = "experiment_zhquest_v3_extended.json"
 OUTPUT = ROOT / "results/zhquest-3.4-base-unified-v1"
 IMPORTED_QWEN = "results/zhquest-3.4-qwen-cuda-4b-b2-8b-b1"
 DATASET_FIELDS = ("dataset_sha256", "corpus_count", "query_count", "qrel_count")

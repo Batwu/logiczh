@@ -2,11 +2,13 @@
 import json
 import logging
 import time
-from pathlib import Path
 
 import numpy as np
 
-from run_experiment import atomic_json, choose_device, digest, file_sha, resolve_model, top_indices
+from zhquest.io import atomic_json, digest
+from zhquest.methods.cache import M3_SHARD_SIZE, m3_signature
+from zhquest.methods.encoding import top_indices
+from zhquest.methods.resources import choose_device, load_m3, resolve_model
 
 
 def sparse_matrix(rows, vocabulary_size):
@@ -133,7 +135,6 @@ def m3_rank_many(documents, queries, systems, config, requested_device, offline,
                  *, runtime_batch_size=None, checkpoint=None, document_cache=None, stop_after_shards=None,
                  check_reference=False):
     import torch
-    from FlagEmbedding import BGEM3FlagModel
     from importlib.metadata import version
 
     system = systems[0]
@@ -149,7 +150,7 @@ def m3_rank_many(documents, queries, systems, config, requested_device, offline,
     batch_size = runtime_batch_size or spec["batch_size"]
     length = spec["max_length"]
     dtype = "float32" if device == "cpu" else "float16"
-    model = BGEM3FlagModel(path, devices=[device], use_fp16=dtype == "float16")
+    model = load_m3(path, device, dtype)
     options = dict(batch_size=batch_size, max_length=length, return_dense="dense" in modes,
                    return_sparse="sparse" in modes, return_colbert_vecs="colbert" in modes)
     details = {"model": lock, "max_length": length, "device": device, "batch_size": batch_size,
@@ -163,11 +164,9 @@ def m3_rank_many(documents, queries, systems, config, requested_device, offline,
                                      "benchmark_seconds": time.perf_counter() - started})}
     if checkpoint is None or document_cache is None:
         raise ValueError("BGE-M3 full-corpus scoring requires checkpoint and document-cache directories")
-    shard_size, document_block = 128, 32
+    shard_size, document_block = M3_SHARD_SIZE, 32
     shape = (len(queries), len(documents))
-    document_signature = digest({"documents": digest(documents), "details": details, "modes": sorted(modes),
-                                 "code": file_sha(Path(__file__)), "torch": torch.__version__,
-                                 "transformers": version("transformers"), "shard_size": shard_size})
+    document_signature = m3_signature(digest(documents), details, modes)
     signature = digest({"document_signature": document_signature, "queries": digest(queries),
                         "check_reference": check_reference})
     document_cache = document_cache / document_signature

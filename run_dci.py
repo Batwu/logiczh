@@ -19,10 +19,12 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from zhquest.evaluation.evaluator import finish_run
-from zhquest.evaluation.rankings import RANKING_SCHEMA, query_state, write_table
 
 from zhquest.data.dataset import load_dataset
-from run_experiment import ROOT, atomic_json, digest, file_sha, load_config
+from zhquest.methods.config import AGENT_CONFIGS, ROOT, load_config, load_agent_config
+from zhquest.methods.cache import cache_dir, methods_hash
+from zhquest.methods.base import MethodInput, QueryResult, write_results
+from zhquest.io import atomic_json, digest, file_sha
 from zhquest.data.sampling import freeze_sample, select_queries
 from dci_macos import MacOSRuntime, OFFICIAL_RUNNER, check_macos, run_native, verify_sandbox
 
@@ -190,29 +192,29 @@ def run_query(work, query, corpus_dir, image_id, config, native=None, api_base_u
 
 
 def score_run(output, records, data, queries, limit, corpus_dir=None):
-    states, ranked = [], []
+    results = []
     corpus_ids = {doc["id"] for doc in data.corpus}
     for record in records:
         qid = record["query_id"]
         ranking = parse_ranking(record["final_text"], corpus_ids, limit, corpus_dir)
         usage = record.get("agent_usage") or {}
-        states.append(query_state(
-            qid, len(ranking), status="completed" if record["status"] == "completed" else "failed",
-            execution_status=record["status"], elapsed_seconds=record["elapsed_seconds"], turns=record["turn_count"],
-            tool_calls=(record.get("tool_metrics") or {}).get("call_count"),
-            input_tokens=usage.get("input_tokens"), output_tokens=usage.get("output_tokens")))
-        ranked.extend({"query_id": qid, "corpus_id": doc, "rank": rank, "route": "default"}
-                      for rank, doc in enumerate(ranking, 1))
-    write_table(output / "ranking.parquet", ranked, RANKING_SCHEMA)
+        results.append(QueryResult(
+            qid, ranking, status="completed" if record["status"] == "completed" else "failed",
+            elapsed_seconds=record["elapsed_seconds"],
+            diagnostics={"execution_status": record["status"], "turns": record["turn_count"],
+                         "tool_calls": (record.get("tool_metrics") or {}).get("call_count"),
+                         "input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens")},
+        ))
+    states = write_results(output / "ranking.parquet", results)
     report = finish_run(output, data, "dci-agent-lite", [query["id"] for query in queries], limit, states=states)
     atomic_json(output / "metrics.json", {
         "summary": report["summary"][0], "status_counts": dict(Counter(row["status"] for row in records)),
     })
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=ROOT / "experiment_zhquest_v3_dci.json")
+    parser.add_argument("--config", type=Path, default=AGENT_CONFIGS["dci-agent-lite"])
     parser.add_argument("--backend", choices=("macos", "docker"),
                         default="macos" if sys.platform == "darwin" else "docker")
     parser.add_argument("--image", default="zhquest-dci:fixed")
@@ -221,25 +223,27 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--prepare-only", action="store_true")
     mode.add_argument("--verify-sandbox", action="store_true", help="Check native filesystem isolation for each selected query")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.per_template is not None and args.per_template < 1:
         parser.error("--per-template must be positive")
     if args.verify_sandbox and args.backend != "macos":
         parser.error("--verify-sandbox is for the macOS backend")
     if args.backend == "macos" and not args.prepare_only:
         check_macos()
-    config = json.loads(args.config.read_text())
-    if type(config["max_ranked_documents"]) is not int or not 1 <= config["max_ranked_documents"] <= 50:
-        parser.error("max_ranked_documents must be between 1 and 50")
+    try:
+        config = load_agent_config("dci-agent-lite", args.config)
+    except ValueError as exc:
+        parser.error(str(exc))
     api_base_url = openai_base_url()
     if api_base_url and config["provider"] != "openai":
         parser.error("OPENAI_BASE_URL requires the openai provider")
     base = load_config(config["dataset_config"])
     data = load_dataset(base)
     corpus = data.corpus
-    queries = select_queries(data.queries, data.metadata, args.per_template, base["seed"])
+    inputs = MethodInput.from_dataset(data, "dci-agent-lite")
+    queries = select_queries(inputs.queries, data.metadata, args.per_template, base["seed"])
     dataset_sha = data.summary["dataset_sha256"]
-    corpus_dir = export_corpus(ROOT / ".cache" / "dci" / "corpus", corpus, dataset_sha)
+    corpus_dir = export_corpus(cache_dir("dci") / "corpus", corpus, dataset_sha)
     suffix = f"-smoke-{args.per_template}-per-template" if args.per_template is not None else ""
     implementation = "-macos" if args.backend == "macos" else ""
     output = (args.output_dir or ROOT / "results" / f"zhquest-3.4-dci{implementation}-v1{suffix}").resolve()
@@ -248,7 +252,7 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         freeze_sample(output, data, queries, base["seed"], args.per_template)
         manifest = {
-            "ir_adapter_sha256": file_sha(Path(__file__).with_name("dci_ir.py")),
+            "methods_sha256": methods_hash(), "ir_adapter_sha256": file_sha(Path(__file__).with_name("dci_ir.py")),
             "settings": config, "dataset_sha256": dataset_sha, "sample_seed": base["seed"],
             "query_ids": [query["id"] for query in queries], "adapter_sha256": file_sha(Path(__file__)),
         }
@@ -259,7 +263,7 @@ def main():
         save_manifest(output / "config.json", manifest)
         print(f"Prepared {len(corpus)} files and {len(queries)} selected queries in {output}", flush=True)
         if args.prepare_only:
-            return
+            return output
         protected = [ROOT / base["data_dir"] / name / "test.parquet"
                      for name in ("qrels", "queries", "contrast_pairs")]
         if args.verify_sandbox:
@@ -275,7 +279,7 @@ def main():
                     doc = corpus_dir / f"{corpus[index % len(corpus)]['id']}.txt"
                     verify_sandbox(scratch, corpus_dir, doc, protected, verification_runtime)
             print(f"Verified macOS sandbox for {len(queries)} queries", flush=True)
-            return
+            return output
         require_api_key()
         native, image_id = None, None
         if args.backend == "macos":
@@ -299,6 +303,7 @@ def main():
         print(f"DCI query statuses: {dict(counts)}", flush=True)
         if counts["agent_error"] or counts["launcher_error"]:
             raise SystemExit("DCI did not complete all launches; see the per-query logs")
+    return output
 
 
 if __name__ == "__main__":

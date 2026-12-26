@@ -1,36 +1,33 @@
 #!/usr/bin/env python3
-"""Three frozen, text-only retrieval baselines; resumable encoding and exact search."""
+"""Frozen text-only retrieval baselines; resumable encoding and exact search."""
 from __future__ import annotations
 
 import argparse
 import importlib.metadata
 import json
 import logging
-import os
 import platform
-import re
 import sys
 import time
 from collections import Counter
-from datetime import datetime, timezone
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
-DEFAULT_CONFIG = "experiment_zhquest_v3.json"
-# Keep all caches inside this project; never modify the source project's environment.
-os.environ.setdefault("HF_HOME", str(ROOT / ".cache/huggingface"))
-os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
-os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-os.environ.setdefault("OMP_NUM_THREADS", "6")
-os.environ.setdefault("OPENBLAS_NUM_THREADS", "6")
+from zhquest.methods.config import DEFAULT_CONFIG, ROOT, configure_environment, device_name, load_config
+from zhquest.methods.cache import cache_dir, dense_signature, methods_hash
+from zhquest.methods.resources import choose_device, empty_device_cache, load_dense, precision, resolve_model
+from zhquest.methods.base import MethodInput, export_ranking
+
+configure_environment()
 
 import numpy as np
-import pyarrow as pa
 import pyarrow.parquet as pq
+from zhquest.methods.encoding import (
+    encode_texts, exact_dense_search, model_max_length, pool_embeddings, tokenize, tokenize_texts, top_indices,
+)
 
 from zhquest.data.dataset import load_dataset
 from zhquest.data.sampling import freeze_sample, select_queries
-from zhquest.io import atomic_json, digest, file_sha
+from zhquest.io import atomic_json, digest, file_sha, now
 
 from zhquest.evaluation.evaluator import finish_run
 from zhquest.evaluation.grouping import evaluate
@@ -41,23 +38,6 @@ from zhquest.evaluation.reports import write_csv
 LOG = logging.getLogger("experiment")
 
 
-
-def now():
-    return datetime.now(timezone.utc).isoformat()
-
-
-def top_indices(scores, k):
-    """Scores descending, then corpus index ascending; corpus is sorted by QID."""
-    scores = np.asarray(scores)
-    if not np.isfinite(scores).all():
-        raise ValueError("Non-finite retrieval score")
-    return np.lexsort((np.arange(len(scores)), -scores))[:k]
-
-
-def tokenize(text, tokenizer, hmm):
-    return [t for t in tokenizer.cut(text, HMM=hmm) if re.search(r"[^\W_]", t)]
-
-
 def bm25_rank(documents, query_texts, config, output):
     # Only text enters this function; labels/AST/Wikidata never enter the index.
     import jieba
@@ -65,7 +45,7 @@ def bm25_rank(documents, query_texts, config, output):
 
     started = time.perf_counter()
     tokenizer = jieba.Tokenizer()
-    tokenizer.tmp_dir = str(ROOT / ".cache")
+    tokenizer.tmp_dir = str(cache_dir())
     tokenizer.initialize()
     vocab, row_index, col_index, tf_values, lengths = {}, [], [], [], []
     for i, text in enumerate(documents):
@@ -116,197 +96,21 @@ def bm25_rank(documents, query_texts, config, output):
     return ranks, scores, details
 
 
-def resolve_model(system, spec, offline=False):
-    from huggingface_hub import HfApi, snapshot_download
-
-    system = spec.get("lock_key", system)
-    lock_path = ROOT / "models.lock.json"
-    lock = json.loads(lock_path.read_text()) if lock_path.is_file() else {}
-    if system not in lock:
-        if offline:
-            raise RuntimeError(f"No frozen revision for {system}; run download first")
-        revision = HfApi().model_info(spec["model_id"], timeout=30).sha
-        lock[system] = {"model_id": spec["model_id"], "revision": revision, "resolved_at_utc": now()}
-        atomic_json(lock_path, lock)
-    entry = lock[system]
-    if entry["model_id"] != spec["model_id"] or not re.fullmatch(r"[0-9a-f]{40}", entry["revision"]):
-        raise ValueError("Invalid model revision lock")
-    path = snapshot_download(
-        spec["model_id"], revision=entry["revision"], local_files_only=offline,
-        allow_patterns=["*.json", "*.safetensors", "tokenizer*", "vocab.txt", "merges.txt", "*.model",
-                        *spec.get("extra_files", [])],
-        max_workers=2,
-    )
-    return path, entry
-
-
-def choose_device(requested):
-    import torch
-    if requested == "auto":
-        if torch.backends.mps.is_available():
-            return "mps"
-        if torch.cuda.is_available():
-            return "cuda"
-    if requested in ("auto", "npu"):
-        if hasattr(torch, "npu") and torch.npu.is_available():
-            return "npu"
-        if requested == "npu":
-            raise RuntimeError("NPU requested but unavailable. Check torch_npu and Ascend device access.")
-        return "cpu"
-    if requested == "mps" and not torch.backends.mps.is_available():
-        raise RuntimeError("MPS requested but not available in this process")
-    return requested
-
-
-def pool_embeddings(hidden, attention_mask, pooling):
-    import torch
-    if pooling == "cls":
-        return hidden[:, 0]
-    if pooling == "mean":
-        mask = attention_mask.bool().unsqueeze(-1)
-        return hidden.float().masked_fill(~mask, 0).sum(dim=1) / mask.sum(dim=1).clamp_min(1)
-    # Correct for both left and right padding, including mixed sequence lengths.
-    positions = torch.arange(attention_mask.shape[1], device=hidden.device).expand_as(attention_mask)
-    last = positions.masked_fill(attention_mask == 0, -1).max(dim=1).values
-    return hidden[torch.arange(hidden.shape[0], device=hidden.device), last]
-
-
-def model_max_length(config, spec):
-    return spec.get("max_length", config["max_length"])
-
-
-def tokenize_texts(texts, tokenizer, max_length):
-    # Obtain exact pre-truncation lengths, preserving full query syntax in this corpus.
-    all_ids, lengths = [], []
-    for start in range(0, len(texts), 256):
-        batch_texts = texts[start:start + 256]
-        # The fast tokenizer's backend may add specials (Qwen EOS) that its Python
-        # build_inputs_with_special_tokens method does not add. Use the canonical
-        # tokenizer entry point for both length accounting and actual model input.
-        full = tokenizer(batch_texts, add_special_tokens=True, truncation=False)["input_ids"]
-        lengths.extend(map(len, full))
-        if any(len(ids) > max_length for ids in full):
-            encoded = tokenizer(batch_texts, add_special_tokens=True, truncation=True, max_length=max_length)["input_ids"]
-        else:
-            encoded = full
-        all_ids.extend(encoded)
-    return all_ids, {
-        "count": len(texts), "truncated_count": sum(x > max_length for x in lengths),
-        "truncated_fraction": sum(x > max_length for x in lengths) / max(1, len(lengths)),
-        "original_token_length_median": float(np.median(lengths)),
-        "original_token_length_p95": float(np.percentile(lengths, 95)),
-        "original_token_length_max": max(lengths, default=0),
-        "kept_token_count": sum(map(len, all_ids)),
-    }
-
-
-def encode_texts(texts, tokenizer, model, spec, config, device, folder, kind, signature, benchmark_size=0):
-    import torch
-    import torch.nn.functional as F
-
-    started = time.perf_counter()
-    ids, stats = tokenize_texts(texts, tokenizer, model_max_length(config, spec))
-    tokenization_seconds = time.perf_counter() - started
-    dimension = spec["dimension"]
-    batch_size = spec["batch_size"]
-    stats["initial_batch_size"] = batch_size
-    # Sorting by length reduces padding; stable global order also supports resuming.
-    order = sorted(range(len(ids)), key=lambda i: (len(ids[i]), i))
-    path = folder / f"{kind}.npy"
-    state_path = folder / f"{kind}.state.json"
-    state = json.loads(state_path.read_text()) if state_path.is_file() else {}
-    if state and state.get("signature") != signature:
-        raise ValueError(f"Encoding cache signature mismatch: {state_path}; use a new output directory")
-    if benchmark_size:
-        # Evenly sample the length-sorted distribution, rather than just the shortest docs.
-        order = [order[i] for i in np.linspace(0, len(order) - 1, min(benchmark_size, len(order)), dtype=int)]
-        vectors = np.empty((len(texts), dimension), dtype=np.float32)
-        completed, previous_seconds = 0, 0
-    else:
-        if state and not path.is_file():
-            raise ValueError("Encoding state exists without vector file")
-        if not state:
-            vectors = np.lib.format.open_memmap(path, mode="w+", dtype=np.float32, shape=(len(texts), dimension))
-            state = {"signature": signature, "completed": 0, "encoding_seconds": 0.0}
-            atomic_json(state_path, state)
-        else:
-            vectors = np.lib.format.open_memmap(path, mode="r+")
-            if vectors.shape != (len(texts), dimension):
-                raise ValueError("Encoding vector shape mismatch")
-        completed = state["completed"]
-        previous_seconds = state.get("encoding_seconds", 0.0)
-    done_start = completed
-    encode_started = time.perf_counter()
-    last_log = encode_started
-    LOG.info("%s encoding: resume at %s/%s, batch=%s, device=%s", kind, completed, len(order), batch_size, device)
-    while completed < len(order):
-        indices = order[completed:completed + batch_size]
-        batch = tokenizer.pad({"input_ids": [ids[i] for i in indices]}, padding=True, return_tensors="pt")
-        batch = {k: v.to(device) for k, v in batch.items()}
-        try:
-            with torch.inference_mode():
-                result = model(**batch, return_dict=True).last_hidden_state
-                pooled = pool_embeddings(result, batch["attention_mask"], spec["pooling"])
-                encoded = F.normalize(pooled.float(), p=2, dim=1).cpu().numpy()
-            norms = np.linalg.norm(encoded, axis=1)
-            if not np.isfinite(encoded).all() or not np.allclose(norms, 1.0, atol=1e-4):
-                raise ValueError("Invalid or non-unit embeddings")
-        except RuntimeError as exc:
-            if "out of memory" not in str(exc).lower() or batch_size == 1:
-                raise
-            batch_size = max(1, batch_size // 2)
-            if device == "mps":
-                torch.mps.empty_cache()
-            elif device == "npu":
-                torch.npu.empty_cache()
-            LOG.warning("Memory pressure: reducing encoding batch size to %s", batch_size)
-            continue
-        vectors[indices] = encoded
-        completed += len(indices)
-        del result, pooled, batch, encoded
-        if not benchmark_size:
-            vectors.flush()
-            state.update(completed=completed, encoding_seconds=previous_seconds + time.perf_counter() - encode_started)
-            atomic_json(state_path, state)
-        current = time.perf_counter()
-        if current - last_log > 20 or completed == len(order):
-            rate = (completed - done_start) / max(current - encode_started, 1e-6)
-            LOG.info("%s %s/%s (%.2f docs/s, ETA %.1f min)", kind, completed, len(order), rate, (len(order) - completed) / max(rate, 1e-9) / 60)
-            last_log = current
-    stats.update(tokenization_seconds=tokenization_seconds, encoding_seconds=previous_seconds + time.perf_counter() - encode_started, final_batch_size=batch_size)
-    if benchmark_size:
-        stats.update(benchmark_documents=len(order), benchmark_seconds=time.perf_counter() - encode_started)
-    else:
-        atomic_json(folder / f"{kind}.encoding.json", stats)
-    return vectors, stats
-
-
 def dense_rank(documents, query_texts, system, config, output, device_arg, offline=False, benchmark_size=0,
                *, runtime_batch_size=None):
     import torch
-    from transformers import AutoModel, AutoTokenizer
 
     spec = config["models"][system]
     model_path, lock = resolve_model(system, spec, offline=offline)
     device = choose_device(device_arg)
     # Both models use the same numerical precision on the selected accelerator.
-    dtype = torch.float32 if device == "cpu" else torch.float16
+    dtype = precision(device)
     torch.manual_seed(config["seed"])
     torch.set_num_threads(config["torch_threads"])
-    tokenizer = AutoTokenizer.from_pretrained(
-        model_path, local_files_only=True, trust_remote_code=spec.get("trust_remote_code", False),
-        padding_side="left" if spec["pooling"] == "last_token" else "right",
-    )
-    attention = "eager" if device == "npu" else "sdpa"
-    model = AutoModel.from_pretrained(
-        model_path, local_files_only=True, torch_dtype=dtype,
-        trust_remote_code=spec.get("trust_remote_code", False),
-        **({} if spec.get("trust_remote_code") else {"attn_implementation": attention}),
-    ).to(device).eval()
-    model.config.use_cache = False
+    tokenizer, model = load_dense(model_path, spec, device, dtype)
     folder = output / system / "embeddings"
     folder.mkdir(parents=True, exist_ok=True)
-    signature = digest({"config": config, "revision": lock["revision"], "device": device, "dtype": str(dtype), "documents": digest(documents), "queries": digest(query_texts)})
+    signature = dense_signature(config, lock["revision"], device, dtype, digest(documents), digest(query_texts))
     # Batch boundaries can change without changing the length-sorted resume order.
     encoding_spec = spec if runtime_batch_size is None else {**spec, "batch_size": runtime_batch_size}
     if benchmark_size:
@@ -321,43 +125,13 @@ def dense_rank(documents, query_texts, system, config, output, device_arg, offli
     details = {"model": lock, "device": device, "dtype": str(dtype), "pooling": spec["pooling"], "dimension": spec["dimension"],
                "query_prefix": spec["query_prefix"], "max_length": model_max_length(config, spec), "document_encoding": doc_stats,
                "query_encoding": query_stats, "search_seconds": time.perf_counter() - started, "search": "exact normalized float32 dot product; no ANN"}
-    if device == "npu":
-        details.update(device_name=torch.npu.get_device_name(), device_index=torch.npu.current_device(),
+    if device.startswith("npu"):
+        index = int(device.split(":")[1]) if ":" in device else torch.npu.current_device()
+        details.update(device_name=torch.npu.get_device_name(index), device_index=index,
                        attention=model.config._attn_implementation)
     del model
-    if device == "mps":
-        torch.mps.empty_cache()
-    elif device == "npu":
-        torch.npu.empty_cache()
+    empty_device_cache(device)
     return ranks, values, details
-
-
-def exact_dense_search(documents, queries, top_k, block_size=64):
-    k = min(top_k, len(documents))
-    ranks = np.empty((len(queries), k), dtype=np.int32)
-    scores = np.empty(ranks.shape, dtype=np.float32)
-    for start in range(0, len(queries), block_size):
-        matrix = np.asarray(queries[start:start + block_size], dtype=np.float32) @ documents.T
-        for j, row in enumerate(matrix):
-            indices = top_indices(row, k)
-            ranks[start + j] = indices
-            scores[start + j] = row[indices]
-    return ranks, scores
-
-
-def export_ranking(path, ranks, scores, doc_ids, query_ids):
-    temp = path.with_name(path.name + ".partial")
-    with pq.ParquetWriter(temp, RANKING_SCHEMA, compression="zstd") as writer:
-        for start in range(0, len(query_ids), 32):
-            n = min(32, len(query_ids) - start)
-            k = ranks.shape[1]
-            table = pa.Table.from_arrays([
-                pa.array(np.repeat(query_ids[start:start + n], k)), pa.array(np.asarray(doc_ids)[ranks[start:start + n].ravel()]),
-                pa.array(np.tile(np.arange(1, k + 1, dtype=np.int32), n)), pa.array(scores[start:start + n].ravel()),
-                pa.array(["default"] * (n * k)),
-            ], schema=RANKING_SCHEMA)
-            writer.write_table(table)
-    temp.replace(path)
 
 
 def write_comparison(output, config):
@@ -398,21 +172,11 @@ def environment():
     return result
 
 
-def load_config(path):
-    config = json.loads((ROOT / path).read_text())
-    parent = config.pop("extends", None)
-    if parent is None:
-        return config
-    base = load_config(parent)
-    return {**base, **config, "systems": base["systems"] + config["systems"],
-            "models": {**base["models"], **config["models"]}}
-
-
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=DEFAULT_CONFIG)
     parser.add_argument("--systems", nargs="+", help="Run only these systems from the selected configuration")
-    parser.add_argument("--device", choices=["auto", "cpu", "mps", "cuda", "npu"], default="auto")
+    parser.add_argument("--device", type=device_name, default="auto")
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--download-only", action="store_true")
     parser.add_argument("--offline", action="store_true")
@@ -421,7 +185,7 @@ def main():
     parser.add_argument("--m3-max-new-shards", type=int, help="Pause after this many newly scored document shards")
     parser.add_argument("--runtime-batch-size", type=int,
                         help="Override the initial dense encoding batch size without changing the config or checkpoint signature")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     dense_options = {}
     if args.runtime_batch_size is not None:
         if args.runtime_batch_size < 1:
@@ -429,6 +193,8 @@ def main():
         dense_options["runtime_batch_size"] = args.runtime_batch_size
     config = load_config(args.config)
     systems = args.systems or config["systems"]
+    if len(systems) != len(set(systems)):
+        parser.error("Duplicate systems")
     unknown = set(systems) - set(config["systems"])
     if unknown:
         parser.error(f"Systems absent from {args.config}: {', '.join(sorted(unknown))}")
@@ -442,8 +208,10 @@ def main():
     output = (full_output / f"m3-smoke-{args.m3_smoke_per_template}-per-template"
               if args.m3_smoke_per_template else full_output)
     output.mkdir(parents=True, exist_ok=True)
-    (ROOT / ".cache").mkdir(exist_ok=True)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=[logging.StreamHandler(), logging.FileHandler(output / "experiment.log")])
+    cache_dir()
+    if not logging.getLogger().handlers:
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+                            handlers=[logging.StreamHandler(), logging.FileHandler(output / "experiment.log")])
     signature_path = output / "config.json"
     if signature_path.exists() and json.loads(signature_path.read_text()) != config:
         raise ValueError("Output directory belongs to a different configuration")
@@ -465,12 +233,14 @@ def main():
     atomic_json(output / "environment.json", environment())
     if args.prepare_only:
         return
+    inputs = MethodInput.from_dataset(data, systems[0], queries=queries)
+    corpus, queries = inputs.corpus, inputs.queries
     doc_ids = [r["id"] for r in corpus]
     query_ids = [r["id"] for r in queries]
     # These are the only payloads passed to retrieval code.
     documents = [r["title"] + "\n" + r["text"] for r in corpus]
     query_texts = [r["text"] for r in queries]
-    source_hash = digest([file_sha(Path(__file__)), file_sha(ROOT / "zhquest/data/sampling.py")])
+    source_hash = digest([methods_hash(), file_sha(Path(__file__)), file_sha(ROOT / "zhquest/data/sampling.py")])
     m3_hash = digest([source_hash, file_sha(ROOT / "m3_retrieval.py")]) if m3_systems else None
     m3_results = None
     for system in systems:
@@ -536,6 +306,7 @@ def main():
         write_comparison(output, config)
         LOG.info("Completed %s: %s", system, next(r for r in summary if r["group"] == "overall"))
     write_comparison(output, config)
+    return output
 
 
 if __name__ == "__main__":

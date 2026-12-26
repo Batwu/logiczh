@@ -11,15 +11,22 @@ import pyarrow.parquet as pq
 from scipy import sparse
 
 from zhquest.data.dataset import load_dataset
-import run_experiment as base
+from zhquest.methods.base import MethodInput, export_ranking
+from zhquest.io import atomic_json, file_sha
+from zhquest.methods.config import EXTENDED_CONFIG, ROOT, load_config
+from zhquest.methods.resources import choose_device, resolve_model, load_m3
+from zhquest.methods.encoding import top_indices
+from zhquest.evaluation.evaluator import finish_run
+from zhquest.methods.vectors import read_documents
+from zhquest.methods.registry import SETCOMP, get_method
 from m3_retrieval import sparse_matrix
-from zhquest.data.annotations import set_trees
+from zhquest.data.annotations import set_trees, terms
 from zhquest.data.sampling import freeze_sample, select_queries
 from summarize_zhquest_v3_base import checked_ranks
 
 
-OUTPUT = base.ROOT / 'results/zhquest-3.4-setcomp-lsr-v3'
-SYSTEM = 'bge-m3-sparse'
+OUTPUT = ROOT / 'results/zhquest-3.4-setcomp-lsr-v3'
+SYSTEM = get_method('setcomp-lsr').backbones[0]
 TEMPLATE_SHAPES = {
     'Q2': ('AND', 'ATOM', 'ATOM'),
     'Q3': ('OR', 'ATOM', 'ATOM'),
@@ -50,32 +57,6 @@ def supported_queries(queries, metadata, trees):
             raise ValueError(f'{qid}: {template} expected tree shape {expected}, got {actual}')
         selected.append(query)
     return selected
-
-
-def read_documents(source, details, corpus, query_count, vocabulary_size):
-    import torch
-
-    keys = ('model', 'max_length', 'device', 'batch_size', 'search', 'dtype', 'FlagEmbedding')
-    signature = base.digest({'documents': base.digest([row['title'] + '\n' + row['text'] for row in corpus]),
-        'details': {key: details[key] for key in keys}, 'modes': details['joint_modes'],
-        'code': base.file_sha(base.ROOT / 'm3_retrieval.py'), 'torch': torch.__version__,
-        'transformers': version('transformers'), 'shard_size': 128})
-    if (details['mode'] != 'sparse' or details['document_cache_signature'] != signature
-            or details['document_count'] != len(corpus) or details['query_count'] != query_count):
-        raise ValueError('Incompatible BGE-M3 Sparse document cache')
-    folder = source / 'm3-document-vectors' / signature
-    shards = []
-    for start in range(0, len(corpus), 128):
-        with np.load(folder / f'{start:06d}.npz', allow_pickle=False) as values:
-            rows = min(128, len(corpus) - start)
-            shape = (rows, vocabulary_size)
-            matrix = sparse.csr_matrix((values['sparse_values'], values['sparse_indices'],
-                                        values['sparse_offsets']), shape=shape, dtype=np.float32)
-            matrix.check_format(full_check=True)
-            if not np.isfinite(matrix.data).all() or (matrix.data < 0).any():
-                raise ValueError(f'Invalid sparse document weights at offset {start}')
-            shards.append(matrix)
-    return sparse.vstack(shards, format='csr'), signature
 
 
 def compose(tree, vectors, variant):
@@ -118,7 +99,7 @@ def rank_and_export(output, name, scored, corpus_ids, data, k, smoke, audit):
     for query, values, expected in scored:
         if smoke:
             np.testing.assert_allclose(values, expected, rtol=3e-5, atol=3e-6)
-        order = base.top_indices(values, k)
+        order = top_indices(values, k)
         if smoke:
             np.testing.assert_array_equal(order, np.argsort(-values, kind='stable')[:k])
         ranks.append(order)
@@ -131,43 +112,44 @@ def rank_and_export(output, name, scored, corpus_ids, data, k, smoke, audit):
     ranks, scores = np.stack(ranks), np.stack(scores).astype(np.float32)
     ids = [row['id'] for row in queries]
     path = folder / 'ranking.parquet'
-    base.export_ranking(path, ranks, scores, corpus_ids, ids)
+    export_ranking(path, ranks, scores, corpus_ids, ids)
     np.testing.assert_array_equal(checked_ranks(path, ids, corpus_ids, k), ranks)
     np.testing.assert_array_equal(pq.read_table(path, columns=['score'])['score'].to_numpy(), scores.ravel())
-    report = base.finish_run(folder, data, 'setcomp-lsr', ids, k, variant=name,
+    report = finish_run(folder, data, 'setcomp-lsr', ids, k, variant=name,
                              elapsed_seconds=time.perf_counter() - started)
     templates, summary = report['templates'], report['summary']
-    base.atomic_json(folder / 'metrics.json', {**audit, 'variant': name, 'query_count': len(queries), 'templates': templates,
+    atomic_json(folder / 'metrics.json', {**audit, 'variant': name, 'query_count': len(queries), 'templates': templates,
         'reference_queries_checked': len(queries) if smoke else 0, 'ranking_rows_verified': ranks.size, 'summary': summary})
     LOG.info('%s: verified %d ranked rows', name, ranks.size)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--per-template', type=int,
                         help=f'Sample this many queries per template ({", ".join(TEMPLATE_SHAPES)}) on the full corpus')
-    args = parser.parse_args()
+    parser.add_argument('--variants', nargs='+', choices=SETCOMP[:-1], default=SETCOMP[:-1])
+    args = parser.parse_args(argv)
     if args.per_template is not None and args.per_template < 1:
         parser.error('--per-template must be positive')
-    from FlagEmbedding import BGEM3FlagModel
 
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
-    config = base.load_config('experiment_zhquest_v3_extended.json')
+    config = load_config(EXTENDED_CONFIG)
     data = load_dataset(config, annotated=True)
-    corpus, queries, metadata, dataset = data.corpus, data.queries, data.metadata, data.summary
-    trees = set_trees(queries, data.annotations)
+    inputs = MethodInput.from_dataset(data, "setcomp-lsr")
+    corpus, queries, metadata, dataset = inputs.corpus, inputs.queries, data.metadata, data.summary
+    trees = set_trees(queries, inputs.annotations)
     selected = select_queries(supported_queries(queries, metadata, trees), metadata, args.per_template, config['seed'])
     output = OUTPUT / (f'smoke-{args.per_template}-per-template' if args.per_template else 'full')
     freeze_sample(output, data, selected, config['seed'], args.per_template)
-    source = base.ROOT / config['output_dir']
+    source = ROOT / config['output_dir']
     stored = json.loads((source / 'dataset.json').read_text())
     details = json.loads((source / SYSTEM / 'metrics.json').read_text())['details']
-    path, lock = base.resolve_model(SYSTEM, config['models'][SYSTEM], offline=True)
+    path, lock = resolve_model(SYSTEM, config['models'][SYSTEM], offline=True)
     if (stored != dataset
             or details['model'] != lock or details['FlagEmbedding'] != version('FlagEmbedding')):
         raise ValueError('Incompatible Base dataset or model')
-    device = base.choose_device(details['device'])
-    model = BGEM3FlagModel(path, devices=[device], use_fp16=details['dtype'] == 'float16')
+    device = choose_device(details['device'])
+    model = load_m3(path, device, details['dtype'])
     vocab = len(model.tokenizer)
     docs, signature = read_documents(source, details, corpus, len(queries), vocab)
     texts = sorted({text for row in selected for text in terms(trees[row['id']])})
@@ -176,10 +158,10 @@ def main():
     rows = sparse_matrix(encoded['lexical_weights'], vocab)
     vectors = dict(zip(texts, (rows[i] for i in range(rows.shape[0])), strict=True))
     selected_trees = {row['id']: trees[row['id']] for row in selected}
-    base.atomic_json(output / 'query_inputs.json', {'atom_text': 'text', 'queries': selected_trees})
+    atomic_json(output / 'query_inputs.json', {'atom_text': 'text', 'queries': selected_trees})
     audit = {'source_base': SYSTEM, 'device': device, 'model': lock, 'dataset_sha256': dataset['dataset_sha256'],
              'document_cache_signature': signature,
-             'atom_text': 'text', 'query_inputs_sha256': base.file_sha(output / 'query_inputs.json'),
+             'atom_text': 'text', 'query_inputs_sha256': file_sha(output / 'query_inputs.json'),
              'reused_document_vectors': docs.shape[0], 'unique_atom_texts': len(texts), 'top_k': config['top_k']}
     union_and_difference = [q for q in selected if trees[q['id']]['op'] in ('OR', 'DIFF')]
     intersections = [q for q in selected if trees[q['id']]['op'] == 'AND']
@@ -187,6 +169,8 @@ def main():
     doc_ids = [row['id'] for row in corpus]
     docs_transposed = docs.T.tocsr()
     for name in ('alpha', 'beta'):
+        if name not in args.variants:
+            continue
         freeze_sample(output / name, data, union_and_difference, config['seed'], args.per_template)
         root_vectors = sparse.vstack([compose(trees[q['id']], vectors, name) for q in union_and_difference])
 
@@ -205,6 +189,8 @@ def main():
         rank_and_export(output, name, scored(), doc_ids, data, config['top_k'], smoke, audit)
     sqrt_docs = docs.sqrt().tocsc()
     for name, code_variant in (('cpt-paper-q2', False), ('cpt-code-q2', True)):
+        if name not in args.variants:
+            continue
         freeze_sample(output / name, data, intersections, config['seed'], args.per_template)
 
         def scored_cpt():
@@ -216,10 +202,7 @@ def main():
                 yield query, values, expected
 
         rank_and_export(output, name, scored_cpt(), doc_ids, data, config['top_k'], smoke, audit)
-
-
-def terms(tree):
-    return [tree['text']] if tree['op'] == 'ATOM' else terms(tree['left']) + terms(tree['right'])
+    return output
 
 
 def explicit_cpt(left, right, square_root_docs, code_variant):

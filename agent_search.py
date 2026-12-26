@@ -4,11 +4,12 @@ import re
 from urllib.parse import urlsplit
 
 from agent_evaluation import paired_mrr
+from zhquest.methods.registry import get_method
 
 AGENTS = {
     "abseeker": ("PolarSeeker/ABSeeker-4B-RL", "configs/abseeker_chat_template.jinja"),
 }
-ROUTES = ("rrf_visible", "rrf_backend", "agent_ranking")
+ROUTES = get_method("abseeker").routes
 TASK = (
     "在固定中文语料库中检索满足完整查询条件的文档。"
     "根据需要用中文子查询搜索并阅读证据。最终按相关程度提交最多50个已见文档ID。"

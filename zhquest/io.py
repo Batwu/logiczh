@@ -1,4 +1,5 @@
 """Stable experiment fingerprints and atomic JSON writes."""
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -34,3 +35,7 @@ def freeze_json(path, content):
             raise ValueError(f"Settings or inputs changed: {path}. Choose a new output directory.")
         return
     atomic_json(path, content)
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()

@@ -1,6 +1,6 @@
 # ZhQuest v3 实验架构设计
 
-适用分支为 `codex/zhquest-v3-unified`。数据层已接入 [ZhQuest 3.4 四表发布版](DATASET_SCHEMA.md)。22 项方法沿用各自的执行入口，统一通过 [评测层](zhquest/evaluation/evaluator.py) 保存状态、校验排名并生成报告。运行命令见[复现指南](REPRODUCE.md)。
+适用分支为 `codex/zhquest-v3-unified`。数据层已接入 [ZhQuest 3.4 四表发布版](DATASET_SCHEMA.md)。22 项方法已接入[模型方法层](zhquest/methods/)，支持公共 Python 接口和原命令行入口，统一通过 [评测层](zhquest/evaluation/evaluator.py) 保存状态、校验排名并生成报告。运行命令见[复现指南](REPRODUCE.md)。
 
 **22 项都可共用数据、运行记录、排名格式和评测。** 方法层按执行方式分为全库检索、逻辑组合、智能体检索和候选重排。论文分类继续沿用[方法目录](README.md)。例如 LogiCoL 在论文中属于组合逻辑表示，导出后的检索过程可以直接复用密集检索流程。
 
@@ -35,11 +35,10 @@ flowchart TB
 
 ### 目录与迁移边界
 
-已实现 `contracts.py`、`io.py`、`data/` 和 `evaluation/`。下图中的 `cli.py` 和 `methods/` 为后续目标，当前保留各实验的命令行入口。
+模型方法层第一阶段已完成。下图列出已实现的公共模块。各算法和实验入口仍位于仓库根目录，后续再按执行方式迁移和整合命令行。
 
 ```text
 zhquest/
-  cli.py                 # 解析配置，执行准备、运行、评测、对比
   contracts.py           # 各层共享的数据类型与结果格式版本
   io.py                  # 指纹和 JSON 写入
   data/
@@ -49,11 +48,14 @@ zhquest/
     annotations.py       # 原始 AST、原子 ID 和题面一致性校验
     candidates.py        # 从已有排名冻结候选集
   methods/
-    registry.py          # 22 个方法标识、支持的输入与执行器
-    retrieval/           # BM25、通用密集编码、BGE-M3、LogiCoL 权重加载
-    composition/         # 原子题面读取、ITLR、BoolDecomposed、Set-Comp LSR
-    agents/              # DCI、ABSeeker、检索工具、轨迹与 RRF
-    rerank/              # 通用重排、NS-IR、OrLog
+    registry.py          # 22 个方法标识、执行方式、骨干、变体、路径和默认深度
+    config.py            # 单方法配置、现有 JSON 配置校验与环境默认值
+    runner.py            # 按需绑定原实验入口，统一 prepare、run、close
+    base.py              # MethodInput、QueryResult、矩阵与短榜写入
+    resources.py         # 权重解析、模型工厂、设备与精度
+    encoding.py          # 分词、池化、分批编码、精确搜索与同分顺序
+    cache.py             # 缓存目录、锁、签名、向量断点与生成缓存
+    vectors.py           # Base 文档向量和标注原子向量的读取、校验与复用
   evaluation/
     __main__.py          # 离线批量复算和跨运行汇总
     evaluator.py         # 在线导出后和离线评测共用入口
@@ -67,15 +69,15 @@ zhquest/
 logicol/                 # 保留独立训练、导出和训练数据依赖
 ```
 
-后续目标是让各层只使用公共类型交换数据。由调度入口调用三层，方法模块无需导入其他实验的命令行脚本。注册表按需加载依赖，离线复算指标时无需加载 PyTorch 模型、FlagEmbedding、DeepSpeed 或智能体服务。
+[注册表](zhquest/methods/registry.py)和公共接口只依赖 Python 标准库。读取目录时不初始化模型或设备。离线复算继续直接使用评测层，无需加载 PyTorch、FlagEmbedding、DeepSpeed 或智能体服务。
 
 ## 2. 22 项如何接入
 
-下表按执行方式分组。标识优先沿用现有配置，独立脚本缺少统一标识的项目给出统一名。模型大小、检索骨干、候选来源、分解方式和变体会写入运行配置。只有目录中单独列出的项目占用编号。
+下表按执行方式分组。标识与 `METHODS` 和评测清单一致。模型大小、检索骨干、候选来源、分解方式和变体会写入运行配置。只有目录中单独列出的项目占用编号。
 
 | 编号 | 模型或方法 | 评测标识 | 当前实现与接入方式 |
 | --- | --- | --- | --- |
-| 01 | BM25 | `bm25` | [全库打分](run_experiment.py)和[智能体检索工具](agent_retrieval.py)先核对分词、打分与同分顺序，再共用索引 |
+| 01 | BM25 | `bm25` | [全库打分](run_experiment.py)和[智能体检索工具](agent_retrieval.py)共用分词规则和缓存目录，各自构建索引 |
 | 02 | BGE-M3 Sparse | `bge-m3-sparse` | [M3 联合编码](m3_retrieval.py)，保留稀疏特征和文档分片 |
 | 03 | BGE-small-zh-v1.5 | `bge-small` | [通用密集检索](run_experiment.py)，使用原始配置 |
 | 04 | BGE-base-zh-v1.5 | `bge-base` | 通用密集检索，使用[扩展配置](experiment_zhquest_v3_extended.json) |
@@ -98,7 +100,33 @@ logicol/                 # 保留独立训练、导出和训练数据依赖
 | 21 | NS-IR | `nsir` | [NS-IR](logic_rerankers.py)，保留逻辑式生成、对齐、打分和回退记录 |
 | 22 | OrLog | `orlog` | [OrLog](logic_rerankers.py)，保留谓词解析、概率推理和回退记录 |
 
-### 方法层的四种接口
+### 公共接口与配置
+
+```python
+from zhquest.methods import METHODS, create_method
+
+print([(key, spec.interface) for key, spec in METHODS.items()])
+with create_method("bm25", device="cpu", offline=True) as method:
+    output = method.run()
+```
+
+`create_method(name, **settings)` 创建一个绑定 [MethodConfig](zhquest/methods/config.py) 的执行器。构造时校验骨干、变体、深度和选项组合。`prepare()` 解析配置并按需导入脚本。`run()` 可自动准备，使用进程内参数列表调用对应入口，返回本次输出根目录。模型在实际需要时加载，运行结束或异常退出时清理已选加速设备的空闲缓存。`close()` 解除入口绑定，可用 `with` 管理。输出根目录可能包含多个子运行，复算时由评测层递归查找完成清单。
+
+| 调用选项 | 适用范围和默认行为 |
+| --- | --- |
+| `config`、`offline`、`device`、`batch_size` | Base 自动选择原始或扩展配置。保留 JSON 继承、权重版本锁、模型专用前缀和长度。运行时批大小覆盖不改原配置。BM25 使用 CPU |
+| `checkpoint` | LogiCoL 只读本地训练导出。校验检索约定、分词器、完整 safetensors 及权重加载报告 |
+| `backbone`、`variant` | 单方法调用时 BoolDecomposed 默认 BGE-large，ITLR 默认 BGE-base。Set-Comp LSR 使用 BGE-M3 Sparse，默认跑四个原始变体，也可指定单个变体。指定 `recursive-lao` 进入递归适配。组合方法沿用 Base 设备、精度和输入设置 |
+| `backbone`、`base_dir`、`top_k`、`parser_device` | 重排默认 BM25 Top-50，候选来源限 12 个 Base 系统。逻辑重排可单独配置解析模型设备。保留原顺序的 `base` 对照单独输出 |
+| `mode`、`output` | 智能体须显式选模式。ABSeeker 指定目录并选 `replay`、`run` 或 `evaluate`，正式推理需服务和分词器。DCI 选 `prepare`、`verify` 或 `run`，保留原生隔离和 1–50 篇限制。离线模式禁止调用在线智能体 |
+
+原命令行保留多系统联合编码、多候选池、断点和完整服务参数。重排的 `base`、ABSeeker 的三路排名、Set-Comp 的各变体和辅助解析模型均不另占方法编号。
+
+### 四类方法的输入和输出
+
+[MethodInput](zhquest/methods/base.py) 从数据层投影题面和允许的文档字段。组合方法显式获取 AST，重排只保留候选并集，打分时每题只看到本题候选。智能体的语料由受限工具提供。相关性、对照关系与分组信息由宿主用于抽样、诊断和计分。
+
+`QueryResult` 按查询和排名路径记录有序文档、可选分数、状态、回退、耗时与诊断。`export_ranking` 将全库矩阵和不等长排名转换成逐题结果，`write_results` 每批最多写入 32 条查询结果，按传入顺序分配名次。无分数时留空，空榜仍保留状态。默认成功状态可由评测层依据清单补全。方法专用诊断由宿主随状态交给 `finish_run`。
 
 | 接口 | 方法可见的输入 | 需要保留的行为 |
 | --- | --- | --- |
@@ -129,7 +157,12 @@ logicol/                 # 保留独立训练、导出和训练数据依赖
 | 重排在多个 Base 目录中查找排名 | 显式指定来源运行和候选清单，保存原始顺序、分数及哈希 | 四个重排器只需冻结一次候选，方便核验候选一致性 |
 | ABSeeker 在执行后读取轨迹计算多路排名 | 版本化的查询轨迹与排名策略 | 修改 RRF 同分规则时，只需从轨迹重新生成排名并评测 |
 
-缓存按产物分别校验。文档向量依赖有序语料、文档格式、权重指纹、分词和截断、池化、精度与编码实现。查询向量额外记录查询文本、前缀及查询范围。候选集记录来源排名哈希和 K。历史缓存继续执行原校验，签名不兼容时保留原文件并新建输出目录。
+### 设备、权重与缓存
+
+- `auto` 依次尝试 MPS、CUDA、NPU、CPU。显式指定的设备不可用或编号越界时中止。支持 `cuda:N` 和 `npu:N`。通用编码默认 CPU FP32、加速器 FP16，LogiCoL 在支持的 CUDA 设备上优先 BF16。保留 NPU 的 eager 注意力与密集编码显存不足时的批大小减半重试。
+- 远程权重通过 `models.lock.json` 固定仓库与提交，BGE-M3 三种模式共用同一版本。新增版本在写锁内再次检查。离线加载只读已锁定的本地快照。Hugging Face 默认缓存位于 `.cache/huggingface`，尊重预设的 `HF_HOME`。外部模型服务与 DCI 运行环境各自管理资源。
+- 密集向量沿用原有签名，包含配置、权重版本、设备、精度、有序语料及查询文本摘要。断点按稳定长度顺序记录进度，先刷新向量再更新状态。只读复用要求进度完整、维度和类型匹配。BGE-M3 文档分片单独校验模型、模式、编码设置、代码和依赖版本，查询打分断点再加入查询摘要。组合方法可只读复用上一版签名匹配的 M3 分片。
+- 原子向量缓存绑定 Base 签名、原子文本、前缀和实现摘要，ITLR 与 BoolDecomposed 可以共用。逻辑重排生成缓存按解析设备分目录，按模型版本和完整提示词区分。候选清单保留来源排名摘要和 K。保留既有目录和专用断点格式。实现摘要变化时，已有完成目录可能拒绝续跑，应保留历史结果并使用新目录。历史评测清单仍可离线复算。
 
 ## 4. 统一评测协议
 

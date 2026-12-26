@@ -17,15 +17,23 @@ from scipy import sparse
 
 from zhquest.evaluation.rankings import query_state
 from zhquest.data.dataset import load_dataset
-import run_experiment as base
+from zhquest.methods.base import MethodInput, export_ranking
+from zhquest.io import atomic_json, digest, file_sha
+from zhquest.methods.config import EXTENDED_CONFIG, ROOT, load_config
+from zhquest.methods.resources import choose_device, resolve_model, load_m3
+from zhquest.methods.encoding import top_indices
+from zhquest.evaluation.evaluator import finish_run
+from zhquest.evaluation.reports import write_csv
 from m3_retrieval import sparse_matrix
-from zhquest.data.annotations import set_trees
+from zhquest.data.annotations import set_trees, terms
 from zhquest.data.sampling import freeze_sample, select_queries
-from run_setcomp_lsr_zhquest_v3 import SYSTEM, read_documents, terms
+from zhquest.methods.vectors import read_documents
+from zhquest.methods.registry import get_method
 from summarize_zhquest_v3_base import checked_ranks
 
 
-OUTPUT = base.ROOT / 'results/zhquest-3.4-recursive-lao-v1'
+SYSTEM = get_method("setcomp-lsr").backbones[0]
+OUTPUT = ROOT / 'results/zhquest-3.4-recursive-lao-v1'
 LOG = logging.getLogger(__name__)
 
 
@@ -81,12 +89,12 @@ def document_index(source, details, corpus, query_count, vocab, dataset):
     signature = details['document_cache_signature']
     manifest = {'dataset_sha256': dataset['dataset_sha256'], 'source_signature': signature,
                 'model': details['model'], 'document_ids': doc_ids, 'shape': [len(doc_ids), vocab]}
-    folder = OUTPUT / 'index' / base.digest(manifest)
+    folder = OUTPUT / 'index' / digest(manifest)
     path, metadata_path = folder / 'documents.csc.npz', folder / 'manifest.json'
     reused = path.is_file() and metadata_path.is_file()
     if reused:
         stored = json.loads(metadata_path.read_text())
-        if stored != {**manifest, 'index_sha256': base.file_sha(path)}:
+        if stored != {**manifest, 'index_sha256': file_sha(path)}:
             raise ValueError(f'Incompatible Recursive LAO index at {folder}')
         documents = sparse.load_npz(path)
     else:
@@ -100,7 +108,7 @@ def document_index(source, details, corpus, query_count, vocab, dataset):
         try:
             sparse.save_npz(temporary_path, documents)
             temporary_path.replace(path)
-            base.atomic_json(metadata_path, {**manifest, 'index_sha256': base.file_sha(path)})
+            atomic_json(metadata_path, {**manifest, 'index_sha256': file_sha(path)})
         finally:
             temporary_path.unlink(missing_ok=True)
     if (documents.format != 'csc' or list(documents.shape) != manifest['shape']
@@ -111,35 +119,35 @@ def document_index(source, details, corpus, query_count, vocab, dataset):
     return documents, reused, signature
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--per-template', type=int, help='Smoke test this many queries per template on the full corpus')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.per_template is not None and args.per_template < 1:
         parser.error('--per-template must be positive')
-    from FlagEmbedding import BGEM3FlagModel
 
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
-    config = base.load_config('experiment_zhquest_v3_extended.json')
+    config = load_config(EXTENDED_CONFIG)
     data = load_dataset(config, annotated=True)
-    corpus, queries, metadata, dataset = data.corpus, data.queries, data.metadata, data.summary
+    inputs = MethodInput.from_dataset(data, "setcomp-lsr")
+    corpus, queries, metadata, dataset = inputs.corpus, inputs.queries, data.metadata, data.summary
     selected = select_queries(queries, metadata, args.per_template, config['seed'])
     selected_ids = [query['id'] for query in selected]
-    trees = set_trees(selected, data.annotations)
+    trees = set_trees(selected, inputs.annotations)
     smoke = args.per_template is not None
     output = OUTPUT / (f'smoke-{args.per_template}-per-template' if smoke else 'full')
     freeze_sample(output, data, selected, config['seed'], args.per_template)
-    source = base.ROOT / config['output_dir']
+    source = ROOT / config['output_dir']
     stored = json.loads((source / 'dataset.json').read_text())
     details = json.loads((source / SYSTEM / 'metrics.json').read_text())['details']
-    model_path, lock = base.resolve_model(SYSTEM, config['models'][SYSTEM], offline=True)
+    model_path, lock = resolve_model(SYSTEM, config['models'][SYSTEM], offline=True)
     if (stored != dataset
             or details['model'] != lock or details['FlagEmbedding'] != version('FlagEmbedding')
             or details['mode'] != 'sparse' or details['query_count'] != len(queries)
             or details['document_count'] != len(corpus)):
         raise ValueError('Incompatible BGE-M3 Sparse dataset or model')
-    device = base.choose_device(details['device'])
-    model = BGEM3FlagModel(model_path, devices=[device], use_fp16=details['dtype'] == 'float16')
+    device = choose_device(details['device'])
+    model = load_m3(model_path, device, details['dtype'])
     vocab = len(model.tokenizer)
     started = perf_counter()
     documents, index_reused, signature = document_index(source, details, corpus, len(queries), vocab, dataset)
@@ -162,7 +170,7 @@ def main():
         query = compile_query(trees[qid], atoms)
         compiled = perf_counter()
         values = dynamic_scores(query, documents)
-        order = base.top_indices(values, k)
+        order = top_indices(values, k)
         timings.append({'query_id': qid, 'template_id': metadata[qid]['template_id'],
                         **{f'degree_{n}_features': sum(len(key) == n for key in query) for n in (1, 2, 3)},
                         'compile_seconds': compiled - started, 'retrieval_seconds': perf_counter() - compiled})
@@ -175,23 +183,23 @@ def main():
         if smoke or number % 100 == 0:
             LOG.info('Scored %d/%d queries over the full corpus', number, len(selected_ids))
 
-    base.atomic_json(output / 'query_inputs.json', {'atom_text': 'text', 'queries': trees})
+    atomic_json(output / 'query_inputs.json', {'atom_text': 'text', 'queries': trees})
     doc_ids = [row['id'] for row in corpus]
     ranks, scores = np.stack(ranks), np.stack(scores).astype(np.float32)
     ranking_path = output / 'ranking.parquet'
-    base.export_ranking(ranking_path, ranks, scores, doc_ids, selected_ids)
+    export_ranking(ranking_path, ranks, scores, doc_ids, selected_ids)
     np.testing.assert_array_equal(checked_ranks(ranking_path, selected_ids, doc_ids, k), ranks)
     np.testing.assert_array_equal(pq.read_table(ranking_path, columns=['score'])['score'].to_numpy(), scores.ravel())
-    base.write_csv(output / 'timings.csv', timings)
+    write_csv(output / 'timings.csv', timings)
     states = [query_state(row['query_id'], k, elapsed_seconds=row['compile_seconds'] + row['retrieval_seconds'])
               for row in timings]
-    summary = base.finish_run(output, data, 'setcomp-lsr', selected_ids, k, variant='recursive-lao',
+    summary = finish_run(output, data, 'setcomp-lsr', selected_ids, k, variant='recursive-lao',
                               states=states)['summary']
     peak_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    base.atomic_json(output / 'metrics.json', {
+    atomic_json(output / 'metrics.json', {
         'method': 'recursive-lao', 'document_feature': 'sqrt_product_for_degree_ge_2',
         'dataset_sha256': dataset['dataset_sha256'],
-        'query_inputs_sha256': base.file_sha(output / 'query_inputs.json'), 'model': lock, 'device': device,
+        'query_inputs_sha256': file_sha(output / 'query_inputs.json'), 'model': lock, 'device': device,
         'document_cache_signature': signature, 'reused_document_vectors': len(doc_ids), 'reused_csc_index': index_reused,
         'query_count': len(selected), 'unique_atom_texts': len(texts), 'top_k': k, 'ranking_rows_verified': ranks.size,
         'reference_queries_checked': len(selected) if smoke else 0, 'index_seconds': index_seconds,
@@ -199,6 +207,7 @@ def main():
         'summary': summary,
     })
     LOG.info('Verified %d ranked rows in %s', ranks.size, output)
+    return output
 
 
 if __name__ == '__main__':

@@ -5,20 +5,26 @@ import logging
 import time
 
 import numpy as np
-import pyarrow as pa
 import pyarrow.parquet as pq
 
 import logic_composition as logic
-import run_experiment as base
-import run_itlr_zhquest_v3 as itlr_runner
-from zhquest.evaluation.rankings import RANKING_SCHEMA, query_state
+from zhquest.methods.registry import get_method
+from zhquest.methods.base import MethodInput, export_ranking
+from zhquest.io import atomic_json
+from zhquest.methods.config import DEFAULT_CONFIG, EXTENDED_CONFIG, ROOT, load_config
+from zhquest.methods.resources import resolve_model
+from zhquest.methods.encoding import top_indices
+from zhquest.evaluation.evaluator import finish_run
+from zhquest.evaluation.reports import write_csv
+from zhquest.methods.vectors import atom_vectors, find_base, open_base
+from zhquest.evaluation.rankings import query_state
 from zhquest.data.annotations import set_trees
 from zhquest.data.dataset import load_dataset
 from zhquest.data.sampling import freeze_sample, select_queries
 
 
-OUTPUT = base.ROOT / 'results/zhquest-3.4-booldecomposed-annotated-v1'
-SYSTEMS = ('bge-large', 'bge-m3-dense')
+OUTPUT = ROOT / 'results/zhquest-3.4-booldecomposed-annotated-v1'
+SYSTEMS = get_method('booldecomposed').backbones
 LOG = logging.getLogger(__name__)
 
 
@@ -26,7 +32,7 @@ def build_masks(similarities, atom_k):
     masks = {}
     for term, scores in similarities.items():
         mask = np.zeros(len(scores), dtype=bool)
-        mask[base.top_indices(scores, atom_k)] = True
+        mask[top_indices(scores, atom_k)] = True
         masks[term] = mask
     return masks
 
@@ -62,7 +68,7 @@ def reference_score(node, similarities, document):
 
 def rank_candidates(eligible, scores, k):
     candidates = np.flatnonzero(eligible)
-    return candidates[base.top_indices(scores[candidates], k)]
+    return candidates[top_indices(scores[candidates], k)]
 
 
 def export_and_verify(path, query_ids, doc_ids, ranks, scores):
@@ -72,13 +78,7 @@ def export_and_verify(path, query_ids, doc_ids, ranks, scores):
                 yield qid, doc_ids[doc], position, float(value), 'default'
 
     tmp = path.with_name(path.name + '.partial')
-    with pq.ParquetWriter(tmp, RANKING_SCHEMA, compression='zstd') as writer:
-        for start in range(0, len(query_ids), 32):
-            end = min(start + 32, len(query_ids))
-            rows = [(query_ids[i], doc_ids[doc], j, float(score), 'default') for i in range(start, end)
-                    for j, (doc, score) in enumerate(zip(ranks[i], scores[i], strict=True), 1)]
-            if rows:
-                writer.write_table(pa.table(dict(zip(RANKING_SCHEMA.names, zip(*rows), strict=True)), schema=RANKING_SCHEMA))
+    export_ranking(tmp, ranks, scores, doc_ids, query_ids)
     expected = expected_rows()
     count = 0
     for batch in pq.ParquetFile(tmp).iter_batches():
@@ -134,15 +134,15 @@ def run(system, trees, corpus, queries, selected, data, output, smoke):
     dataset = data.summary
     folder = output / system
     folder.mkdir(parents=True, exist_ok=True)
-    source = itlr_runner.find_base(system)
-    spec = base.load_config(itlr_runner.EXTENDED_CONFIG)['models'][system]
-    path, lock = base.resolve_model(system, spec, offline=True)
-    config, details, documents, doc_signature = itlr_runner.open_base(system, corpus, queries, dataset, source, lock)
+    source = find_base(system)
+    spec = load_config(EXTENDED_CONFIG)['models'][system]
+    path, lock = resolve_model(system, spec, offline=True)
+    config, details, documents, doc_signature = open_base(system, corpus, queries, dataset, source, lock)
     doc_ids = [row['id'] for row in corpus]
     query_ids = [row['id'] for row in selected]
     texts = sorted({text for qid in query_ids for text in logic.leaves(trees[qid])})
     started = time.perf_counter()
-    vectors, atom_source = itlr_runner.atom_vectors(system, texts, path, config, details, doc_signature)
+    vectors, atom_source = atom_vectors(system, texts, path, config, details, doc_signature)
     if vectors.shape != (len(texts), documents.shape[1]) or not np.isfinite(vectors).all():
         raise ValueError(f'{system}: invalid atom vectors')
     LOG.info('%s: %d document vectors reused from %s, %d atom texts (%s)',
@@ -154,15 +154,15 @@ def run(system, trees, corpus, queries, selected, data, output, smoke):
     k = config['top_k']
     ranks, scores, diagnostics = score_queries(trees, dict(zip(texts, all_scores)), selected, doc_ids, k, smoke)
     evaluate_removals(diagnostics, data.labels.positive)
-    base.write_csv(folder / 'candidate_diagnostics.csv', diagnostics)
+    write_csv(folder / 'candidate_diagnostics.csv', diagnostics)
     verified_rows = export_and_verify(folder / 'ranking.parquet', query_ids, doc_ids, ranks, scores)
     states = [query_state(row['query_id'], row['returned_count'], eligible_candidates=row['eligible_candidates'],
                           removed_by_difference=row['removed_by_difference'],
                           gold_removed_by_difference=row['gold_removed_by_difference']) for row in diagnostics]
-    summary = base.finish_run(folder, data, 'booldecomposed', query_ids, k, variant=system, states=states,
+    summary = finish_run(folder, data, 'booldecomposed', query_ids, k, variant=system, states=states,
                               elapsed_seconds=time.perf_counter() - started)['summary']
-    base.atomic_json(folder / 'metrics.json', {'system': system, 'method': 'BoolDecomposed annotated decomposition',
-        'source_base': str(source.relative_to(base.ROOT)), 'base_device': details['device'],
+    atomic_json(folder / 'metrics.json', {'system': system, 'method': 'BoolDecomposed annotated decomposition',
+        'source_base': str(source.relative_to(ROOT)), 'base_device': details['device'],
         'document_encoding_signature': doc_signature, 'dataset_sha256': dataset['dataset_sha256'],
         'reused_document_vectors': len(documents), 'atom_source': atom_source, 'unique_atom_texts': len(texts),
         'query_count': len(selected), 'top_k': k, 'atom_depth': min(2 * k, len(doc_ids)),
@@ -173,23 +173,25 @@ def run(system, trees, corpus, queries, selected, data, output, smoke):
     LOG.info('%s: verified %d exported Top-%d rows', system, verified_rows, k)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--systems', nargs='+', choices=SYSTEMS, default=SYSTEMS)
     parser.add_argument('--per-template', type=int, help='Validate a small query sample on all documents')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.per_template is not None and args.per_template < 1:
         parser.error('--per-template must be positive')
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
-    config = base.load_config(base.DEFAULT_CONFIG)
+    config = load_config(DEFAULT_CONFIG)
     data = load_dataset(config, annotated=True)
-    selected = select_queries(data.queries, data.metadata, args.per_template, config['seed'])
-    trees = set_trees(selected, data.annotations)
+    inputs = MethodInput.from_dataset(data, "booldecomposed")
+    selected = select_queries(inputs.queries, data.metadata, args.per_template, config['seed'])
+    trees = set_trees(selected, inputs.annotations)
     output = OUTPUT / (f'smoke-{args.per_template}-per-template' if args.per_template else 'full')
     freeze_sample(output, data, selected, config['seed'], args.per_template)
-    base.atomic_json(output / 'query_inputs.json', {'atom_text': 'text', 'queries': trees})
+    atomic_json(output / 'query_inputs.json', {'atom_text': 'text', 'queries': trees})
     for system in dict.fromkeys(args.systems):
-        run(system, trees, data.corpus, data.queries, selected, data, output, args.per_template is not None)
+        run(system, trees, inputs.corpus, inputs.queries, selected, data, output, args.per_template is not None)
+    return output
 
 
 if __name__ == '__main__':
