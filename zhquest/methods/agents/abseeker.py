@@ -2,14 +2,13 @@
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 import json
 import multiprocessing
-from pathlib import Path
 import time
 
 from tokenizers import Tokenizer
 
 import agent_search_native as native_protocol
 from zhquest.io import atomic_json, file_sha, freeze_json
-from ..cache import cache_dir, directory_lock, methods_hash
+from ..cache import directory_lock
 from ..config import ROOT, load_agent_config
 from . import protocol
 from .abseeker_results import evaluate
@@ -32,14 +31,13 @@ def run_query(query, args, cfg, lookup, retriever, preview, native, runtime):
     return {**record, "query_id": query["id"]}
 
 
-def init_worker(args, cfg, base, corpus, canonical, preview_path):
+def init_worker(args, cfg, base, corpus, preview_path):
     global _worker_state
     preview = Tokenizer.from_file(str(preview_path))
     runtime = Runtime(args) if args.mode == "run" else None
     native = native_protocol.NativeLoop(args.agent, args.upstream, args.reading,
                                         max_tokens=args.max_tokens, tool_count_max=args.tool_count_max)
-    retriever = ZhQuestRetriever(corpus, canonical, args.system, base, args.device,
-                                 cache_dir("agent-search"), offline=True)
+    retriever = ZhQuestRetriever(corpus, base["bm25"])
     lookup = {row["id"]: row for row in corpus}
     _worker_state = (args, cfg, lookup, retriever, preview, native, runtime)
 
@@ -77,9 +75,6 @@ def parallel_records(queries, workers, initargs):
 
 def run(args, parser):
     cfg = load_agent_config(args.agent, args.config)
-    implementation = [methods_hash(), file_sha(ROOT / "run_agent_search.py"),
-                      file_sha(Path(native_protocol.__file__)), file_sha(ROOT / "agent_search.py"),
-                      file_sha(ROOT / "zhquest/data/sampling.py")]
     native = None
     if args.mode in {"run", "replay"}:
         if not args.upstream:
@@ -92,7 +87,7 @@ def run(args, parser):
         if args.reading == "summary" and not all([args.summary_model, args.summary_revision, args.summary_endpoint]):
             parser.error("summary run requires --summary-model, --summary-revision and --summary-endpoint")
     host = AgentRun.load(args.agent, cfg)
-    base, data, queries = host.base, host.data, host.queries
+    base, data = host.base, host.data
     dataset = data.summary
     pair_sha = dataset["manifest"]["files"]["contrast_pairs/test.parquet"]["sha256"]
     with directory_lock(args.output):
@@ -125,11 +120,9 @@ def run(args, parser):
         except ValueError as exc:
             parser.error(str(exc))
         args.context_window = context["tokens"]
-        canonical = [q["text"] for q in queries]
         if args.workers == 1:
             lookup = {row["id"]: row for row in corpus}
-            retriever = ZhQuestRetriever(corpus, canonical, args.system, base, args.device,
-                                         cache_dir("agent-search"), offline=True)
+            retriever = ZhQuestRetriever(corpus, base["bm25"])
             retriever_info = retriever.info
         else:
             retriever_info = BM25.metadata(base["bm25"])
@@ -139,7 +132,6 @@ def run(args, parser):
                     "system": args.system, "workers": args.workers,
                     "mode": args.mode, "loop": "native", "retriever": retriever_info, "reading": args.reading,
                     "preview_tokenizer_sha256": file_sha(preview_path),
-                    "implementation": implementation,
                     "endpoint": args.endpoint, "summary_endpoint": args.summary_endpoint,
                     "summary_model": args.summary_model, "summary_revision": args.summary_revision,
                     "native_source_sha256": file_sha(native.source) if native else None,
@@ -155,7 +147,7 @@ def run(args, parser):
                 for query in todo:
                     yield run_query(query, args, cfg, lookup, retriever, preview, native, runtime)
             else:
-                yield from parallel_records(todo, args.workers, (args, cfg, base, corpus, canonical, preview_path))
+                yield from parallel_records(todo, args.workers, (args, cfg, base, corpus, preview_path))
 
         completed = TraceStore(args.output / "traces").execute(selected, dispatch)
         elapsed = time.monotonic() - started

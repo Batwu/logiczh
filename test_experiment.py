@@ -10,8 +10,13 @@ from unittest.mock import Mock, patch
 import numpy as np
 import torch
 
-from run_experiment import (ROOT, atomic_json, bm25_rank, choose_device, dense_rank, exact_dense_search, metrics_for_ranking,
-                            pool_embeddings, tokenize, tokenize_texts, top_indices)
+from zhquest.io import atomic_json
+from zhquest.methods.config import ROOT
+from zhquest.methods.resources import choose_device
+from zhquest.methods.retrieval.bm25 import bm25_rank
+from zhquest.methods.retrieval.dense import dense_rank, exact_dense_search
+from zhquest.methods.encoding import pool_embeddings, tokenize, tokenize_texts, top_indices
+from zhquest.evaluation.metrics import metrics_for_ranking
 from zhquest.data.sampling import select_queries
 
 
@@ -126,7 +131,7 @@ class RetrievalTests(unittest.TestCase):
         model.eval.return_value = model
         model.side_effect = [forward(torch.tensor([[1, 0], [2, 2]])), RuntimeError("interrupted")]
         with tempfile.TemporaryDirectory() as folder, \
-                patch("run_experiment.resolve_model", return_value=(Path(folder), {"revision": "frozen"})), \
+                patch("zhquest.methods.retrieval.dense.resolve_model", return_value=(Path(folder), {"revision": "frozen"})), \
                 patch.object(AutoTokenizer, "from_pretrained", return_value=tokenizer), \
                 patch.object(AutoModel, "from_pretrained", return_value=model):
             output = Path(folder)

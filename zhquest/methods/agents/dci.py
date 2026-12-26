@@ -13,9 +13,10 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from dci_macos import MacOSRuntime, OFFICIAL_RUNNER, run_native, verify_sandbox
-from zhquest.io import atomic_json, digest, file_sha, freeze_json
+from zhquest.io import atomic_json, digest, freeze_json
 from ..base import QueryResult
-from ..cache import cache_dir, directory_lock, methods_hash
+from ..cache import cache_dir, directory_lock
+from ..retrieval.core import document_text
 from ..config import ROOT
 from .core import AgentRun, TraceStore, publish
 
@@ -37,7 +38,7 @@ def export_corpus(cache, corpus, dataset_sha):
                 for doc in corpus:
                     if not QID.fullmatch(doc["id"]):
                         raise ValueError(f"Invalid corpus ID: {doc['id']!r}")
-                    (folder / f"{doc['id']}.txt").write_text(doc["title"] + "\n" + doc["text"], encoding="utf-8")
+                    (folder / f"{doc['id']}.txt").write_text(document_text(doc), encoding="utf-8")
                 folder.rename(target)
     return target
 
@@ -226,12 +227,10 @@ def run(args, config, api_base_url, *, image_resolver=docker_image, native_runne
     with directory_lock(output, blocking=False):
         queries, _ = host.select(output, per_template=args.per_template)
         manifest = {
-            "methods_sha256": methods_hash(), "ir_adapter_sha256": file_sha(ROOT / "dci_ir.py"),
+            "backend": args.backend,
             "settings": config, "dataset_sha256": dataset_sha, "sample_seed": base["seed"],
-            "query_ids": [query["id"] for query in queries], "adapter_sha256": file_sha(ROOT / "run_dci.py"),
+            "query_ids": [query["id"] for query in queries],
         }
-        if args.backend == "macos":
-            manifest["macos_adapter_sha256"] = file_sha(ROOT / "dci_macos.py")
         if api_base_url:
             manifest["openai_base_url"] = api_base_url
         freeze_json(output / "config.json", manifest)

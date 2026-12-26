@@ -5,7 +5,7 @@ import numpy as np
 
 from zhquest.io import digest
 from ..cache import dense_signature
-from ..encoding import encode_texts, model_max_length, pool_embeddings
+from ..encoding import encode_texts, model_max_length
 from ..resources import choose_device, empty_device_cache, load_dense, precision, resolve_model
 from .core import Ranking, rank_rows, retrieve
 
@@ -42,20 +42,6 @@ class DenseRetriever:
         prompted = [self.spec["query_prefix"] + text for text in queries]
         vectors, self.details["query_encoding"] = self.encode(prompted, "queries")
         return vectors
-
-    def encode_live(self, queries):
-        """Tool queries are dynamic and must not overwrite the frozen query cache."""
-        import torch
-        import torch.nn.functional as F
-
-        batch = self.tokenizer(
-            [self.spec["query_prefix"] + text for text in queries], padding=True, truncation=True,
-            max_length=self.details["max_length"], return_tensors="pt",
-        ).to(self.device)
-        with torch.inference_mode():
-            hidden = self.model(**batch, return_dict=True).last_hidden_state
-            pooled = pool_embeddings(hidden, batch["attention_mask"], self.spec["pooling"])
-            return F.normalize(pooled.float(), p=2, dim=1).cpu().numpy()
 
     def search(self, encoded, k):
         started = time.perf_counter()
@@ -96,7 +82,7 @@ def load_retriever(system, config, documents, queries, output, device_arg, offli
 
 
 def dense_rank(documents, query_texts, system, config, output, device_arg, offline=False, benchmark_size=0,
-               *, runtime_batch_size=None, resolver=resolve_model):
+               *, runtime_batch_size=None, resolver=None):
     backend = load_retriever(system, config, documents, query_texts, output, device_arg, offline,
                              runtime_batch_size, resolver)
     device = backend.device

@@ -13,6 +13,7 @@ import torch
 
 import run_logicol_zhquest_v3 as runner
 from zhquest.contracts import Dataset, Labels
+from zhquest.evaluation.grouping import evaluate
 from zhquest.methods.instructions import QWEN_PREFIX
 from zhquest.methods.retrieval.dense import load_retriever
 from logicol.objective import encode
@@ -191,7 +192,7 @@ class LogiCoLRetrievalTests(unittest.TestCase):
         queries, meta = data.queries, data.metadata
         gold = {"a": {49, 50}, "b": {0}, "c": {50}}
         ranks = np.tile(np.arange(51), (3, 1))
-        rows, summary = runner.evaluate(ranks, list(range(51)), queries, gold, meta)
+        rows, summary = evaluate(ranks, list(range(51)), queries, gold, meta)
         groups = {row["group"]: row for row in summary}
         self.assertEqual(rows[0]["recall_at_10"], 0)
         self.assertEqual(rows[0]["recall_at_50"], .5)

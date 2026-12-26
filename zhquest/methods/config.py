@@ -110,7 +110,8 @@ class MethodConfig:
 
     def __post_init__(self):
         spec = get_method(self.name)
-        spec.entrypoint(self.variant)
+        if self.variant is not None and self.variant not in spec.variants:
+            raise ValueError(f"Unsupported variant for {self.name}: {self.variant}")
         if self.checkpoint is not None:
             object.__setattr__(self, "checkpoint", Path(self.checkpoint))
         device_name(self.device)

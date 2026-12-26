@@ -6,11 +6,12 @@ import numpy as np
 
 from zhquest.io import atomic_json, digest
 from .cache import (
-    M3_SHARD_SIZE, cache_dir, checked_m3_signature, dense_signature, directory_lock, methods_hash, open_vectors,
+    M3_SHARD_SIZE, cache_dir, checked_m3_signature, dense_signature, directory_lock, open_vectors,
 )
 from .config import DEFAULT_CONFIG, EXTENDED_CONFIG, ROOT, load_config
 from .encoding import encode_texts, model_max_length
 from .instructions import validate_query_prefix
+from .retrieval.core import document_text
 from .resources import choose_device, load_dense, load_m3
 
 
@@ -38,7 +39,7 @@ def open_base(system, corpus, queries, dataset, path, lock):
             or details['model']['model_id'] != lock['model_id']
             or details['max_length'] != model_max_length(config, spec)):
         raise ValueError(f'{folder}: incompatible Base model')
-    documents_hash = digest([row['title'] + '\n' + row['text'] for row in corpus])
+    documents_hash = digest([document_text(row) for row in corpus])
     if is_m3:
         docs, encoding_signature = open_m3_documents(source, details, documents_hash, len(corpus), len(queries))
     else:
@@ -75,8 +76,7 @@ def atom_vectors(system, texts, path, config, details, doc_signature):
     """Share atom encodings without requiring another method's plans or rankings."""
     spec = config['models'][system]
     signature = digest({'base_encoding': doc_signature, 'atom_input': texts,
-        'system': system, 'query_prefix': spec.get('query_prefix'),
-        'source': methods_hash()})
+        'system': system, 'query_prefix': spec.get('query_prefix')})
     folder = cache_dir('zhquest-3.4-atoms', signature)
     with directory_lock(folder):
         return cached_atoms(system, texts, path, config, details, folder, signature)
@@ -123,7 +123,7 @@ def encode_atoms(system, texts, path, config, details, folder, signature):
 def read_documents(source, details, corpus, query_count, vocabulary_size):
     from scipy import sparse
 
-    documents_hash = digest([row['title'] + '\n' + row['text'] for row in corpus])
+    documents_hash = digest([document_text(row) for row in corpus])
     signature = checked_m3_signature(documents_hash, details)
     if (details['mode'] != 'sparse' or details['document_cache_signature'] != signature
             or details['document_count'] != len(corpus) or details['query_count'] != query_count):

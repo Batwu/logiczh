@@ -3,7 +3,6 @@
 
 import json
 import math
-from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
 import numpy as np
@@ -14,7 +13,7 @@ from zhquest.io import atomic_json, digest
 from zhquest.methods.config import DEFAULT_CONFIG, EXTENDED_CONFIG, ROOT, load_config
 from zhquest.evaluation.grouping import evaluate
 from zhquest.evaluation.metrics import METRICS
-from zhquest.evaluation.reports import write_csv
+from zhquest.evaluation.reports import percentage_score, write_csv
 
 
 OUTPUT = ROOT / "results/zhquest-3.4-base-unified-v2"
@@ -42,13 +41,6 @@ def verify_source(source, reference, dataset):
 
 def model_settings(spec):
     return {key: value for key, value in (spec or {}).items() if key != "batch_size"}
-
-
-def percentage_score(value):
-    if value is None:
-        return "—"
-    rounded = Decimal(str(value)).scaleb(2).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    return format(rounded if rounded else abs(rounded), ".2f")
 
 
 def checked_ranks(path, query_ids, doc_ids, k):
@@ -136,7 +128,6 @@ def summarize(output=OUTPUT):
             provenance = (previous["validated_sources"] if previous else []) + [{
                 "experiment": expected["experiment_id"],
                 "metrics": str(path.relative_to(ROOT)),
-                "source_sha256": result["source_sha256"],
                 "model_revision": model.get("revision"),
                 "device": details.get("device"),
                 "dtype": details.get("dtype"),

@@ -36,9 +36,10 @@ def arguments(cfg):
         else:
             option("--systems", system)
     elif spec.annotated:
+        args.append(cfg.name)
         if cfg.name != "setcomp-lsr":
             option("--systems", cfg.backbone or ("bge-base" if cfg.name == "itlr" else spec.backbones[0]))
-        elif cfg.variant != "recursive-lao":
+        else:
             option("--variants", cfg.variant)
     elif cfg.name == "logicol":
         if not cfg.checkpoint.is_dir():
@@ -79,7 +80,7 @@ class Method:
         if self._host is None:
             configure_environment()
             self._args = arguments(self.config)
-            self._host = import_module(self.spec.entrypoint(self.config.variant)).main
+            self._host = import_module(self.spec.module).main
         return self
 
     def run(self):

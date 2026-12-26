@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import requests
 
-import agent_search as protocol
+from zhquest.methods.agents import protocol
 
 SOURCES = {
     "abseeker": "src/llm_tool_abseeker.py",

@@ -4,12 +4,10 @@ import argparse
 import logging
 from pathlib import Path
 
-from zhquest.data.candidates import load_candidates, ranking_source
 from zhquest.methods.config import EXTENDED_CONFIG, device_name, load_config
 from zhquest.methods.registry import RERANKERS as METHODS, RERANK_DEPTH
 from zhquest.methods.rerank.batch import run
-from zhquest.methods.rerank.core import run_method, run_pool as _run_method
-from zhquest.methods.rerank.pointwise import LENGTHS, PointwiseReranker
+from zhquest.methods.resources import LENGTHS
 
 
 def main(argv=None):

@@ -3,8 +3,8 @@ import unittest
 import numpy as np
 from scipy.sparse import csc_matrix
 
-from logic_composition import atom, binary
-from run_recursive_lao_zhquest_v3 import compile_query, dynamic_scores, reference_scores
+from test_logic_composition import atom, binary
+from zhquest.methods.composition.recursive_lao import compile_query, dynamic_scores, reference_scores
 
 
 class RecursiveLAOTests(unittest.TestCase):

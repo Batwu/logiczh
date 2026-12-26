@@ -9,7 +9,8 @@ import numpy as np
 
 import summarize_zhquest_v3_base as report
 from zhquest.contracts import Dataset, Labels
-from run_experiment import evaluate, export_ranking
+from zhquest.evaluation.grouping import evaluate
+from zhquest.methods.base import export_ranking
 
 
 class UnifiedBaseTests(unittest.TestCase):
@@ -51,7 +52,7 @@ class UnifiedBaseTests(unittest.TestCase):
                 folder.mkdir(parents=True)
                 (source / "config.json").write_text(json.dumps(config))
                 (source / "dataset.json").write_text(json.dumps(dataset))
-                result = {"system": name, "details": {}, "summary": summary, "source_sha256": "code"}
+                result = {"system": name, "details": {}, "summary": summary}
                 (folder / "metrics.json").write_text(json.dumps(result))
                 export_ranking(folder / "ranking.parquet", ranks, np.arange(10, 0, -1, dtype=np.float32)[None, :],
                                docs, ["q"])

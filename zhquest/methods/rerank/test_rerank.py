@@ -119,7 +119,7 @@ class RerankingTests(unittest.TestCase):
 
 class ModelTests(unittest.TestCase):
     def test_reranker_inputs(self):
-        from rerank_models import PointwiseReranker, QWEN_PREFIX, QWEN_SUFFIX
+        from .pointwise import PointwiseReranker, QWEN_PREFIX, QWEN_SUFFIX
 
         docs = [{"title": "甲", "text": "正文"}]
         with patch("zhquest.methods.rerank.pointwise.LoadedModel") as loader:

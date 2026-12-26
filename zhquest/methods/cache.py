@@ -95,12 +95,6 @@ def checked_m3_signature(documents_hash, details):
     raise ValueError("Incompatible BGE-M3 document cache signature")
 
 
-def methods_hash():
-    root = Path(__file__).parent
-    return digest({p.relative_to(root).as_posix(): file_sha(p) for p in root.rglob("*.py")
-                   if not p.name.startswith("test_")})
-
-
 def cached_generation(folder, loaded, prompt):
     key = digest({"model": loaded.lock, "prompt": prompt})
     path = folder / (key + ".json")

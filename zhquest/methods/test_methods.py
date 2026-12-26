@@ -80,10 +80,10 @@ class MethodTests(unittest.TestCase):
 
     def test_variant_backbone_and_runtime_settings(self):
         cfg = MethodConfig("setcomp-lsr", variant="recursive-lao", per_template=1)
-        self.assertEqual(METHODS[cfg.name].entrypoint(cfg.variant), "run_recursive_lao_zhquest_v3")
-        self.assertEqual(arguments(cfg), ["--per-template", "1"])
-        self.assertEqual(arguments(MethodConfig("setcomp-lsr", variant="beta")), ["--variants", "beta"])
-        self.assertEqual(arguments(MethodConfig("itlr", backbone="bge-large")), ["--systems", "bge-large"])
+        self.assertEqual(METHODS[cfg.name].module, "run_composition")
+        self.assertEqual(arguments(cfg), ["setcomp-lsr", "--variants", "recursive-lao", "--per-template", "1"])
+        self.assertEqual(arguments(MethodConfig("setcomp-lsr", variant="beta")), ["setcomp-lsr", "--variants", "beta"])
+        self.assertEqual(arguments(MethodConfig("itlr", backbone="bge-large")), ["itlr", "--systems", "bge-large"])
         args = arguments(MethodConfig("bge-m3-dense", batch_size=2, offline=True, device="cuda:1"))
         self.assertIn("--offline", args)
         self.assertIn("cuda:1", args)

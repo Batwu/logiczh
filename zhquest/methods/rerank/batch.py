@@ -11,7 +11,7 @@ from zhquest.data.sampling import freeze_sample, select_queries
 from zhquest.evaluation.reports import write_csv
 from zhquest.io import digest, file_sha, freeze_json
 from ..base import MethodInput
-from ..cache import cache_dir, methods_hash
+from ..cache import cache_dir
 from ..config import DEFAULT_CONFIG, ROOT, load_config
 from ..registry import RERANKERS
 from ..resources import choose_device, empty_device_cache
@@ -81,8 +81,6 @@ def run(args, config):
         return
     device = choose_device(args.device)
     parser_device = choose_device(args.parser_device) if args.parser_device else device
-    code = {name: file_sha(ROOT / name) for name in ("run_rerank.py", "rerank_models.py", "logic_rerankers.py")}
-    code["zhquest/methods"] = methods_hash()
     for method in dict.fromkeys(("base", *args.methods)):
         scorer = None
         try:
@@ -92,7 +90,7 @@ def run(args, config):
                 runtime = {"device": device, "batch_size": args.batch_size}
             for pool in pools:
                 run_pool(method, scorer, pool.folder / method, pool.inputs, data,
-                         {**pool.settings, "source_sha256": code, **runtime})
+                         {**pool.settings, **runtime})
         finally:
             if hasattr(scorer, "close"):
                 scorer.close()

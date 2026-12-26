@@ -21,7 +21,7 @@ with create_method("bge-reranker-v2-m3", backbone="bm25", base_dir=base,
     output = reranker.run()
 ```
 
-Use `create_method("setcomp-lsr", variant="recursive-lao", per_template=1)` for recursive LAO after building the full sparse document cache. The original Set-Comp entry also accepts `--variants alpha beta cpt-paper-q2 cpt-code-q2` or a subset. For a local LogiCoL export use `create_method("logicol", checkpoint="path/to/epoch-1", device="cpu")`. Call `.run()` on the returned method. Agent runs require an explicit mode. The execution hosts retain the same output layouts and input fingerprints. Save older outputs separately when a source fingerprint changes.
+Use `create_method("setcomp-lsr", variant="recursive-lao", per_template=1)` for recursive LAO after building the full sparse document cache. The original Set-Comp entry also accepts `--variants alpha beta cpt-paper-q2 cpt-code-q2` or a subset. For a local LogiCoL export use `create_method("logicol", checkpoint="path/to/epoch-1", device="cpu")`. Call `.run()` on the returned method. Agent runs require an explicit mode. The execution hosts retain the same output layouts and input fingerprints. Choose a fresh directory after changing the scoring algorithm. Unrelated model code no longer invalidates a run.
 
 ## Offline evaluation
 
@@ -40,6 +40,8 @@ python -m zhquest.evaluation "$OLD_RUN" --legacy --output reports/prior
 ```
 
 Keep `evaluation.json`, `queries.parquet` and `ranking.parquet` together. Rerankers also need the parent directory's `candidates.json`. A root scan includes completed runs with evaluation manifests. Explicit legacy imports require the original frozen sample, settings, per-query CSV and method-specific diagnostics or checkpoints. Only the current release and the previous 3.4 manifest with identical tables are supported. The old 3,222-query dataset is incompatible.
+
+Open `RESULTS.md` for the main retrieval, logical understanding and diagnostic tables. Rows are grouped by execution mode, query IDs, contrast pair IDs and, for reranking, candidate pool. The `base` row is the original ranking of the same candidates. Scores use a 100-point scale with two decimals. Unavailable cells show an em dash. Use `comparison.csv` for full precision.
 
 Inspect `comparison.csv` and each run's `report.json`, `per_query.csv`, `summary.csv`, `contrast.csv` and `diagnostics.csv`. Compare identical query sets, pair selections and, for rerankers, candidate fingerprints. Separate replay from live runs. The primary scores are nDCG and Recall at 10 and 50, plus PairAcc@50. Supplementary metrics include MRR@10, MAP@100, Recall@100/1000, pMRR and witness coverage at 10/50/1000. An unrequested depth is blank. A valid short list has zero gain for missing positions. A failed query contributes zero and remains in the denominator. See [the protocol](ARCHITECTURE.md) for grouping and costs.
 
@@ -94,7 +96,7 @@ with create_method("abseeker", mode="replay", sample="smoke",
     print(method.run())
 ```
 
-Use a fresh directory when the recorded configuration or implementation digest changes. For an interrupted run with the same settings, repeat the original command. DCI keeps completed, timed-out and turn-limited launches under `runs/<digest>/launch.json` and retries launcher or agent errors. ABSeeker reuses all saved query traces under `traces/<digest>.json`. Its `evaluate` command reconstructs all three routes from these traces, including compatible older runs. It rewrites the ranking and reports in that directory. Copy an archived run first if those files must remain unchanged.
+Use a fresh directory when changing the agent or inference settings. For an interrupted run with the same settings, repeat the original command. DCI keeps completed, timed-out and turn-limited launches under `runs/<digest>/launch.json` and retries launcher or agent errors. ABSeeker reuses all saved query traces under `traces/<digest>.json`. Its `evaluate` command reconstructs all three routes from these traces, including compatible older runs. It rewrites the ranking and reports in that directory. Copy an archived run first if those files must remain unchanged.
 
 For either agent, use `python -m zhquest.evaluation RUN_DIR --output NEW_REPORT_DIR` to recompute metrics from previously exported rankings and states without invoking the model or rebuilding rankings. Treat all three ABSeeker routes as one exploration when reporting total inference cost.
 
@@ -255,7 +257,7 @@ Report scores in comparison tables and experiment analyses on a 100-point scale 
 
 ## Annotated composition
 
-The four CLI scripts below call the [composition package](zhquest/methods/composition/). The same methods are available through `create_method`. The dense paths reuse a completed Base run for the chosen backbone. The sparse paths need the full BGE-M3 Sparse document shards. Neither path can reconstruct its inputs from the Base ranking alone. Use the current C-SCIR release and the same locked model cache as the Base run.
+The three subcommands of [run_composition.py](run_composition.py) call the [composition package](zhquest/methods/composition/). The same methods are available through `create_method`. The dense paths reuse a completed Base run for the chosen backbone. The sparse paths need the full BGE-M3 Sparse document shards. Neither path can reconstruct its inputs from the Base ranking alone. Use the current C-SCIR release and the same locked model cache as the Base run.
 
 ```python
 from zhquest.methods import create_method
@@ -286,11 +288,11 @@ The runner uses the exact positive `text` of each ATOM in `queries.ast_json`. It
 
 ```bash
 # One query per template, all documents, with an independent score and export check.
-.venv/bin/python run_itlr_zhquest_v3.py \
+.venv/bin/python run_composition.py itlr \
   --systems bge-base bge-small bge-large qwen3-0.6b bge-m3-dense --per-template 1
 
 # Run all queries.
-.venv/bin/python run_itlr_zhquest_v3.py \
+.venv/bin/python run_composition.py itlr \
   --systems bge-large bge-m3-dense
 ```
 
@@ -306,10 +308,10 @@ For BoolDecomposed, at output depth `k=1000`, every atom retrieves `2k=2000` doc
 
 ```bash
 # Validate one query per template over the full corpus.
-.venv/bin/python run_booldecomposed_zhquest_v3.py --systems bge-large bge-m3-dense --per-template 1
+.venv/bin/python run_composition.py booldecomposed --systems bge-large bge-m3-dense --per-template 1
 
 # Start the full evaluation manually when ready.
-.venv/bin/python run_booldecomposed_zhquest_v3.py --systems bge-large bge-m3-dense
+.venv/bin/python run_composition.py booldecomposed --systems bge-large bge-m3-dense
 ```
 
 Outputs are written under `results/zhquest-3.4-booldecomposed-annotated-v1/`. Candidate diagnostics record the number of surviving and returned documents, how many candidates and provisional positives a root DIFF removed, and whether subtraction changes the returned order compared with left-side scores on the same survivors. The smoke run checks the candidate sets and scores with a separate dictionary implementation, and ranking exports are read back in both scopes. See [BoolQuestions §6.3](https://aclanthology.org/2024.findings-emnlp.156.pdf#page=8).
@@ -321,8 +323,8 @@ The adapter uses the four-table annotations and the completed 3.4 BGE-M3 Sparse 
 Q2 runs two CPT implementations. `cpt-paper-q2` pairs up to five nonzero terms per side and applies Eq. 6–8. `cpt-code-q2` follows the public `rank_intersection` implementation with `--CPT_topkterms 5` and `--CPT_lambda 1`, pairing up to 15 nonzero terms per side and using the raw product for query pair weights. Both implementations apply the square root of the document term-weight product and rank by the CPT score. The paper lists Addition and Max Pool as intersection ablations in §4.2.2. BGE-M3 replaces SPLADE's encoder and has no SPLADE vocabulary expansion. No domain fine-tuning is performed. Compare each variant against the same-query BGE-M3 Sparse Base results. See the [paper](https://arxiv.org/html/2501.07679v1#S3.SS2) and [author repository](https://github.com/littlewine/compositional-LSR).
 
 ```bash
-.venv/bin/python run_setcomp_lsr_zhquest_v3.py --per-template 1
-.venv/bin/python run_setcomp_lsr_zhquest_v3.py
+.venv/bin/python run_composition.py setcomp-lsr --per-template 1
+.venv/bin/python run_composition.py setcomp-lsr
 ```
 
 The first command checks scores and Top-1,000 exports with one query from each of Q2, Q3, Q4, Q8, and Q9. The second runs each CPT implementation on the 312 Q2 queries and each of alpha and beta on the 1,176 Q3, Q4, Q8, and Q9 queries. Results are saved under `results/zhquest-3.4-setcomp-lsr-v3/` by scope and variant. The `query_inputs.json` file records the exact text and tree for each selected query.
@@ -335,10 +337,10 @@ The runner builds a persistent first-order CSC index from the existing BGE-M3 Sp
 
 ```bash
 # Verify one query per template against the dense reference and check Top-1,000 export.
-.venv/bin/python run_recursive_lao_zhquest_v3.py --per-template 1
+.venv/bin/python run_composition.py setcomp-lsr --variants recursive-lao --per-template 1
 
 # Start the full evaluation manually.
-.venv/bin/python run_recursive_lao_zhquest_v3.py
+.venv/bin/python run_composition.py setcomp-lsr --variants recursive-lao
 ```
 
 ## LogiCoL
@@ -407,7 +409,7 @@ python run_rerank.py --base-systems bm25 --top-k 50 --output-dir results/zhquest
   --device cuda:0 --parser-device cuda:1 --methods nsir orlog
 ```
 
-To resume an interrupted run, repeat the same command. A complete `per_query/NNNNNN.json` checkpoint contains the query ID, candidate order, scores in that order, elapsed time and method trace. The runner verifies the configuration, candidate order and scores before reuse. Use a fresh output directory after a code fingerprint change. For completed runs, retain the parent `candidates.json` alongside the method directories and recompute reports without any weights.
+To resume an interrupted run, repeat the same command. A complete `per_query/NNNNNN.json` checkpoint contains the query ID, candidate order, scores in that order, elapsed time and method trace. The runner verifies the configuration, candidate order and scores before reuse. Choose a fresh output directory when changing the scoring algorithm or model inputs. For completed runs, retain the parent `candidates.json` alongside the method directories and recompute reports without any weights.
 
 ```bash
 python -m zhquest.evaluation results/zhquest-3.4-unified-rerank --output reports/rerank

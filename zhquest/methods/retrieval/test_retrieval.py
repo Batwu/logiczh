@@ -32,7 +32,7 @@ class RetrievalTests(unittest.TestCase):
         self.config["torch_threads"] = torch.get_num_threads()
 
     def test_bm25_same_index_for_tool_and_offline(self):
-        from agent_retrieval import BM25 as LiveBM25
+        from zhquest.methods.agents.retrieval import BM25 as LiveBM25
         spec = self.config["bm25"]
         self.assertEqual(spec, {"hmm": True, "k1": 1.2, "b": 0.75})
         docs, queries = ["电影 电影", "书", "电影 电影"], ["电影 电影", "未知"]

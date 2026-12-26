@@ -48,8 +48,7 @@ class CompositionTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.data = fixture()
         self.enterContext(patch.object(core, "load_dataset", return_value=self.data))
-        for name in ("booldecomposed", "itlr", "setcomp_lsr", "recursive_lao"):
-            self.enterContext(patch(f"run_{name}_zhquest_v3.OUTPUT", self.root / name))
+        self.enterContext(patch("run_composition.ROOT", self.root))
 
     def check_report(self, folder):
         metrics = read(folder)

@@ -9,42 +9,26 @@ import logging
 import platform
 import sys
 import time
-from pathlib import Path
 
 from zhquest.methods.config import DEFAULT_CONFIG, ROOT, configure_environment, device_name, load_config
-from zhquest.methods.cache import cache_dir, methods_hash
-from zhquest.methods.resources import choose_device, resolve_model
+from zhquest.methods.cache import cache_dir
+from zhquest.methods.resources import resolve_model
 from zhquest.methods.base import MethodInput, export_ranking
 
 configure_environment()
 
 import numpy as np
 import pyarrow.parquet as pq
-from zhquest.methods.encoding import (
-    encode_texts, model_max_length, pool_embeddings, tokenize, tokenize_texts, top_indices,
-)
-
 from zhquest.methods.retrieval.batch import BaseSearch
-from zhquest.methods.retrieval.bm25 import bm25_rank
-from zhquest.methods.retrieval.dense import dense_rank as _dense_rank, exact_dense_search
 from zhquest.data.dataset import load_dataset
 from zhquest.data.sampling import freeze_sample, select_queries
-from zhquest.io import atomic_json, digest, file_sha, now
+from zhquest.io import atomic_json, now
 
 from zhquest.evaluation.evaluator import finish_run
-from zhquest.evaluation.grouping import evaluate
-from zhquest.evaluation.metrics import METRICS, PRIMARY_METRICS, metrics_for_ranking
-from zhquest.evaluation.rankings import RANKING_SCHEMA
+from zhquest.evaluation.metrics import PRIMARY_METRICS
 from zhquest.evaluation.reports import write_csv
 
 LOG = logging.getLogger("experiment")
-
-
-def dense_rank(documents, query_texts, system, config, output, device_arg, offline=False, benchmark_size=0,
-               *, runtime_batch_size=None):
-    """Compatibility API for direct callers that provide a local model resolver."""
-    return _dense_rank(documents, query_texts, system, config, output, device_arg, offline, benchmark_size,
-                       runtime_batch_size=runtime_batch_size, resolver=resolve_model)
 
 
 def write_comparison(output, config):
@@ -150,15 +134,11 @@ def main(argv=None):
     search = BaseSearch(inputs, systems, config, output, full_output, device=args.device, offline=args.offline,
                         batch_size=args.runtime_batch_size, benchmark_size=args.benchmark,
                         stop_after_shards=args.m3_max_new_shards)
-    implementation_hash = digest([methods_hash(), file_sha(Path(__file__)), file_sha(ROOT / "zhquest/data/sampling.py")])
     for system in systems:
         folder = output / system
         folder.mkdir(exist_ok=True)
         metrics_path = folder / "metrics.json"
-        if metrics_path.is_file() and not args.benchmark:
-            completed = json.loads(metrics_path.read_text())
-            if completed["source_sha256"] != implementation_hash:
-                raise ValueError(f"Source changed since completed run: {system}; use a new experiment output directory")
+        if metrics_path.is_file() and (folder / "evaluation.json").is_file() and not args.benchmark:
             LOG.info("Skipping completed system: %s", system)
             continue
         started = time.perf_counter()
@@ -183,7 +163,7 @@ def main(argv=None):
             LOG.info("%s: verified exported Top-%d ranks and scores", system, config["top_k"])
         elapsed = time.perf_counter() - started
         summary = finish_run(folder, data, system, query_ids, config["top_k"], elapsed_seconds=elapsed)["summary"]
-        result = {"system": system, "completed_at_utc": now(), "source_sha256": implementation_hash,
+        result = {"system": system, "completed_at_utc": now(),
                   "elapsed_seconds": elapsed, "details": details, "summary": summary,
                   "limitations": ["Mixed annotations with incomplete relevance judgments", "Unjudged treated as zero for metric computation only", "Dense prefix truncation and full-text BM25 differ in input coverage"]}
         atomic_json(metrics_path, result)

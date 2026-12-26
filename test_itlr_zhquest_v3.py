@@ -1,7 +1,7 @@
 import unittest
 
-import itlr
-from run_itlr_zhquest_v3 import make_plans, reference_scores
+from zhquest.methods.composition import itlr
+from zhquest.methods.composition.itlr import make_plans, reference_scores
 
 
 class ZhQuestITLRTests(unittest.TestCase):

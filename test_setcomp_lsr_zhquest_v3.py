@@ -3,8 +3,8 @@ import unittest
 import numpy as np
 from scipy.sparse import csr_matrix
 
-from logic_composition import atom, binary
-from run_setcomp_lsr_zhquest_v3 import compose, cpt_scores, explicit_cpt, supported_queries
+from test_logic_composition import atom, binary
+from zhquest.methods.composition.setcomp import compose, cpt_scores, explicit_cpt, supported_queries
 
 
 class SetCompTests(unittest.TestCase):

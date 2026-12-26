@@ -10,10 +10,13 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
-from logic_rerankers import NSIR, nsir_vectors, parse_orlog, problog_score
-from m3_retrieval import colbert_block, document_representations, open_score_checkpoint, sparse_matrix
-from run_experiment import atomic_json, load_config, pool_embeddings
-from run_rerank import load_candidates
+from zhquest.methods.rerank.nsir import NSIR, nsir_vectors
+from zhquest.methods.rerank.orlog import parse_orlog, problog_score
+from zhquest.methods.retrieval.m3 import colbert_block, document_representations, open_score_checkpoint, sparse_matrix
+from zhquest.io import atomic_json
+from zhquest.methods.config import load_config
+from zhquest.methods.encoding import pool_embeddings
+from zhquest.data.candidates import load_candidates
 
 
 class ExtendedRetrievalTests(unittest.TestCase):

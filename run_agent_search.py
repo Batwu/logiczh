@@ -2,14 +2,10 @@
 import argparse
 from pathlib import Path
 
-import requests
-
 from zhquest.methods.config import AGENT_CONFIGS
 from zhquest.methods.agents import protocol
-from zhquest.methods.agents.abseeker import init_worker, parallel_records, run, run_query, run_worker_query
-from zhquest.methods.agents.abseeker_results import VALID_SUBMISSIONS, compare, evaluate, metrics
-from zhquest.methods.agents.episode import Episode, Replay, Runtime, hits, request_model
-from zhquest.methods.agents.retrieval import BM25, ZhQuestRetriever
+from zhquest.methods.agents.abseeker import run
+from zhquest.methods.agents.abseeker_results import compare
 
 DEFAULT = AGENT_CONFIGS["abseeker"]
 
@@ -26,7 +22,7 @@ def main(argv=None):
     parser.add_argument("mode", choices=["replay", "run", "evaluate", "compare"])
     parser.add_argument("--config", type=Path, default=DEFAULT)
     parser.add_argument("--agent", choices=protocol.AGENTS, default="abseeker")
-    parser.add_argument("--system", default="bm25")
+    parser.add_argument("--system", choices=["bm25"], default="bm25")
     parser.add_argument("--reading", choices=["full", "summary"], default="full")
     parser.add_argument("--query-id", help="Run a single canonical query")
     parser.add_argument("--sample", choices=["smoke", "logic", "full"], default="smoke")
@@ -34,7 +30,6 @@ def main(argv=None):
                         help="Concurrent query episodes (multiple workers support BM25)")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--runs", nargs="+", type=Path)
-    parser.add_argument("--device", default="cpu")
     parser.add_argument("--preview-tokenizer", type=Path)
     parser.add_argument("--model-tokenizer", type=Path)
     parser.add_argument("--upstream", type=Path)

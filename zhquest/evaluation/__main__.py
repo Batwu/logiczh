@@ -8,7 +8,7 @@ from zhquest.data.dataset import load_dataset
 from zhquest.data.validation import ROOT
 from .evaluator import score_saved
 from .legacy import score_legacy
-from .reports import write_csv
+from .reports import write_comparison, write_csv
 
 
 def discover(paths, legacy=False):
@@ -63,6 +63,7 @@ def recompute(folders, data, output, templates=None):
             report = score(folder, data, root / name, templates=templates)
             comparison.extend(comparison_rows(folder, name, report))
         write_csv(root / "comparison.csv", comparison)
+        write_comparison(root / "RESULTS.md", comparison)
         root.rename(output)
     print(f"Evaluated {len(folders)} runs, {len(comparison)} routes in {output}")
 

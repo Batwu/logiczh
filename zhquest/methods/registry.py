@@ -25,11 +25,6 @@ class MethodSpec:
     def needs_candidates(self):
         return self.family == "rerank"
 
-    def entrypoint(self, variant=None):
-        if variant is not None and variant not in self.variants:
-            raise ValueError(f"Unsupported variant for {self.name}: {variant}")
-        return "run_recursive_lao_zhquest_v3" if variant == "recursive-lao" else self.module
-
 
 DENSE = ("bge-small", "bge-base", "bge-large", "qwen3-0.6b", "qwen3-4b", "qwen3-8b",
          "m-e5-large-instruct", "gte-qwen2-1.5b")
@@ -44,10 +39,10 @@ _SPECS = (
     *(MethodSpec(key, "dense", "run_experiment") for key in DENSE),
     *(MethodSpec(key, "m3", "run_experiment") for key in M3),
     MethodSpec("logicol", "checkpoint", "run_logicol_zhquest_v3"),
-    MethodSpec("booldecomposed", "composition", "run_booldecomposed_zhquest_v3",
+    MethodSpec("booldecomposed", "composition", "run_composition",
                backbones=("bge-large", "bge-m3-dense")),
-    MethodSpec("itlr", "composition", "run_itlr_zhquest_v3", backbones=(*DENSE, "bge-m3-dense")),
-    MethodSpec("setcomp-lsr", "composition", "run_setcomp_lsr_zhquest_v3",
+    MethodSpec("itlr", "composition", "run_composition", backbones=(*DENSE, "bge-m3-dense")),
+    MethodSpec("setcomp-lsr", "composition", "run_composition",
                backbones=("bge-m3-sparse",), variants=SETCOMP),
     MethodSpec("abseeker", "agent", "run_agent_search", 50, ("bm25",),
                routes=("rrf_visible", "rrf_backend", "agent_ranking")),

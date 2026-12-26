@@ -10,10 +10,11 @@ import requests
 
 from zhquest.contracts import Dataset, Labels
 
-from agent_search import clipped_pmrr, rankings, submit
+from zhquest.methods.agents.protocol import clipped_pmrr, rankings, submit
 from agent_search_native import FINAL_RANKING, NativeLoop, ReplayStream
-from run_agent_search import Episode, Replay, Runtime, compare, evaluate, metrics
-from run_experiment import atomic_json, digest
+from zhquest.methods.agents.episode import Episode, Replay, Runtime
+from zhquest.methods.agents.abseeker_results import compare, evaluate, metrics
+from zhquest.io import atomic_json, digest
 
 
 def agent_data(gold, evidence=()):
@@ -191,7 +192,7 @@ class AgentSearchTests(unittest.TestCase):
         runtime.args = SimpleNamespace(endpoint="http://localhost:1/v1", context_window=None)
         runtime.key = None
         response = MagicMock(ok=True, is_redirect=False)
-        with patch("run_agent_search.requests.Session") as session:
+        with patch("zhquest.methods.agents.episode.requests.Session") as session:
             session.return_value.__enter__.return_value.get.return_value = response
             response.json.return_value = {"data": [{"id": "other", "max_model_len": 8},
                                                    {"id": "agent", "max_model_len": 32768}]}

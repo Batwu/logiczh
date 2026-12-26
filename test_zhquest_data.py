@@ -6,12 +6,12 @@ from pathlib import Path
 import tempfile
 import unittest
 
-import itlr
-import logic_composition as logic
-from run_experiment import DEFAULT_CONFIG, evaluate, load_config
-from run_itlr_zhquest_v3 import make_plans, reference_scores
-from run_setcomp_lsr_zhquest_v3 import supported_queries
-from zhquest.data.annotations import atoms, set_trees
+from zhquest.methods.composition import itlr
+from zhquest.methods.config import DEFAULT_CONFIG, load_config
+from zhquest.evaluation.grouping import evaluate
+from zhquest.methods.composition.itlr import make_plans, reference_scores
+from zhquest.methods.composition.setcomp import supported_queries
+from zhquest.data.annotations import atoms, set_trees, terms
 from zhquest.data.candidates import ranking_source
 from zhquest.data.dataset import load_dataset
 from zhquest.data.sampling import freeze_sample, select_pairs, select_queries
@@ -23,6 +23,8 @@ def truth(node, values):
     if node["op"] == "NOT":
         return not truth(node["arg"], values)
     left, right = truth(node["left"], values), truth(node["right"], values)
+    if node["op"] == "DIFF":
+        return left and not right
     return left and right if node["op"] == "AND" else left or right
 
 
@@ -78,13 +80,13 @@ class DatasetTests(unittest.TestCase):
             texts = [text for _, text in atoms(ast)]
             references += len(texts)
             self.assertEqual(itlr.terms(plan["tree"]), texts, qid)
-            self.assertCountEqual(logic.leaves(trees[qid]), texts, qid)
+            self.assertCountEqual(terms(trees[qid]), texts, qid)
             scores = dict(zip(texts, [.25, .4, .75]))
             self.assertAlmostEqual(itlr.score(plan["tree"], scores),
                                    reference_scores(ast, {k: scores[t] for k, t in atoms(ast)}), msg=qid)
             for bits in product((False, True), repeat=len(texts)):
                 values = dict(zip(texts, bits))
-                self.assertEqual(logic.truth(trees[qid], values), truth(ast, values), qid)
+                self.assertEqual(truth(trees[qid], values), truth(ast, values), qid)
         self.assertEqual(references, 8227)
         selected = supported_queries(data.queries, data.metadata, trees)
         self.assertEqual(Counter(data.metadata[q["id"]]["template_id"] for q in selected),

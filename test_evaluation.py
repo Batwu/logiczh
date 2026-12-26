@@ -252,7 +252,7 @@ class EvaluationTests(unittest.TestCase):
             score_saved(self.run, self.data, self.root / "invalid")
 
     def test_reranker_preserves_frozen_pool_and_fallback(self):
-        from run_rerank import run_method
+        from zhquest.methods.rerank.core import run_method
         from types import SimpleNamespace
         corpus = {d["id"]: d for d in self.data.corpus}
         pool = {"a": [[str(i), -i] for i in range(2, 52)]}
@@ -304,6 +304,12 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(rows[0]["negative_hit_at_50"], "")
         self.assertEqual(rows[0]["query_count"], "2")
         self.assertEqual(rows[0]["mode"], "replay")
+        table = (output / "RESULTS.md").read_text()
+        self.assertIn("replay · 2 题 · 0 对照题对", table)
+        self.assertIn("[run-001](run-001/per_query.csv)", table)
+        self.assertIn("PairAcc@50", table)
+        self.assertIn("Pair Coverage@50", table)
+        self.assertNotIn("### 组合逻辑理解", table)
         with self.assertRaises(FileExistsError):
             recompute(folders, self.data, output)
 

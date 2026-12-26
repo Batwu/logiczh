@@ -5,8 +5,10 @@ from pathlib import Path
 import numpy as np
 import pyarrow.parquet as pq
 
-from logic_composition import atom, binary
-from run_booldecomposed_zhquest_v3 import evaluate_removals, export_and_verify, score_queries
+from test_logic_composition import atom, binary
+from zhquest.evaluation.diagnostics import evaluate_removals
+from zhquest.methods.composition.core import export_and_verify
+from zhquest.methods.composition.booldecomposed import score_queries
 
 
 class BoolDecomposedTests(unittest.TestCase):

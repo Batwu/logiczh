@@ -1,45 +1,58 @@
+"""C-SCIR set operators on annotated atoms."""
 import unittest
+
 import numpy as np
-from logic_composition import parse_query, leaves, trap_text, compose, stable_order
+
+from zhquest.data.annotations import set_trees, terms
+from zhquest.methods.composition.booldecomposed import compose
+from zhquest.methods.encoding import top_indices
+
+
+def atom(text):
+    return {"op": "ATOM", "text": text}
+
+
+def binary(op, left, right):
+    return {"op": op, "left": left, "right": right}
+
+
+def set_view(tree):
+    return set_trees([{"id": "q"}], {"q": tree})["q"]
 
 
 class LogicCompositionTests(unittest.TestCase):
     def test_negation_scope(self):
-        a = parse_query("查找满足“甲”，但不同时满足“乙”和“丙”的电影。")
-        b = parse_query("查找满足“甲”，但既不满足“乙”也不满足“丙”的电影。")
-        self.assertEqual(a["right"]["op"], "AND")
-        self.assertEqual(b["right"]["op"], "OR")
-        self.assertEqual(trap_text(a["right"]), "同时满足“乙”和“丙”的电影")
+        for op in ("AND", "OR"):
+            right = binary(op, atom("乙"), atom("丙"))
+            tree = binary("AND", atom("甲"), {"op": "NOT", "arg": right})
+            self.assertEqual(set_view(tree), binary("DIFF", atom("甲"), right))
 
-    def test_reordered_surface_and_entity_parentheses(self):
-        t = parse_query("查找满足“甲”，并且还满足“有张敏 (演员)参演”或“乙”至少一项的电影。")
-        self.assertEqual(leaves(t), ["甲", "有张敏 (演员)参演", "乙"])
-        self.assertEqual(t["right"]["op"], "OR")
+    def test_preserve_entity_parentheses(self):
+        tree = binary("AND", atom("甲"), binary("OR", atom("有张敏 (演员)参演"), atom("乙")))
+        self.assertEqual(terms(set_view(tree)), ["甲", "有张敏 (演员)参演", "乙"])
 
-    def test_fail_closed(self):
+    def test_unbounded_negation(self):
         with self.assertRaises(ValueError):
-            parse_query("随便找找甲但不要乙")
+            set_view({"op": "NOT", "arg": atom("甲")})
 
     def test_literal_set_operations_and_scores(self):
         s = {"甲": np.array([.9, .8, .1, -.1]), "乙": np.array([.2, .7, .6, -.5])}
         m = {"甲": np.array([1, 1, 0, 0], bool), "乙": np.array([0, 1, 1, 0], bool)}
-        cases = [("查找同时满足“甲”和“乙”的电影。", [1], [1.5]),
-                 ("查找满足“甲”或“乙”至少一项的电影。", [0, 1, 2], [.9, .8, .6]),
-                 ("查找满足“甲”但不满足“乙”的电影。", [0], [.7])]
-        for text, ids, expected in cases:
-            mask, scores = compose(parse_query(text), s, m)
+        for op, ids, expected in [("AND", [1], [1.5]), ("OR", [0, 1, 2], [.9, .8, .6]), ("DIFF", [0], [.7])]:
+            mask, scores = compose(binary(op, atom("甲"), atom("乙")), s, m)
             self.assertEqual(np.flatnonzero(mask).tolist(), ids)
             np.testing.assert_allclose(scores[mask], expected)
 
     def test_or_does_not_use_missing_branch_score(self):
-        t = parse_query("查找满足“甲”或“乙”至少一项的电影。")
-        mask, s = compose(t, {"甲": np.array([-.5]), "乙": np.array([.9])},
+        tree = binary("OR", atom("甲"), atom("乙"))
+        mask, s = compose(tree, {"甲": np.array([-.5]), "乙": np.array([.9])},
                           {"甲": np.array([True]), "乙": np.array([False])})
-        self.assertTrue(mask[0]);self.assertEqual(s[0], -.5)
+        self.assertTrue(mask[0])
+        self.assertEqual(s[0], -.5)
 
     def test_stable_tie_order(self):
         values = np.array([.4, .7, .7], np.float32)
-        np.testing.assert_array_equal(stable_order(values), [1, 2, 0])
+        np.testing.assert_array_equal(top_indices(values, 3), [1, 2, 0])
 
 
 if __name__ == "__main__":

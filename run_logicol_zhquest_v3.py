@@ -10,13 +10,11 @@ import numpy as np
 
 from zhquest.data.dataset import load_dataset
 from zhquest.methods.base import MethodInput, export_ranking
-from zhquest.io import atomic_json, digest, file_sha, now
+from zhquest.io import atomic_json, digest, now
 from zhquest.methods.config import DEFAULT_CONFIG, ROOT, device_name, load_config
 from zhquest.methods.retrieval import document_text, retrieve
 from zhquest.methods.retrieval.logicol import Export, load_logicol, read_export
 from zhquest.evaluation.evaluator import finish_run
-from zhquest.evaluation.grouping import evaluate  # Public compatibility import.
-from zhquest.methods.cache import methods_hash
 from summarize_zhquest_v3_base import checked_ranks
 from zhquest.data.sampling import freeze_sample, select_queries
 
@@ -42,14 +40,11 @@ def run(checkpoint, output_dir=None, device="auto", batch_size=None, per_templat
     queries = select_queries(inputs.queries, data.metadata, per_template, config["seed"])
     doc_ids = [row["id"] for row in corpus]
     query_ids = [row["id"] for row in queries]
-    sources = {name: file_sha(ROOT / name) for name in
-               (Path(__file__).name, "run_experiment.py", "zhquest/data/sampling.py")}
-    sources["zhquest/methods"] = methods_hash()
     documents = [document_text(row) for row in corpus]
     texts = [row["text"] for row in queries]
     backend, settings = load_logicol(export, config, documents, texts, output, device, batch_size)
     settings.update(dataset_sha256=dataset["dataset_sha256"], scope=scope,
-                    query_ids_sha256=digest(query_ids), source_sha256=sources)
+                    query_ids_sha256=digest(query_ids))
     manifest = output / "config.json"
     if output.exists() and any(output.iterdir()):
         if not manifest.is_file() or json.loads(manifest.read_text()) != settings:
