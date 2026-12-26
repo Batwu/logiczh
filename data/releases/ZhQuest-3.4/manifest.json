@@ -1,0 +1,29 @@
+{
+  "dataset_version": "3.4",
+  "schema_version": 1,
+  "evaluation_version": "confirmed-tf-pair-macro-v1",
+  "split": "test",
+  "annotation": "mixed",
+  "source_sha256": "b35175b488ac977ce725e87ffddc1d9b95c9547f37d724c0b6e600810e2ef742",
+  "files": {
+    "README.md": {
+      "sha256": "2a066a1cfdea0c6da6db14fddfe6496a9c8be5a50edce1f441064662b1b74774"
+    },
+    "corpus/test.parquet": {
+      "sha256": "8d58208c1829fbce83c944555964b94017a0aa5df1f9642a49214b57cc43ca18",
+      "rows": 21514
+    },
+    "queries/test.parquet": {
+      "sha256": "ba2eff58e4d19a16414c79e73233bc9cfd51b25a8bf74fbd3d5660baff7381ce",
+      "rows": 3212
+    },
+    "qrels/test.parquet": {
+      "sha256": "345470db66df6ad94fb6fcf6c63f29371c469ba4b8b53741524649a5f30c02c8",
+      "rows": 236402
+    },
+    "contrast_pairs/test.parquet": {
+      "sha256": "8ac4340b5c9e9d20761fcddbca041a044c098c806aa0530deb9a0336aca7d856",
+      "rows": 3858
+    }
+  }
+}

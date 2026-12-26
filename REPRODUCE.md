@@ -1,5 +1,7 @@
 # Reproduction on ZhQuest v3
 
+These model commands target the original 3,222-query archive. The [ZhQuest 3.4 release](data/releases/ZhQuest-3.4/README.md) has a separate [build and validation guide](DATASET_SCHEMA.md) and 3,212 queries. Keep the two versions and their caches separate.
+
 See the [method index](README.md) for the entry points and experiment status. All runners use the same frozen ZhQuest v3 dataset. Place `zhquest-v3-mteb-test-unreviewed-20261129.zip` in the repository root. Its SHA-256 is `ed2089f03d9aab7dc1764866cb7bb15958dd23b68900f923da95139c689b0aab`. The runners validate the archive manifest and use all 21,514 documents and 3,222 canonical test queries for full runs. The dataset's candidate relevance labels are provisional.
 
 ## Original Base retrieval
