@@ -137,6 +137,18 @@ class AgentSearchTests(unittest.TestCase):
         self.assertEqual(json.loads(episode.visit(["zhquest://doc/Q1"], "阅读"))[0]["text"], "长文\n" + "长" * 300)
         self.assertEqual(episode.reads[0]["status"], "completed")
 
+    def test_rrf_breaks_ties_by_qid_without_changing_document_ids(self):
+        searches = []
+        for query, doc in [("A", "book:Q300"), ("B", "film:Q100")]:
+            hits = [{"id": "film:Q900"}, {"id": doc}]
+            searches.append({"query": query, "visible": hits, "backend": hits})
+        record = {"searches": searches, "ranking": ["book:Q300", "film:Q100"]}
+        expected = ["film:Q900", "film:Q100", "book:Q300"]
+        self.assertEqual(rankings(record), {
+            "rrf_visible": expected, "rrf_backend": expected,
+            "agent_ranking": ["book:Q300", "film:Q100"],
+        })
+
     def test_bad_final_still_has_rrf(self):
         record = {"searches": [{"query": "A", "visible": [{"id": "Q1"}],
                                 "backend": [{"id": "Q1"}, {"id": "Q2"}]}],
