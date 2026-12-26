@@ -76,7 +76,7 @@ def evaluate_files(folder, data, output, manifest, states, templates=None):
     if pairs is None:
         pairs = [pid for pid, pair in data.labels.pairs.items()
                  if pair["query_a"] in selected and pair["query_b"] in selected]
-    report = {"pair_ids_sha256": digest(sorted(pairs)), "evaluation_version": 2, "inputs": manifest,
+    report = {"pair_ids_sha256": digest(sorted(pairs)), "evaluation_version": 3, "inputs": manifest,
               "query_ids_sha256": digest(sorted(ids)),
               "templates": sorted({data.metadata[q]["template_id"] for q in ids}, key=lambda t: int(t[1:])),
               "summary": [], "contrast": [], "diagnostics": []}
@@ -86,18 +86,19 @@ def evaluate_files(folder, data, output, manifest, states, templates=None):
         for qid in ids:
             state = states[route, qid]
             ranking = orders[route, qid]
-            if state["status"] == "failed":
+            is_failed = state["status"] == "failed"
+            if is_failed:
                 failed.add(qid)
-                ranking = []
             rankings[qid] = ranking
             gold = data.labels.positive[qid]
-            scores = metrics_for_ranking(ranking, gold, k)
+            scores = metrics_for_ranking(ranking, gold, k, negatives=data.labels.negative.get(qid, ()),
+                                         failed=is_failed)
             if pool is not None:
                 candidates = [doc for doc, _ in pool[qid]]
-                scores.update(pool_metrics(ranking, gold, candidates, k))
+                scores.update(pool_metrics(ranking, gold, candidates, k, failed=is_failed))
                 if state["fallback"] and ranking != candidates:
                     raise ValueError("Fallback changed candidate order")
-                if k in (10, 50, 100, 1000) and scores[f"recall_at_{k}"] != scores["candidate_recall"]:
+                if not is_failed and k in (10, 50, 100, 1000) and scores[f"recall_at_{k}"] != scores["candidate_recall"]:
                     raise ValueError("Reranking changed candidate recall")
             rows.append({**state, **data.metadata[qid], "gold_count": len(gold), **scores})
         contrasts = contrast_scores(rankings, data.labels, k, pairs, failed)

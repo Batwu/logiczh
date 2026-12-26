@@ -85,11 +85,17 @@ def verify_metrics(path, recorded, recomputed):
     groups = {row["group"]: row for row in recorded}
     if len(groups) != len(recorded) or set(groups) != {row["group"] for row in recomputed}:
         raise ValueError(f"{path}: invalid metric groups")
+    # Pre-PairAcc summaries can still be audited and extended from their saved ranks.
+    has_pairs = any("pair_acc_at_50" in r or "pair_query_count" in r or "document_pair_count" in r for r in recorded)
     for row in recomputed:
         old = groups[row["group"]]
         if old["query_count"] != row["query_count"]:
             raise ValueError(f"{path}: query count mismatch for {row['group']}")
+        if has_pairs and any(old.get(key) != row.get(key) for key in ("pair_query_count", "document_pair_count")):
+            raise ValueError(f"{path}: pair count mismatch for {row['group']}")
         for key in METRICS:
+            if key == "pair_acc_at_50" and not has_pairs:
+                continue
             value = old.get(key)
             if row[key] is None and key in old and value is None:
                 continue
@@ -121,7 +127,8 @@ def summarize(output=OUTPUT):
                     or (name == "bm25" and config["bm25"] != original["bm25"])):
                 raise ValueError(f"{path}: Base configuration mismatch")
             ranks = checked_ranks(path.with_name("ranking.parquet"), query_ids, doc_ids, k)
-            _, summary = evaluate(ranks, doc_ids, queries, data.labels.positive, data.metadata, requested_k=k)
+            _, summary = evaluate(ranks, doc_ids, queries, data.labels.positive, data.metadata, requested_k=k,
+                                  negatives=data.labels.negative)
             verify_metrics(path, result["summary"], summary)
             details = result["details"]
             model = details.get("model", {})
@@ -153,16 +160,17 @@ def summarize(output=OUTPUT):
                      "revision": record["revision"], "input_limit": record["input_limit"], **row,
                      **{key: percentage_score(row[key]) for key in METRICS}}
                     for row in record["summary"])
-    headings = ["nDCG@10", "nDCG@50", "Recall@10", "Recall@50", "MRR@10", "MAP@100", "Recall@100", "Recall@1000"]
+    headings = ["nDCG@10", "nDCG@50", "Recall@10", "Recall@50", "PairAcc@50",
+                "MRR@10", "MAP@100", "Recall@100", "Recall@1000"]
     lines = ["# ZhQuest 3.4 Base 统一对比", "",
              f"同一冻结语料（{len(doc_ids):,} 篇）、主查询（{len(query_ids):,} 条）、显式 qrels（{dataset['qrel_count']:,} 条）。",
-             f"从 Top-{k:,} 排名复算八项指标并核对所有分组。未标注项在指标计算中按 0 处理。",
+             f"从 Top-{k:,} 排名复算适用指标并核对所有分组。PairAcc@50 仅按有显式正负例的查询等权平均，未标注文档不参与配对。",
              "指标以百分制展示，四舍五入保留两位小数。", "",
-             "| 方法 | 输入上限 | " + " | ".join(headings) + " |",
-             "|---|---|" + "---:|" * len(headings)]
+             "| 方法 | 输入上限 | 配对查询数 | " + " | ".join(headings) + " |",
+             "|---|---|---:|" + "---:|" * len(headings)]
     for row in rows:
         if row["group"] == "overall":
-            lines.append(f"| {row['system']} | {row['input_limit']} | "
+            lines.append(f"| {row['system']} | {row['input_limit']} | {row['pair_query_count']} | "
                          + " | ".join(str(row[key]) for key in METRICS) + " |")
     lines += ["", "尚无全量结果：" + ("、".join(pending) if pending else "无"), "",
               "同一系统若有多个已核验来源，按扩展目录、导入的 CUDA 目录、原始目录的顺序选取。"

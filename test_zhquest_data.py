@@ -53,6 +53,9 @@ class DatasetTests(unittest.TestCase):
         self.assertEqual(sum(map(len, labels.positive.values())), 49633)
         self.assertEqual(sum(map(len, labels.negative.values())), 186769)
         self.assertEqual(sum(not v for v in labels.negative.values()), 172)
+        missing = Counter(data.metadata[q]["template_id"] for q in labels.positive if not labels.negative[q])
+        self.assertEqual(missing, {"Q6": 115, "Q3": 57})
+        self.assertEqual(sum(len(p) * len(labels.negative[q]) for q, p in labels.positive.items()), 2806158)
         self.assertEqual(len(labels.witnesses), 51262)
         for pid, doc, a, b in labels.witnesses:
             self.assertIn(doc, labels.positive[a])

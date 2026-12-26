@@ -34,7 +34,7 @@ from zhquest.io import atomic_json, digest, file_sha
 
 from zhquest.evaluation.evaluator import finish_run
 from zhquest.evaluation.grouping import evaluate
-from zhquest.evaluation.metrics import METRICS, metrics_for_ranking
+from zhquest.evaluation.metrics import METRICS, PRIMARY_METRICS, metrics_for_ranking
 from zhquest.evaluation.rankings import RANKING_SCHEMA
 from zhquest.evaluation.reports import write_csv
 
@@ -371,14 +371,15 @@ def write_comparison(output, config):
             summaries.extend({"system": system, **r} for r in result["summary"])
     if summaries:
         write_csv(output / "comparison.csv", summaries)
-        lines = ["# 基础检索方法评测结果", "", "数值为 0–1。未标注项在指标计算中按 0 计分。", "",
-                 "| 方法 | 输入上限 | 查询数 | nDCG@10 | nDCG@50 | Recall@10 | Recall@50 |", "|---|---|---:|---:|---:|---:|---:|"]
+        lines = ["# 基础检索方法评测结果", "", "数值为 0–1。PairAcc 仅对有显式正负例的查询等权平均，未标注文档不参与配对。", "",
+                 "| 方法 | 输入上限 | 查询数 | 配对查询数 | nDCG@10 | nDCG@50 | Recall@10 | Recall@50 | PairAcc@50 |",
+                 "|---|---|---:|---:|---:|---:|---:|---:|---:|"]
         for system, result in by_system.items():
             r = next(r for r in result["summary"] if r["group"] == "overall")
             limit = result["details"].get("max_length")
             input_limit = f"{limit:,} tokens" if limit is not None else "全文"
-            scores = " | ".join(f"{r[m]:.4f}" if r.get(m) is not None else "—" for m in METRICS[:4])
-            lines.append(f"| {system} | {input_limit} | {r['query_count']} | {scores} |")
+            scores = " | ".join(f"{r[m]:.4f}" if r.get(m) is not None else "—" for m in PRIMARY_METRICS)
+            lines.append(f"| {system} | {input_limit} | {r['query_count']} | {r.get('pair_query_count', '—')} | {scores} |")
         lines += ["", "稠密模型按各自 tokenizer 截断，输入上限包含特殊符号及查询指令。", "", "分模板及是否含否定分组结果见 comparison.csv。运行配置、模型版本、耗时及截断统计见各方法 metrics.json。", ""]
         (output / "RESULTS.md").write_text("\n".join(lines))
 

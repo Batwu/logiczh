@@ -24,7 +24,11 @@ python -m zhquest.evaluation "$OLD_RUN" --legacy --output reports/prior
 
 Keep `evaluation.json`, `queries.parquet` and `ranking.parquet` together. Rerankers also need the parent directory's `candidates.json`. A root scan includes completed runs with evaluation manifests. Explicit legacy imports require the original frozen sample, settings, per-query CSV and method-specific diagnostics or checkpoints. Only the current release and the previous 3.4 manifest with identical tables are supported. The old 3,222-query dataset is incompatible.
 
-Inspect `comparison.csv` and each run's `report.json`, `per_query.csv`, `summary.csv`, `contrast.csv` and `diagnostics.csv`. Compare identical query sets, pair selections and, for rerankers, candidate fingerprints. Separate replay from live runs. The primary scores are nDCG and Recall at 10 and 50. Supplementary metrics include MRR@10, MAP@100, Recall@100/1000, pMRR and witness coverage at 10/50/1000. An unrequested depth is blank. A valid short list has zero gain for missing positions. A failed query contributes zero and remains in the denominator. See [the protocol](ARCHITECTURE.md) for grouping and costs.
+Inspect `comparison.csv` and each run's `report.json`, `per_query.csv`, `summary.csv`, `contrast.csv` and `diagnostics.csv`. Compare identical query sets, pair selections and, for rerankers, candidate fingerprints. Separate replay from live runs. The primary scores are nDCG and Recall at 10 and 50, plus PairAcc@50. Supplementary metrics include MRR@10, MAP@100, Recall@100/1000, pMRR and witness coverage at 10/50/1000. An unrequested depth is blank. A valid short list has zero gain for missing positions. A failed query contributes zero and remains in the denominator. See [the protocol](ARCHITECTURE.md) for grouping and costs.
+
+For within-query document pairs, `summary.csv` reports PairAcc@50 (`pair_acc_at_50`) and `diagnostics.csv` reports Pair Coverage@50 (`pair_coverage_at_50`). Both appear in `per_query.csv` and the offline `comparison.csv`. Compare each explicit positive against every explicit negative, preserving the original ranks of unjudged documents. Assign rank 51 to documents outside the first 50. A positive ahead earns 1, a negative ahead earns 0, and a tie earns 0.5. Coverage is the fraction of pairs with at least one document in the first 50.
+
+Average per query, then weight eligible queries equally. The full release has 3,040 eligible queries (`pair_query_count`) and 2,806,158 document pairs (`document_pair_count`). The 172 queries without explicit negatives remain in ordinary retrieval metrics. A valid empty list scores 0.5 for accuracy and 0 for coverage. A failed query scores 0 for both. Both fields are blank when the requested depth is below 50 or no queries qualify. Cross-query witness coverage uses the separate `coverage_at_50` column.
 
 For each route, `comparison.csv` includes `positive_hit_at_50` (higher is better) and `negative_hit_at_50` (lower is better). The K=50 rows of `contrast.csv` and the `contrast` section in `report.json` break these down by contrast type as `positive_hit` and `negative_hit`. Both use all eligible witnesses as the denominator. A document found on both sides counts in both rates and once in Coverage. Read the rates alongside coverage, returned lengths and failure rates. Existing rankings need no migration.
 
@@ -190,7 +194,7 @@ Start the full 3,212-query run manually after the smoke run exits. The full run 
 
 ## Unified Base results
 
-Run `python summarize_zhquest_v3_base.py` after Base jobs finish. It reads completed runs from the original and extended ZhQuest 3.4 Base directories and the imported `results/zhquest-3.4-qwen-cuda-4b-b2-8b-b1/` run, when present. It writes `results/zhquest-3.4-base-unified-v1/{RESULTS.md,comparison.csv,audit.json}`. It checks the release fingerprint and manifest, complete canonical query coverage, Top-1,000 rankings, and the eight metrics and all groups recomputed from the rankings. The audit records the source and execution settings, including batch size. Pending and benchmark-only systems are listed separately. For duplicate systems, source priority is extended, imported CUDA, then original.
+Run `python summarize_zhquest_v3_base.py` after Base jobs finish. It reads completed runs from the original and extended ZhQuest 3.4 Base directories and the imported `results/zhquest-3.4-qwen-cuda-4b-b2-8b-b1/` run, when present. It writes `results/zhquest-3.4-base-unified-v1/{RESULTS.md,comparison.csv,audit.json}`. It checks the release fingerprint and manifest, complete canonical query coverage, Top-1,000 rankings, and the recorded metrics and all groups against the nine recomputed metrics. Older summaries without PairAcc are checked on their original eight metrics. The audit records the source and execution settings, including batch size. Pending and benchmark-only systems are listed separately. For duplicate systems, source priority is extended, imported CUDA, then original.
 
 Report scores in comparison tables and experiment analyses on a 100-point scale with two decimal places. Multiply the original metric by 100 and round half up. Omit the percent sign. Compute differences and comparisons from the original precision. The Base comparison Markdown and CSV use this display scale. The audit and per-run metrics retain the original precision for recomputation.
 
@@ -208,7 +212,7 @@ The runner uses the exact positive `text` of each ATOM in `queries.ast_json`. It
   --systems bge-large bge-m3-dense
 ```
 
-Keep the completed Base results, offline model weights and document vector cache available. The runner uses the device, precision, pooling, query prefix and input budget recorded for the Base. BGE-M3 uses its official dense query head and reads the dense arrays from the joint document shards. Other dense models use the existing `documents.npy` and encode only the distinct atomic texts. Plans, metrics and Top-1,000 Parquet rankings are written under `results/zhquest-3.4-itlr-annotated-v1/`, with separate directories for smoke and full evaluation. The eight metric definitions match the 3.4 Base evaluator.
+Keep the completed Base results, offline model weights and document vector cache available. The runner uses the device, precision, pooling, query prefix and input budget recorded for the Base. BGE-M3 uses its official dense query head and reads the dense arrays from the joint document shards. Other dense models use the existing `documents.npy` and encode only the distinct atomic texts. Plans, metrics and Top-1,000 Parquet rankings are written under `results/zhquest-3.4-itlr-annotated-v1/`, with separate directories for smoke and full evaluation. The nine metric definitions match the 3.4 Base evaluator.
 
 ## BoolDecomposed with annotated ZhQuest 3.4 decomposition
 
@@ -287,7 +291,7 @@ Results go to `results/zhquest-3.4-logicol-v1/<epoch>-<digest>/<scope>/` by
 default. Use `--output-dir` for a specific run directory. Restart with the same
 settings to resume interrupted encoding. A changed checkpoint or query sample
 requires a separate directory. The evaluator verifies `ranking.parquet` after
-writing it. See `per_query.csv`, `summary.csv` and `metrics.json` for the eight shared
+writing it. See `per_query.csv`, `summary.csv` and `metrics.json` for the nine shared
 retrieval metrics. Scores are fractions in [0, 1].
 
 ## Shared candidate reranking

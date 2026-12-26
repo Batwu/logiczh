@@ -13,6 +13,20 @@ from run_experiment import evaluate, export_ranking
 
 
 class UnifiedBaseTests(unittest.TestCase):
+    def test_pair_accuracy_audit_with_historical_and_current_summaries(self):
+        meta = {"q": {"template_id": "Q1", "domain": "book", "has_not": False}}
+        _, summary = evaluate([[0, 1]], ["p", "n"], [{"id": "q"}], {"q": {"p"}}, meta,
+                              requested_k=50, negatives={"q": {"n"}})
+        self.assertEqual(summary[0]["pair_acc_at_50"], 1.0)
+        self.assertEqual(summary[0]["pair_query_count"], 1)
+        legacy = [{k: v for k, v in row.items()
+                   if k not in {"pair_acc_at_50", "pair_query_count", "document_pair_count"}} for row in summary]
+        report.verify_metrics("metrics.json", legacy, summary)
+        report.verify_metrics("metrics.json", summary, summary)
+        bad = [{**summary[0], "pair_acc_at_50": 0.5}, *summary[1:]]
+        with self.assertRaisesRegex(ValueError, "pair_acc_at_50 mismatch"):
+            report.verify_metrics("metrics.json", bad, summary)
+
     def test_refresh_includes_new_results_and_rejects_incompatible_sources(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
@@ -49,6 +63,7 @@ class UnifiedBaseTests(unittest.TestCase):
                       corpus, queries, metadata, Labels(gold, {}, {}, set()), dataset))):
                 report.summarize(output)
                 self.assertEqual(report.read_json(output / "audit.json")["pending"], ["new"])
+                self.assertIn("PairAcc@50", (output / "RESULTS.md").read_text())
                 imported = {**original, "output_dir": report.IMPORTED_QWEN,
                             "models": {"new": {"model_id": "new/model", "batch_size": 2}}}
                 save_result(imported, "new")

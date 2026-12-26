@@ -70,6 +70,66 @@ class EvaluationTests(unittest.TestCase):
         self.assertAlmostEqual(scores["ndcg_at_50"], 1 / (1 + 1 / 1.584962500721156))
         self.assertEqual(metrics_for_ranking([], {"1"}, 50)["ndcg_at_50"], 0)
 
+    def test_pairwise_top50_and_unjudged_positions(self):
+        positives, negatives = {"p", "q"}, {"n", "m"}
+        for docs, acc, coverage in (
+                (["p", "q", "n", "m"], 1, 1), (["n", "m", "p", "q"], 0, 1),
+                (["p", "n", "q", "m"], 0.75, 1), (["p", "n"], 0.625, 0.75),
+                (["n"], 0.25, 0.5), (["p"], 0.75, 0.5), ([], 0.5, 0),
+                (list(range(49)) + ["p", "n"], 0.75, 0.5),
+                (list(range(50)) + ["p", "n"], 0.5, 0)):
+            with self.subTest(docs=docs):
+                row = metrics_for_ranking(docs, positives, 1000, negatives=negatives)
+                self.assertEqual(row["pair_acc_at_50"], acc)
+                self.assertEqual(row["pair_coverage_at_50"], coverage)
+                self.assertEqual(row["document_pair_count"], 4)
+        for k, neg in ((49, negatives), (50, set())):
+            row = metrics_for_ranking(["p"], positives, k, negatives=neg)
+            self.assertIsNone(row["pair_acc_at_50"])
+            self.assertIsNone(row["pair_coverage_at_50"])
+
+    def test_pairwise_query_weighting_and_offline_reports(self):
+        self.data.labels.negative["a"] = {"3"}
+        self.export([("a", "1", 1, None), ("a", "2", 2, None), ("b", "1", 1, None)])
+        states = [query_state("a", 2), query_state("b", 1), query_state("c", 0)]
+        report = finish_run(self.run, self.data, "test", self.ids, 50, states=states)
+        groups = {row["group"]: row for row in report["summary"]}
+        overall, diag = groups["overall"], report["diagnostics"][0]
+        # a wins both pairs. b loses one and ties two. c has no explicit negatives.
+        self.assertEqual(overall["query_count"], 3)
+        for row in (overall, diag):
+            self.assertEqual(row["pair_query_count"], 2)
+            self.assertEqual(row["document_pair_count"], 5)
+        self.assertAlmostEqual(overall["pair_acc_at_50"], (1 + 1/3) / 2)
+        self.assertAlmostEqual(diag["pair_coverage_at_50"], (1 + 1/3) / 2)
+        self.assertAlmostEqual(groups["Q2"]["pair_acc_at_50"], 1/3)
+        self.assertIsNone(groups["with_negation"]["pair_acc_at_50"])
+        self.assertNotIn("pair_coverage_at_50", overall)
+        output = self.root / "paired"
+        recompute([self.run], self.data, output)
+        with (output / "comparison.csv").open(encoding="utf-8-sig") as f:
+            saved = next(csv.DictReader(f))
+        self.assertEqual(float(saved["pair_acc_at_50"]), overall["pair_acc_at_50"])
+        self.assertEqual(float(saved["pair_coverage_at_50"]), diag["pair_coverage_at_50"])
+        self.assertEqual(saved["pair_query_count"], "2")
+        self.assertEqual(saved["document_pair_count"], "5")
+        self.assertEqual(saved["pair_count"], "2")  # cross-query contrast pairs
+        subset = score_saved(self.run, self.data, self.root / "q2", templates=["Q2"])
+        self.assertEqual(subset["diagnostics"][0]["pair_query_count"], 1)
+        self.assertAlmostEqual(subset["summary"][0]["pair_acc_at_50"], 1/3)
+
+    def test_pairwise_valid_empty_vs_failed(self):
+        self.data.labels.negative["a"] = {"3"}
+        self.export([("b", "3", 1, None)])
+        states = [query_state("a", 0), query_state("b", 1, status="failed")]
+        report = finish_run(self.run, self.data, "test", ["a", "b"], 50, states=states)
+        groups = {row["group"]: row for row in report["summary"]}
+        self.assertEqual(groups["Q1"]["pair_acc_at_50"], 0.5)
+        self.assertEqual(groups["Q2"]["pair_acc_at_50"], 0)
+        self.assertEqual(groups["overall"]["pair_acc_at_50"], 0.25)
+        self.assertEqual(report["diagnostics"][0]["pair_coverage_at_50"], 0)
+        self.assertEqual(report["diagnostics"][0]["failure_rate"], 0.5)
+
     def test_pair_macro_coverage_clipping_and_scope(self):
         rankings = {"a": ["1"], "b": ["4"] + ["x"] * 9 + ["1"], "c": []}
         scores = contrast_scores(rankings, self.data.labels, 50)
@@ -158,6 +218,13 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(stats["candidate_recall"], 0.5)
         self.assertEqual(stats["pool_ndcg_at_50"], 1)
         self.assertEqual(stats["fallback_rate"], 1)
+        self.data.labels.negative["a"] = {"51"}
+        self.export([])
+        failed = finish_run(self.run, self.data, "nsir", ["a"], 50, candidate_sha256=digest(pool),
+                            states=[query_state("a", 0, status="failed")])
+        self.assertEqual(failed["summary"][0]["pair_acc_at_50"], 0)
+        self.assertEqual(failed["diagnostics"][0]["pair_coverage_at_50"], 0)
+        self.assertEqual(failed["diagnostics"][0]["candidate_recall"], 0.5)
         self.assertIsNone(pool_metrics(["z"], {"x"}, ["z"], 1)["pool_ndcg_at_10"])
         with self.assertRaises(ValueError):
             pool_metrics(["z"], {"x"}, ["x"], 1)

@@ -1,4 +1,4 @@
 """Primary metrics for ZhQuest experiments."""
-from zhquest.evaluation.metrics import METRICS
+from zhquest.evaluation.metrics import METRICS, PRIMARY_METRICS
 
-PRIMARY_METRICS = METRICS[:4]
+__all__ = ["METRICS", "PRIMARY_METRICS"]

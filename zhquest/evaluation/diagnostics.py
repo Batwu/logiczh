@@ -1,5 +1,5 @@
 """Operational statistics computed independently of retrieval quality."""
-from .grouping import mean
+from .grouping import mean, pair_counts
 
 
 def diagnostics(rows, k, elapsed_seconds=None):
@@ -8,6 +8,7 @@ def diagnostics(rows, k, elapsed_seconds=None):
     elapsed = mean(r["elapsed_seconds"] for r in rows)
     result = {
         "query_count": n, "requested_k": k, "run_failed": failed == n,
+        **pair_counts(rows), "pair_coverage_at_50": mean(r["pair_coverage_at_50"] for r in rows),
         "failure_rate": failed / n, "fallback_rate": mean(r["fallback"] for r in rows),
         "mean_returned": mean(r["returned_count"] for r in rows),
         "empty_rate": mean(r["returned_count"] == 0 for r in rows),
