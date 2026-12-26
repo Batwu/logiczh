@@ -75,6 +75,12 @@ class MethodTests(unittest.TestCase):
             output = method.run()
             with patch("zhquest.methods.retrieval.bm25.BM25.build_index", side_effect=AssertionError("ranked twice")):
                 self.assertEqual(method.run(), output)
+            for name in ("ranking.parquet", "queries.parquet"):
+                with self.subTest(missing=name):
+                    missing = output / "bm25" / name
+                    missing.unlink()
+                    self.assertEqual(method.run(), output)
+                    self.assertTrue(missing.is_file())
         report = score_saved(output / "bm25", inputs, self.folder / "offline")
         self.assertEqual(report["summary"][0]["recall_at_50"], 1)
 
@@ -158,6 +164,12 @@ class MethodTests(unittest.TestCase):
             empty.assert_called_once_with("cuda:1")
             with self.assertRaisesRegex(RuntimeError, "index"):
                 choose_device("cuda:2")
+
+    def test_bge_large_download_includes_pinned_weights(self):
+        spec = load_config()["models"]["bge-large"]
+        with patch("huggingface_hub.snapshot_download") as download:
+            resolve_model("bge-large", spec)
+        self.assertIn("pytorch_model.bin", download.call_args.kwargs["allow_patterns"])
 
     def test_frozen_revision_and_offline_resolution(self):
         spec = {"model_id": "model", "lock_key": "shared"}

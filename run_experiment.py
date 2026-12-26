@@ -31,13 +31,19 @@ from zhquest.evaluation.reports import write_csv
 LOG = logging.getLogger("experiment")
 
 
+def is_complete(folder):
+    return all((folder / name).is_file() for name in (
+        "metrics.json", "evaluation.json", "ranking.parquet", "queries.parquet",
+    ))
+
+
 def write_comparison(output, config):
     summaries = []
     by_system = {}
     for system in config["systems"]:
-        path = output / system / "metrics.json"
-        if path.is_file():
-            result = json.loads(path.read_text())
+        folder = output / system
+        if is_complete(folder):
+            result = json.loads((folder / "metrics.json").read_text())
             by_system[system] = result
             summaries.extend({"system": system, **r} for r in result["summary"])
     if summaries:
@@ -138,7 +144,7 @@ def main(argv=None):
         folder = output / system
         folder.mkdir(exist_ok=True)
         metrics_path = folder / "metrics.json"
-        if metrics_path.is_file() and (folder / "evaluation.json").is_file() and not args.benchmark:
+        if not args.benchmark and is_complete(folder):
             LOG.info("Skipping completed system: %s", system)
             continue
         started = time.perf_counter()

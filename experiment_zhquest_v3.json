@@ -22,6 +22,7 @@
     },
     "bge-large": {
       "model_id": "BAAI/bge-large-zh-v1.5",
+      "extra_files": ["pytorch_model.bin"],
       "pooling": "cls",
       "dimension": 1024,
       "batch_size": 32,
