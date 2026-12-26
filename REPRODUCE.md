@@ -394,7 +394,9 @@ python run_rerank.py --base-systems bm25 --top-k 50 --output-dir results/zhquest
   --device cuda:0 --parser-device cuda:1 --methods nsir orlog
 ```
 
-To resume an interrupted run, repeat the same command. A complete `per_query/NNNNNN.json` checkpoint contains the query ID, candidate order, scores in that order, elapsed time and method trace. The runner verifies the configuration, candidate order and scores before reuse. Choose a fresh output directory when changing the scoring algorithm or model inputs. For completed runs, retain the parent `candidates.json` alongside the method directories and recompute reports without any weights.
+For BGE and Qwen3, `--batch-size` sets the initial number of query–document pairs per forward pass (default 2). Within each Base pool, the runner tokenizes pending pairs, sorts them by decreasing input length after truncation, and pads each batch to its longest sequence. A batch can span queries. On an out-of-memory error the runner halves the batch size and retries the same pairs, stopping if a single pair still fails. The runner restores scores to their original candidate slots before sorting each query. Batch composition can slightly affect floating-point scores. NS-IR and OrLog keep their per-query scheduling.
+
+To resume an interrupted run, repeat the same command. A complete `per_query/NNNNNN.json` checkpoint contains the query ID, candidate order, scores in that order, elapsed time and method trace. Each query is saved once all its scores are available. Incomplete queries are recomputed. For cross-query batches, `trace.timing=amortized_per_pair` identifies elapsed time allocated to each query by its share of preparation and batch inference. The runner verifies the configuration, candidate order and scores before reuse. Choose a fresh output directory when changing the scoring algorithm or model inputs. For completed runs, retain the parent `candidates.json` alongside the method directories and recompute reports without any weights.
 
 ```bash
 python -m zhquest.evaluation results/zhquest-3.4-unified-rerank --output reports/rerank

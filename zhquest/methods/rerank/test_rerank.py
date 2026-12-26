@@ -15,6 +15,7 @@ from zhquest.methods import MethodInput, QueryResult, create_method, write_resul
 from zhquest.methods.registry import RERANKERS
 from . import batch, models, nsir, orlog
 from .core import iter_results
+from .pointwise import PointwiseReranker, QWEN_PREFIX, QWEN_SUFFIX
 
 
 class RerankingTests(unittest.TestCase):
@@ -91,6 +92,50 @@ class RerankingTests(unittest.TestCase):
             self.assertEqual(saved["trace"]["fallback"], reason)
             self.assertEqual(saved["scores_in_base_order"], list(range(50)))
 
+    def test_pointwise_global_batches_restore_slots_and_resume(self):
+        # Both queries share document IDs, with different input orders and scores.
+        pool = {"a": [["0", 5], ["1", 4], ["2", 3]], "b": [["2", 3], ["0", 2], ["1", 1]]}
+        inputs = MethodInput.for_candidates(self.queries, self.docs, pool)
+        lengths = {"a": [5, 9, 6], "b": [8, 3, 4]}
+        values = {"a": [2, 1, 2], "b": [1, 3, 2]}
+        for method in ("bge-reranker-v2-m3", "qwen3-reranker-4b"):
+            with self.subTest(method=method), patch("zhquest.methods.rerank.pointwise.LoadedModel"):
+                scorer = PointwiseReranker(method, "cpu", True, 4)
+                partial = self.root / method
+                batches = []
+
+                def tokenize(pairs):
+                    return [[values[q][int(text[-1])]] * lengths[q][int(text[-1])] for q, text in pairs]
+
+                def forward(ids):
+                    batches.append(list(map(len, ids)))
+                    if len(ids) > 2:
+                        raise torch.OutOfMemoryError("test")
+                    if batches[-1] == [4, 3]:
+                        raise RuntimeError("interrupted")
+                    return [row[0] for row in ids]
+
+                with patch.object(scorer, "_tokenize", side_effect=tokenize), \
+                        patch.object(scorer, "_forward", side_effect=forward), \
+                        patch("zhquest.methods.rerank.pointwise.empty_device_cache") as clear:
+                    with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                        list(iter_results(method, scorer, inputs, partial))
+                    self.assertEqual(batches, [[9, 8, 6, 5], [9, 8], [6, 5], [4, 3]])
+                    clear.assert_called_once()
+                    self.assertTrue((partial / "000000.json").is_file())
+                    self.assertFalse((partial / "000001.json").exists())
+                    batches.clear()
+                    results = list(iter_results(method, scorer, inputs, partial))
+                    self.assertEqual(batches, [[8, 4, 3], [8], [4], [3]])
+                    self.assertEqual([r.query_id for r in results], ["a", "b"])
+                    self.assertEqual([r.doc_ids for r in results], [["0", "2", "1"], ["1", "2", "0"]])
+                    self.assertEqual([r.scores for r in results], [[2, 2, 1], [3, 2, 1]])
+                    path = partial / "000001.json"
+                    self.assertEqual(json.loads(path.read_text())["scores_in_base_order"], [2, 1, 3])
+                    batches.clear()
+                    list(iter_results(method, scorer, inputs, partial))
+                    self.assertEqual(batches, [])
+
     def test_stable_ties_and_invalid_checkpoints(self):
         pool = {"a": [["3", 1], ["1", 2], ["0", 3]]}
         inputs = MethodInput.for_candidates(self.queries[:1], self.docs, pool)
@@ -119,8 +164,6 @@ class RerankingTests(unittest.TestCase):
 
 class ModelTests(unittest.TestCase):
     def test_reranker_inputs(self):
-        from .pointwise import PointwiseReranker, QWEN_PREFIX, QWEN_SUFFIX
-
         docs = [{"title": "甲", "text": "正文"}]
         with patch("zhquest.methods.rerank.pointwise.LoadedModel") as loader:
             loaded = loader.return_value
@@ -139,13 +182,15 @@ class ModelTests(unittest.TestCase):
             loaded.binary_scores.assert_called_once_with([[41, 5, 6, 42]], "no", "yes")
         with patch("zhquest.methods.rerank.pointwise.LoadedModel") as loader:
             loaded = loader.return_value
-            loaded.tokenizer.return_value.to.return_value = {}
+            loaded.tokenizer.return_value = {"input_ids": [[5, 6]]}
+            loaded.tokenizer.pad.return_value.to.return_value = {}
             loaded.model.return_value.logits = torch.tensor([.25])
             reranker = PointwiseReranker("bge-reranker-v2-m3", "cpu", True, 1)
             self.assertEqual(reranker.score("题面", docs), ([.25], {}))
             loader.assert_called_once_with("bge-reranker-v2-m3", "classifier", "cpu", True)
             self.assertEqual(loaded.tokenizer.call_args.kwargs["max_length"], 8192)
             self.assertEqual(loaded.tokenizer.call_args.args, (["题面"], ["甲\n正文"]))
+            loaded.tokenizer.pad.assert_called_once_with({"input_ids": [[5, 6]]}, padding=True, return_tensors="pt")
             self.assertIsNone(reranker.info["instruction"])
 
     def test_orlog_parser_judge_and_problog(self):
