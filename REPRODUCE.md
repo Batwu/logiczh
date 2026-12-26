@@ -387,6 +387,8 @@ retrieval metrics. Scores are fractions in [0, 1].
 
 ## Shared candidate reranking
 
+The [reranking package](zhquest/methods/rerank/) runs all four methods through the same [pool preparation](zhquest/methods/rerank/batch.py) and [per-query scoring and recovery](zhquest/methods/rerank/core.py) code. The Python example above accepts any of `bge-reranker-v2-m3`, `qwen3-reranker-4b`, `nsir` or `orlog`. With multiple Base systems in one CLI invocation, each method loads its weights once and processes the pools separately.
+
 Install `requirements-extended.txt` to use the logical rerankers. The CLI defaults to the two general rerankers and Top-50. The comparisons below explicitly use BM25 Top-50. Use any completed Base system listed in the configured `systems`. The runner looks for rankings in the extended and original Base output directories. For exported runs on another machine, supply one or more `--base-dir` directories containing `dataset.json` and the per-system result folders.
 
 ```bash
@@ -400,6 +402,13 @@ python run_rerank.py --base-systems bm25 --top-k 50 --output-dir results/zhquest
 # Add the logical methods using exactly the same candidates.
 python run_rerank.py --base-systems bm25 --top-k 50 --output-dir results/zhquest-3.4-unified-rerank --per-template 2 \
   --device cuda:0 --parser-device cuda:1 --methods nsir orlog
+```
+
+To resume an interrupted run, repeat the same command. A complete `per_query/NNNNNN.json` checkpoint contains the query ID, candidate order, scores in that order, elapsed time and method trace. The runner verifies the configuration, candidate order and scores before reuse. Use a fresh output directory after a code fingerprint change. For completed runs, retain the parent `candidates.json` alongside the method directories and recompute reports without any weights.
+
+```bash
+python -m zhquest.evaluation results/zhquest-3.4-unified-rerank --output reports/rerank
+python -m unittest zhquest.methods.rerank.test_rerank test_extended_retrieval test_evaluation
 ```
 
 Each Base and K combination freezes query IDs, corpus IDs, original order, source ranking hash, and dataset fingerprint in `candidates.json`. All selected methods rerank those exact candidates. Ties preserve Base order. `--methods base` scores the unmodified candidate order without inference. Omit `--per-template` for full evaluation and use the same `--top-k` across methods in each comparison. Each method writes per-query checkpoints, original candidate coverage, rankings, and all applicable metrics. Recall at the pool depth must equal candidate recall. The comparison CSV includes all completed methods sharing the frozen pool, including methods run in separate invocations. Use a separate `--output-dir` when changing a method's inference settings. Full Qwen 32B weights require a high-memory device and substantially more disk; `--parser-device` can place the parser separately from the predicate model.

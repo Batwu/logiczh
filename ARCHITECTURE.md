@@ -37,7 +37,7 @@ flowchart TB
 
 ### 目录与迁移边界
 
-模型方法层第二阶段将 13 项全库检索迁入 [retrieval/](zhquest/methods/retrieval/)，第三阶段将 3 项组合逻辑检索迁入 [composition/](zhquest/methods/composition/)。第四阶段将 2 项智能体检索的运行和评测衔接迁入 [agents/](zhquest/methods/agents/)。根目录保留原命令行入口和上游运行环境适配器。4 项重排仍通过第一阶段的公共接口调用原执行流程。
+模型方法层第二阶段将 13 项全库检索迁入 [retrieval/](zhquest/methods/retrieval/)，第三阶段将 3 项组合逻辑检索迁入 [composition/](zhquest/methods/composition/)。第四阶段将 2 项智能体检索的运行和评测衔接迁入 [agents/](zhquest/methods/agents/)。第五阶段将 4 项候选重排迁入 [rerank/](zhquest/methods/rerank/)。至此，22 项方法均已按执行方式归入对应子目录。根目录保留原命令行入口、兼容导入和上游运行环境适配器。
 
 ```text
 zhquest/
@@ -82,6 +82,13 @@ zhquest/
       protocol.py        # 提示词、工具定义、提交校验和 RRF
       abseeker_results.py # 三路排名、探索和提交诊断、运行对比
       dci.py             # 语料导出、隔离执行、路径解析与失败状态
+    rerank/
+      batch.py           # 冻结多个 Base 候选池、按方法加载模型、汇总对比
+      core.py            # 逐题打分与恢复、稳定排序、回退和评测导出
+      models.py          # 二分类 token 概率和贪心生成
+      pointwise.py       # BGE 分类器、Qwen3 指令与 yes/no 打分
+      nsir.py            # 一阶逻辑式、最优传输与连接词约束
+      orlog.py           # 谓词解析、事实判断和 ProbLog 推理
   evaluation/
     __main__.py          # 离线批量复算和跨运行汇总
     evaluator.py         # 在线导出后和离线评测共用入口
@@ -121,10 +128,10 @@ logicol/                 # 保留独立训练、导出和训练数据依赖
 | 16 | Set-Comp LSR | `setcomp-lsr` | [稀疏组合](zhquest/methods/composition/setcomp.py)和[递归 LAO](zhquest/methods/composition/recursive_lao.py)作为同一方法的不同变体 |
 | 17 | DCI-Agent-Lite | `dci-agent-lite` | [DCI 运行适配](zhquest/methods/agents/dci.py)，保留只读语料目录、运行隔离、超时、路径解析和失败状态 |
 | 18 | ABSeeker | `abseeker` | [调度](zhquest/methods/agents/abseeker.py)和[轨迹评测](zhquest/methods/agents/abseeker_results.py)，保留检索、阅读、提交及三路排名 |
-| 19 | BGE-Reranker-v2-m3 | `bge-reranker-v2-m3` | [通用重排器](rerank_models.py)，对冻结候选逐对打分 |
+| 19 | BGE-Reranker-v2-m3 | `bge-reranker-v2-m3` | [通用重排器](zhquest/methods/rerank/pointwise.py)，对冻结候选逐对打分 |
 | 20 | Qwen3-Reranker-4B | `qwen3-reranker-4b` | 同一打分接口，保留 yes/no 提示词及分数计算 |
-| 21 | NS-IR | `nsir` | [NS-IR](logic_rerankers.py)，保留逻辑式生成、对齐、打分和回退记录 |
-| 22 | OrLog | `orlog` | [OrLog](logic_rerankers.py)，保留谓词解析、概率推理和回退记录 |
+| 21 | NS-IR | `nsir` | [NS-IR](zhquest/methods/rerank/nsir.py)，保留逻辑式生成、对齐、打分和回退记录 |
+| 22 | OrLog | `orlog` | [OrLog](zhquest/methods/rerank/orlog.py)，保留谓词解析、概率推理和回退记录 |
 
 ### 全库检索的复现约定
 
@@ -148,7 +155,7 @@ logicol/                 # 保留独立训练、导出和训练数据依赖
 | BGE-Reranker-v2-m3 | `(query, document)` 文本对 |
 | Qwen3-Reranker-4B | `<Instruct>: {B}\n<Query>: {query}\n<Document>: {document}` |
 
-Qwen3-Embedding 和 LogiCoL 在 `Query:` 后直接拼接查询，E5 和 GTE 多一个空格。[Qwen3-Reranker](rerank_models.py) 在表中输入外保留系统提示和回答模板，继续用 no / yes 两个 token 的分数计算相关性。智能体和组合逻辑重排的专用提示词保持原样。
+Qwen3-Embedding 和 LogiCoL 在 `Query:` 后直接拼接查询，E5 和 GTE 多一个空格。[Qwen3-Reranker](zhquest/methods/rerank/pointwise.py) 在表中输入外保留系统提示和回答模板，继续用 no / yes 两个 token 的分数计算相关性。智能体和组合逻辑重排的专用提示词保持原样。
 
 #### 全库编码与检索
 
@@ -214,6 +221,24 @@ Qwen3-Embedding 和 LogiCoL 在 `Query:` 后直接拼接查询，E5 和 GTE 多�
 
 [共享回归测试](zhquest/methods/agents/test_agents.py)覆盖输入字段、断点恢复、身份校验、写锁、空榜、独立路径状态和离线复算。运行及历史轨迹复算见[复现指南](REPRODUCE.md#agent-retrieval)。
 
+### 第五阶段的候选重排
+
+[命令行](run_rerank.py)和 `create_method` 共用[批量入口](zhquest/methods/rerank/batch.py)。Python 接口一次指定一个方法和一个 Base，默认使用 BM25。命令行可指定多个 Base 和方法，默认运行两种通用重排。每个候选池同时输出保留原顺序和原分数的 `base` 对照。
+
+1. **冻结候选。** [数据层](zhquest/data/candidates.py)从已完成的 Base 排名读取每题前 K 篇，默认 K 为 50。核对数据指纹、连续名次、互异且合法的文档 ID、有限分数。某题不足 K 篇时停止。每个 Base 按 K 和抽样范围独立保存 `sample.json` 与 `candidates.json`。`--prepare-only` 在这一步结束，不加载权重。
+2. **按方法打分。** 一个打分器依次处理本次选中的各个候选池。`score(query, documents)` 只接收题面及按原顺序排列的本题文档（`id`、`title`、`text`），按相同顺序返回分数和诊断记录。Base 分数只供宿主记录和回退。完成或异常退出时释放打分器，清理 NS-IR 表示缓存及设备缓存。
+3. **恢复和导出。** [公共流程](zhquest/methods/rerank/core.py)核对运行配置。每题原子写入 `per_query/NNNNNN.json`，记录查询 ID、原顺序、原顺序下的分数、耗时及 `trace`。恢复时复核查询 ID、候选顺序、分数数量和有限性。分数降序排列，同分保持原顺序。显式回退保留 Base 排名和分数，状态记为完成并报告回退原因。推理异常或非法分数会中止运行，已完成的逐题断点可复用。
+4. **统一评测。** 逐题输出 `QueryResult` 并分批写入排名。评测层校验候选指纹、集合及回退顺序。`comparison.csv` 汇总该池下设置匹配的已完成方法。离线复算需要保留上一级的 `candidates.json`，无需加载模型或重放逐题推理。
+
+| 打分器 | 保留的输入和模型用法 | 分数与回退 |
+| --- | --- | --- |
+| BGE-Reranker-v2-m3 | 无指令的查询与“标题 + 换行 + 正文”文本对，最多 8,192 token | 直接使用分类器输出的 logit |
+| Qwen3-Reranker-4B | 指令 B、原系统提示和回答模板，文档拼接同上，总长最多 8,192 token | 在末位 `no`、`yes` 两个 logits 上做 softmax，取 `yes` 概率 |
+| NS-IR | Qwen2.5-32B-Instruct 分别生成查询和候选的一阶逻辑式，BGE-large-zh-v1.5 编码原文和逻辑式，最多 512 token | 沿用精确最优传输和连接词约束，LA、CC 两项余弦各映射至 [0, 1] 后相加。任一逻辑式为空则整题回退 |
+| OrLog | 保留 Parametric+。Qwen2.5-32B-Instruct 解析查询，Qwen2.5-7B-Instruct 按文档、谓词顺序判断事实，正文按标题和提示剩余空间截断，总长最多 2,048 token | 取 `False`、`True` 二分类中的 `True` 概率，按原布尔式用 ProbLog 推理。解析无效则整题回退，解析输出和可用的谓词概率写入 `trace` |
+
+两种逻辑方法共用[解析模型加载和生成代码](zhquest/methods/rerank/models.py)，保留各自中文提示词，输入上限 2,048 token，贪心生成最多 512 个新 token。`parser_device` 可与打分设备分开。模型版本、精度及填充方向由[公共资源层](zhquest/methods/resources.py)管理。原有 [rerank_models.py](rerank_models.py) 和 [logic_rerankers.py](logic_rerankers.py) 保留兼容导入。见[回归测试](zhquest/methods/rerank/test_rerank.py)和[重排复现命令](REPRODUCE.md#shared-candidate-reranking)。
+
 ### 公共接口与配置
 
 ```python
@@ -247,7 +272,7 @@ with create_method("bm25", device="cpu", offline=True) as method:
 | 全库检索 | 文档、文本查询、权重与编码设置 | 可按批构建表示或复用已有索引。M3 三种模式满足相同加载条件时可以一次编码，分别产出三份排名 |
 | 逻辑组合 | 文档、查询、显式授权的逻辑树、原子及对应表示 | 每个变体声明模板范围与所需表示。保留 3.4 原始 AND、OR、NOT 嵌套与否定作用域，单独验证旧版 DIFF 算子的适配。仅有 Top-K 排名无法恢复 ITLR 的全库原子分数 |
 | 智能体检索 | 文本查询、受限的语料访问工具、执行预算 | 保留工具轨迹与终止原因。一次 ABSeeker 运行派生 `rrf_visible`、`rrf_backend`、`agent_ranking`，分别计分 |
-| 候选重排 | 文本查询、候选文档、原始顺序及分数 | [四种打分器](run_rerank.py)共用一份固定候选，不能增删文档。同分或明确回退时保留原顺序 |
+| 候选重排 | 文本查询、候选文档、原始顺序及分数 | [四种打分器](zhquest/methods/rerank/core.py)共用一份固定候选，不能增删文档。同分或明确回退时保留原顺序 |
 
 ## 3. 数据边界与依赖
 

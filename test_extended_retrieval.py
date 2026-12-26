@@ -113,8 +113,8 @@ class ExtendedRetrievalTests(unittest.TestCase):
         )
         forms = ["甲∧乙", "甲∨乙", "非甲⊕¬乙", "甲" * 509 + "⊕"]
         self.addCleanup(NSIR.represent.cache_clear)
-        with patch("logic_rerankers.cached_generation", side_effect=forms), patch(
-            "logic_rerankers.nsir_vectors", side_effect=lambda text, fol, weights: torch.column_stack((fol, weights))
+        with patch("zhquest.methods.rerank.nsir.cached_generation", side_effect=forms), patch(
+            "zhquest.methods.rerank.nsir.nsir_vectors", side_effect=lambda text, fol, weights: torch.column_stack((fol, weights))
         ):
             encoded = [scorer.represent(str(index), "检索查询") for index in range(len(forms))]
 

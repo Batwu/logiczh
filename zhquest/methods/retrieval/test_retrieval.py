@@ -90,32 +90,6 @@ class RetrievalTests(unittest.TestCase):
                 self.assertEqual([c.args for c in encode.call_args_list],
                                  [(["\n 原文 "], "documents"), ([prefix + "题面"], "queries")])
 
-    def test_reranker_inputs(self):
-        from rerank_models import PointwiseReranker, QWEN_PREFIX, QWEN_SUFFIX
-
-        docs = [{"title": "甲", "text": "正文"}]
-        with patch("rerank_models.LoadedModel") as loader:
-            loaded = loader.return_value
-            tok = loaded.tokenizer
-            tok.encode.side_effect = [[41], [42]]
-            tok.return_value = {"input_ids": [[5, 6]]}
-            loaded.binary_scores.return_value = [.75]
-            reranker = PointwiseReranker("qwen3-reranker-4b", "cpu", True, 1)
-            self.assertEqual(reranker.score("题面", docs), ([.75], {}))
-            self.assertEqual(tok.call_args.args, ([
-                "<Instruct>: Given a Chinese search query, retrieve film or book entries that satisfy "
-                "the requirements expressed in the query.\n<Query>: 题面\n<Document>: 甲\n正文"],))
-            self.assertEqual([call.args[0] for call in tok.encode.call_args_list], [QWEN_PREFIX, QWEN_SUFFIX])
-            loaded.binary_scores.assert_called_once_with([[41, 5, 6, 42]], "no", "yes")
-        with patch("rerank_models.LoadedModel") as loader:
-            loaded = loader.return_value
-            loaded.tokenizer.return_value.to.return_value = {}
-            loaded.model.return_value.logits = torch.tensor([.25])
-            reranker = PointwiseReranker("bge-reranker-v2-m3", "cpu", True, 1)
-            self.assertEqual(reranker.score("题面", docs), ([.25], {}))
-            self.assertEqual(loaded.tokenizer.call_args.args, (["题面"], ["甲\n正文"]))
-            self.assertIsNone(reranker.info["instruction"])
-
     def test_stale_prefix_rejected(self):
         path = self.root / "stale.json"
         self.config["models"]["qwen3-4b"]["query_prefix"] += " "
