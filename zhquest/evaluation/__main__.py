@@ -7,25 +7,24 @@ from tempfile import TemporaryDirectory
 from zhquest.data.dataset import load_dataset
 from zhquest.data.validation import ROOT
 from .evaluator import score_saved
-from .legacy import score_legacy
 from .reports import write_comparison, write_csv
 
 
-def discover(paths, legacy=False):
+def discover(paths):
     folders = {}
     for path in paths:
         path = path.resolve()
         if path.name in {"evaluation.json", "ranking.parquet"} and path.is_file():
             path = path.parent
-        if (path / "evaluation.json").is_file() or (path / "ranking.parquet").is_file():
+        if (path / "evaluation.json").is_file():
             matches = [path]
+        elif (path / "ranking.parquet").is_file():
+            raise ValueError(f"{path}: missing evaluation.json, rerun the experiment")
         else:
             matches = sorted(p.parent for p in path.rglob("evaluation.json"))
         if not matches:
             raise ValueError(f"{path}: no completed evaluation runs")
         for folder in matches:
-            if not (folder / "evaluation.json").is_file() and not legacy:
-                raise ValueError(f"{folder}: missing evaluation.json, use --legacy only for earlier 3.4 exports")
             folders[folder] = None
     return list(folders)
 
@@ -59,8 +58,7 @@ def recompute(folders, data, output, templates=None):
         root = Path(tmp) / "reports"
         for i, folder in enumerate(folders, 1):
             name = f"run-{i:03d}"
-            score = score_saved if (folder / "evaluation.json").is_file() else score_legacy
-            report = score(folder, data, root / name, templates=templates)
+            report = score_saved(folder, data, root / name, templates=templates)
             comparison.extend(comparison_rows(folder, name, report))
         write_csv(root / "comparison.csv", comparison)
         write_comparison(root / "RESULTS.md", comparison)
@@ -73,10 +71,9 @@ def main():
     parser.add_argument("inputs", type=Path, nargs="+", help="Run folders, ranking.parquet files, or experiment roots")
     parser.add_argument("--output", type=Path, required=True, help="New report directory")
     parser.add_argument("--templates", nargs="+", help="Restrict every run to these templates, e.g. Q3 Q4 Q8 Q9")
-    parser.add_argument("--legacy", action="store_true", help="Allow explicit pre-refactor ZhQuest 3.4 run folders")
     args = parser.parse_args()
     try:
-        folders = discover(args.inputs, args.legacy)
+        folders = discover(args.inputs)
         data = load_dataset(json.loads((ROOT / "experiment_zhquest_v3.json").read_text()))
         recompute(folders, data, args.output, args.templates)
     except (ValueError, OSError, KeyError) as exc:

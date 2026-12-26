@@ -7,7 +7,7 @@ import unittest
 
 from zhquest.contracts import Dataset, Labels, Witness
 from zhquest.evaluation.__main__ import discover, recompute
-from zhquest.evaluation.contrast import contrast_scores
+from zhquest.evaluation.contrast import evaluate_contrasts
 from zhquest.evaluation.evaluator import finish_run, score_saved
 from zhquest.evaluation.metrics import metrics_for_ranking, pool_metrics
 from zhquest.evaluation.rankings import RANKING_SCHEMA, query_state, write_table
@@ -174,21 +174,26 @@ class EvaluationTests(unittest.TestCase):
 
     def test_pair_macro_coverage_clipping_and_scope(self):
         rankings = {"a": ["1"], "b": ["4"] + ["x"] * 9 + ["1"], "c": []}
-        scores = contrast_scores(rankings, self.data.labels, 50)
+        scores, details = evaluate_contrasts(rankings, self.data.labels, 50)
+        self.assertEqual([row["pair_id"] for row in details], ["p", "q"])
         self.assertAlmostEqual(scores[0]["pmrr"], ((10/11)/2 - 10/11)/2)
         self.assertEqual(scores[0]["coverage"], 2/3)
         self.assertEqual(scores[1]["transitions"], 2)
         self.assertEqual(scores[3]["pair_count"], 0)
         self.assertIsNone(scores[3]["coverage"])
         self.assertIsNone(scores[8]["pmrr"])
-        self.assertEqual(contrast_scores(rankings, self.data.labels, 50, ["p"], {"b"})[0]["pmrr"], 0)
-        self.assertIsNone(contrast_scores(rankings, self.data.labels, 50, [])[0]["pmrr"])
+        failed, details = evaluate_contrasts(rankings, self.data.labels, 50, ["p"], {"b"})
+        self.assertEqual(failed[0]["pmrr"], 0)
+        self.assertEqual(details[0]["pmrr_at_50"], 0)
+        empty, details = evaluate_contrasts(rankings, self.data.labels, 50, [])
+        self.assertIsNone(empty[0]["pmrr"])
+        self.assertEqual(details, [])
 
     def test_directional_hits_use_all_witnesses_and_label_direction(self):
         # Reverse the pair endpoints. The true/false sides still come from the witness.
         self.data.labels.pairs["q"].update(query_a="b", query_b="c")
         rankings = {"a": ["1"], "b": ["1", "4"], "c": []}
-        rows = contrast_scores(rankings, self.data.labels, 1000)
+        rows, _ = evaluate_contrasts(rankings, self.data.labels, 1000)
         at50 = {r["contrast_type"]: r for r in rows if r["k"] == 50}
         # One hit on both sides, one miss on both sides, one negative-only hit.
         self.assertEqual(at50["overall"]["positive_hit"], 1/3)
@@ -205,11 +210,13 @@ class EvaluationTests(unittest.TestCase):
     def test_hit_cutoff_and_requested_depth(self):
         docs = [str(i) for i in range(3, 52)] + ["1", "2"]
         rankings = {"a": docs, "b": docs[:-2] + ["2", "1"]}
-        row = contrast_scores(rankings, self.data.labels, 1000)[4]
+        rows, _ = evaluate_contrasts(rankings, self.data.labels, 1000)
+        row = rows[4]
         self.assertEqual(row["positive_hit"], 0.5)
         self.assertEqual(row["negative_hit"], 0.5)
         self.assertEqual(row["coverage"], 1)
-        shallow = contrast_scores({"a": ["1"], "b": ["2"]}, self.data.labels, 20)[4]
+        rows, _ = evaluate_contrasts({"a": ["1"], "b": ["2"]}, self.data.labels, 20)
+        shallow = rows[4]
         self.assertIsNone(shallow["positive_hit"])
         self.assertIsNone(shallow["negative_hit"])
 
@@ -252,15 +259,16 @@ class EvaluationTests(unittest.TestCase):
             score_saved(self.run, self.data, self.root / "invalid")
 
     def test_reranker_preserves_frozen_pool_and_fallback(self):
-        from zhquest.methods.rerank.core import run_method
+        from zhquest.methods.base import MethodInput
+        from zhquest.methods.rerank.core import run_pool
         from types import SimpleNamespace
-        corpus = {d["id"]: d for d in self.data.corpus}
         pool = {"a": [[str(i), -i] for i in range(2, 52)]}
         config = {"dataset_sha256": "test", "query_ids": ["a"], "top_k": 50, "base_system": "bm25",
                   "candidate_sha256": digest(pool)}
         atomic_json(self.root / "candidates.json", {"settings": config, "candidates": pool})
         scorer = SimpleNamespace(info={}, score=lambda *args: (None, {"fallback": "invalid_parse"}))
-        run_method("nsir", scorer, self.run, pool, self.data.queries[:1], corpus, self.data, config)
+        inputs = MethodInput.for_candidates(self.data.queries[:1], self.data.corpus, pool)
+        run_pool("nsir", scorer, self.run, inputs, self.data, config)
         stats = json.loads((self.run / "report.json").read_text())["diagnostics"][0]
         self.assertEqual(stats["candidate_recall"], 0.5)
         self.assertEqual(stats["pool_ndcg_at_50"], 1)
@@ -313,23 +321,19 @@ class EvaluationTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             recompute(folders, self.data, output)
 
-    def test_legacy_dci_depth_and_missing_queries(self):
+    def test_offline_requires_completed_run(self):
         self.export([("a", "1", 1, None)])
-        atomic_json(self.run / "sample.json", {**self.data.summary, "query_ids": ["a"], "pair_ids": [],
-                                              "annotated_decomposition": False})
-        atomic_json(self.run / "config.json", {"settings": {"max_ranked_documents": 20}, "dataset_sha256": "test"})
-        atomic_json(self.run / "metrics.json", {})
-        per_query = self.run / "per_query.csv"
-        header = "query_id,documents,status,turns,elapsed_seconds\n"
-        per_query.write_text(header + "a,1,completed,2,1.0\n")
-        with self.assertRaises(ValueError):
-            discover([self.run])
-        folders = discover([self.run], legacy=True)
-        output = self.root / "legacy"
+        for path in (self.run, self.run / "ranking.parquet"):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "missing evaluation.json"):
+                discover([path])
+        complete = self.root / "complete"
+        complete.mkdir()
+        self.export([("a", "1", 1, None)], complete)
+        finish_run(complete, self.data, "dci-agent-lite", ["a"], 20, states=[query_state("a", 1)])
+        folders = discover([self.root])
+        self.assertEqual(folders, [complete.resolve()])
+        output = self.root / "offline"
         recompute(folders, self.data, output)
         scores = json.loads((output / "run-001/report.json").read_text())["summary"][0]
         self.assertIsNone(scores["recall_at_50"])
         self.assertEqual(scores["recall_at_10"], 0.5)
-        per_query.write_text(header)
-        with self.assertRaises(ValueError):
-            recompute(folders, self.data, self.root / "incomplete")

@@ -10,10 +10,12 @@ import requests
 
 from zhquest.contracts import Dataset, Labels
 
-from zhquest.methods.agents.protocol import clipped_pmrr, rankings, submit
+from zhquest.evaluation.contrast import evaluate_contrasts
+from zhquest.evaluation.metrics import metrics_for_ranking
+from zhquest.methods.agents.protocol import rankings, submit
 from agent_search_native import FINAL_RANKING, NativeLoop, ReplayStream
 from zhquest.methods.agents.episode import Episode, Replay, Runtime
-from zhquest.methods.agents.abseeker_results import compare, evaluate, metrics
+from zhquest.methods.agents.abseeker_results import compare, evaluate
 from zhquest.io import atomic_json, digest
 
 
@@ -79,9 +81,13 @@ class AgentSearchTests(unittest.TestCase):
         self.assertEqual(submit("<answer>some prose</answer>", {})[1], "invalid_submission")
         self.assertEqual(submit('<answer>{"ranked_doc_ids":[]}</answer>', {})[1], "empty_submission")
         self.assertEqual(submit('<answer>{"ranked_doc_ids":["unknown"]}</answer>', {})[1], "invalid_submission")
-        self.assertEqual(metrics([], {"Q2"})["recall_at_50"], 0)
-        self.assertGreater(clipped_pmrr({"Q2": 2}, {}, "Q2"), 0)
-        self.assertEqual(clipped_pmrr({}, {}, "Q2"), 0)
+        self.assertEqual(metrics_for_ranking([], {"Q2"}, 50)["recall_at_50"], 0)
+
+    def test_missing_witness_on_short_rankings(self):
+        data = agent_data({"a": {"Q2"}, "b": {"Q1"}}, [("p", "Q2", "a", "b")])
+        for ranking, expected in [(["Q1", "Q2"], 49/51), ([], 0)]:
+            _, pairs = evaluate_contrasts({"a": ranking, "b": []}, data.labels, 50)
+            self.assertAlmostEqual(pairs[0]["pmrr_at_50"], expected)
 
     def test_replay_and_review_paths(self):
         tokenizer = Tokenizer()

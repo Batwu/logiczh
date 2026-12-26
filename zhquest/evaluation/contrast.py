@@ -19,12 +19,6 @@ def paired_mrr(relevant_rank, nonrelevant_rank):
     return (nonrelevant_rank - relevant_rank) / max(relevant_rank, nonrelevant_rank)
 
 
-def contrast_scores(rankings, labels, requested_k, pair_ids=None, failed=()):
-    """Return the original grouped view for callers that only need the summary."""
-    summary, _ = evaluate_contrasts(rankings, labels, requested_k, pair_ids, failed)
-    return summary
-
-
 def evaluate_contrasts(rankings, labels, requested_k, pair_ids=None, failed=()):
     """Compute grouped and per-pair metrics from the same witness counts."""
     selected = set(pair_ids) if pair_ids is not None else None

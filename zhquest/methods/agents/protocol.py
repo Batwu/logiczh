@@ -1,9 +1,7 @@
 """Tool protocol adapters and deterministic ranking for ZhQuest agent search."""
-import json
 import re
 from urllib.parse import urlsplit
 
-from zhquest.evaluation.contrast import paired_mrr
 from zhquest.methods.registry import get_method
 
 AGENTS = {
@@ -82,10 +80,6 @@ def rankings(record):
         "rrf_backend": rrf(record["searches"], "backend"),
         "agent_ranking": record["ranking"],
     }
-
-
-def clipped_pmrr(rel, other, doc):
-    return paired_mrr(min(51, rel.get(doc, 51)), min(51, other.get(doc, 51)))
 
 
 def tools_for(read_mode):

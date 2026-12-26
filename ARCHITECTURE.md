@@ -27,7 +27,7 @@ flowchart TB
     O --> E
 ```
 
-各实验可分开运行。全库检索产出的向量和稀疏分片可供组合方法使用，Base 排名可直接供重排使用。所有方法保存排名和查询状态，评测层从这些文件统一复算。
+本轮正式对比在新的结果目录中重新运行全部 22 项方法。先生成 Base 排名、文档向量和稀疏分片，组合方法复用本轮表示，重排方法从本轮 Base 排名冻结候选。LogiCoL 从选定的训练导出权重重新检索，智能体重新执行并保存轨迹。历史结果与本轮输出分开存放。
 
 | 层 | 负责的工作 | 代码 |
 | --- | --- | --- |
@@ -122,7 +122,7 @@ Qwen3-Embedding 和 LogiCoL 在 `Query:` 后直接拼接查询，E5 和 GTE 多�
 
 [加载器](zhquest/methods/resources.py)从本地锁定快照读取基座配置和分词器，核对导出架构、分词器、完整权重分片和加载报告。只有权重来自指定轮次。缓存签名包含基座版本、导出文件摘要、推理配置和有序输入。
 
-[训练](logicol/train.py)默认使用同规模 Qwen3-Embedding 的指令 B、8192 token 上限和锁定版本，开启 Flip，保留原有导出格式。新训练写入 `outputs/logicol-v2/`。`retrieval.json` 作为训练记录校验，保存在结果的 `training_retrieval`，实际推理参数保存在 `retrieval`。即使训练时关闭指令，推理也使用指令 B。基础检索、基础结果汇总、LogiCoL 和重排默认写入 `v2` 目录，旧排名可离线复算原指标。要对比新指令的效果，需重新检索或重排。
+[训练](logicol/train.py)默认使用同规模 Qwen3-Embedding 的指令 B、8192 token 上限和锁定版本，开启 Flip，保留原有导出格式。新训练写入 `outputs/logicol-v2/`。`retrieval.json` 作为训练记录校验，保存在结果的 `training_retrieval`，实际推理参数保存在 `retrieval`。即使训练时关闭指令，推理也使用指令 B。基础检索、基础结果汇总、LogiCoL 和重排默认写入 `v2` 目录。更改指令后需重新检索或重排。
 
 验收核对相同输入、相同权重下两条推理路径的行为，以及替换权重后加载的实际参数。相关测试见[检索接口](zhquest/methods/retrieval/test_retrieval.py)、[基础检索](test_experiment.py)、[扩展检索](test_extended_retrieval.py)和 [LogiCoL](test_logicol_zhquest_v3.py)。
 
@@ -246,12 +246,12 @@ with create_method("bm25", device="cpu", offline=True) as method:
 - `auto` 依次尝试 MPS、CUDA、NPU、CPU。显式指定的设备不可用或编号越界时中止。支持 `cuda:N` 和 `npu:N`。通用密集编码与 LogiCoL 均使用 CPU FP32、加速器 FP16。保留 NPU 的 eager 注意力与密集编码显存不足时的批大小减半重试。
 - 远程权重通过 `models.lock.json` 固定仓库与提交，BGE-M3 三种模式共用同一版本。新增版本在写锁内再次检查。离线加载只读已锁定的本地快照。Hugging Face 默认缓存位于 `.cache/huggingface`，尊重预设的 `HF_HOME`。外部模型服务与 DCI 运行环境各自管理资源。
 - 密集向量沿用原有签名，包含配置、权重版本、设备、精度、有序语料及查询文本摘要。断点按稳定长度顺序记录进度，先刷新向量再更新状态。只读复用要求进度完整、维度和类型匹配。BGE-M3 文档分片单独校验模型、模式、编码设置、代码和依赖版本，查询打分断点再加入查询摘要。签名匹配时可恢复 `f74d6ae` 和 `3ceed11` 的同格式 M3 打分断点，组合方法可只读复用对应文档分片。
-- 原子向量缓存按 Base 表示、原子文本和指令复用。逻辑重排按模型和提示词复用生成结果。修改其他方法的源码不会让本次实验仅因整个目录的摘要变化而中断。改变实际打分或编码逻辑后应切换到新结果目录，并重新生成受影响的表示。旧排名可直接离线复算。
+- 原子向量缓存按 Base 表示、原子文本和指令复用。逻辑重排按模型和提示词复用生成结果。修改其他方法的源码不会让本次实验仅因整个目录的摘要变化而中断。改变实际打分或编码逻辑后应切换到新结果目录，并重新生成受影响的表示。
 - 正式对比保留发布数据、模型版本、查询范围、候选、请求深度和执行状态。运行前选择同一实验条件。无需为了比较两个模型而维护独立的实验管理系统。
 
 ## 4. 统一评测协议
 
-[各入口](README.md)写入排名后调用 `finish_run`，固定本次方法、查询、路径、请求深度和运行模式。它与离线命令共用 `score_saved`。只有通过校验和计分才写入完成标记 `evaluation.json`。方法特有的配置、权重版本、轨迹和断点由各入口保留。
+[各入口](README.md)写入排名后调用 `finish_run`，固定本次方法、查询、路径、请求深度和运行模式。它与离线命令共用 `score_saved`。所有方法统一由 `metrics_for_ranking` 计算单条查询指标，`evaluate_contrasts` 一次生成分组结果与逐对照题对明细，智能体也沿用相同的截断规则。只有通过校验和计分才写入完成标记 `evaluation.json`。方法特有的配置、权重版本、轨迹和断点由各入口保留。
 
 | 评测输入 | 约束 |
 | --- | --- |
@@ -267,7 +267,7 @@ with create_method("bm25", device="cpu", offline=True) as method:
 主表为 nDCG@10/50、Recall@10/50 和 PairAcc@50，补充 MRR@10、MAP@100、Recall@100/1000。所有分数保留原始小数。对每个查询，令 G 为全部明确正例，命中指排名中的文档属于 G。未判断文档增益为零，不能用于构造负例。
 
 - Recall@K 为前 K 位命中数除以 |G|。DCG@K 对命中名次 i 累加 `1/log2(i+1)`，nDCG 的理想分母使用前 `min(K, |G|)` 位。MRR 取首个命中的倒数名次，无命中得 0。AP@100 对命中位置的精度求和，除以 `min(100, |G|)`，逐题均值得到 MAP。
-- 仅当 `requested_k >= K` 时计算对应指标。更深指标在 JSON 为 `null`，CSV 留空。允许返回 50 篇但只找到 7 篇时，@10 与 @50 均按已有 7 篇计算，空缺无增益。正常空榜的 nDCG、Recall、MRR 和 AP 得 0，PairAcc@50 按下节的并列规则计分。旧 Top-20 运行不可补算 @50。
+- 仅当 `requested_k >= K` 时计算对应指标。更深指标在 JSON 为 `null`，CSV 留空。允许返回 50 篇但只找到 7 篇时，@10 与 @50 均按已有 7 篇计算，空缺无增益。正常空榜的 nDCG、Recall、MRR 和 AP 得 0，PairAcc@50 按下节的并列规则计分。请求 Top-20 的运行不可补算 @50。
 - 失败查询以零分进入固定查询分母，保留原始返回数和失败原因。一路全部失败时 `run_failed=true`。合法回退按实际顺序计分，回退率单列。按全部查询、领域、Q1–Q12、原子与组合、是否含否定、树深度（原子为 0）分组。模板宏平均对实际覆盖的模板均值等权。
 - 四种重排默认使用 Top-50，来源由 `--base-systems` 指定。检查候选指纹、完整集合和回退顺序。成功重排的 Recall@50 必须与原候选召回相等。主表始终用全部正例。诊断另用池内正例计算 pool nDCG@10/50，池内无正例时留空并统计数量。
 - DCI 默认最多 50 篇。[适配器](dci_ir.py)校验官方脚本摘要后在运行时调整两处提示词，主机按同一上限解析、去重和校验路径。ABSeeker 的两路 RRF 按探索状态判断失败，最终排名按提交状态判断。回放标为 `replay`，三条路径共享一次探索成本。
@@ -334,9 +334,9 @@ python -m zhquest.evaluation results --output reports/cscir-all
 
 可一次指定多个目录或排名文件。实验根目录递归发现含 `evaluation.json` 的已完成运行。每次写入新目录，批内所有结果通过后发布。每组有独立子目录。根目录的 `RESULTS.md` 按模式、查询集、对照题对集和候选池分组展示主实验、组合逻辑理解和诊断表，分数乘以 100 并保留两位小数。`comparison.csv` 每个运行、每条路径各一行，保留原始精度。输入与旧报告保持原样。仅有排名无法区分合法空榜、未执行和执行失败，归档时应保留上表中的全部评测输入。
 
-- 报告版本 `evaluation_version=3` 在 `summary` 和 `diagnostics` 分别记录 PairAcc@50 与 Pair Coverage@50，在 `report.json` 的 `contrast` 中保留分组命中率。离线 `comparison.csv` 以 `positive_hit_at_50`、`negative_hit_at_50` 汇总每条路径的整体结果，取值为 0 至 1。排名输入格式版本仍为 1，已有排名可直接复算。
+- 报告版本 `evaluation_version=3` 在 `summary` 和 `diagnostics` 分别记录 PairAcc@50 与 Pair Coverage@50，在 `report.json` 的 `contrast` 中保留分组命中率。离线 `comparison.csv` 以 `positive_hit_at_50`、`negative_hit_at_50` 汇总每条路径的整体结果，取值为 0 至 1。排名输入格式版本为 1。
 - 对比前核对数据、查询集合摘要和指标深度。比较对照指标时再核对题对摘要，比较重排时核对候选指纹。区分文本输入、标注分解、候选重排和回放，禁止混合求均值。
 - Set-Comp 的 CPT 对应 Q2（312 条），alpha、beta 对应 Q3/Q4/Q8/Q9（1,176 条）。用 `--templates Q2` 或 `--templates Q3 Q4 Q8 Q9` 同时筛选对应变体和基线。递归 LAO 可覆盖全部 3,212 条查询。
-- 旧 3.4 结果用 `--legacy` 逐个指定方法目录，保留 `sample.json`、逐题记录、配置及方法诊断。只接受当前发布指纹或四表完全相同的改名前 3.4 指纹。旧格式没有原始排名摘要，导入只能校验现存内容和记录的一致性。更早的 3,222 题版本不能与本版混用。
+- 离线复算只接受当前 C-SCIR 数据指纹和格式版本 1 的运行。单独指定 `ranking.parquet` 时，同目录必须有 `evaluation.json` 与 `queries.parquet`。重排还需要父目录下本轮的 `candidates.json`。缺少清单的旧排名须重新运行对应方法，不能从历史 CSV 推断执行状态。
 
-[评测回归测试](test_evaluation.py)覆盖深度、短榜、失败、候选回退、见证聚合、文件损坏、模板范围、批量输出和历史状态。运行示例见[复现指南](REPRODUCE.md#offline-evaluation)。
+[评测回归测试](test_evaluation.py)覆盖深度、短榜、失败、候选回退、见证聚合、文件损坏、模板范围、批量输出和未完成运行的处理。运行示例见[复现指南](REPRODUCE.md#offline-evaluation)。

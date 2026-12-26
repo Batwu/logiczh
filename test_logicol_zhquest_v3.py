@@ -15,6 +15,7 @@ import run_logicol_zhquest_v3 as runner
 from zhquest.contracts import Dataset, Labels
 from zhquest.evaluation.grouping import evaluate
 from zhquest.methods.instructions import QWEN_PREFIX
+from zhquest.methods.resources import read_export
 from zhquest.methods.retrieval.dense import load_retriever
 from logicol.objective import encode
 from logicol.train import export
@@ -119,7 +120,7 @@ class LogiCoLRetrievalTests(unittest.TestCase):
         np.testing.assert_allclose(np.load(out / "embeddings/queries.npy")[:1], self.reference([QWEN_PREFIX + "甲"]), atol=1e-6)
         next(folder.glob("model-*.safetensors")).unlink()
         with self.assertRaisesRegex(ValueError, "incomplete"):
-            runner.read_export(folder)
+            read_export(folder)
 
     def test_only_weights_change(self):
         docs, queries = ["\n 原文 ", "乙\n导演"], ["题面"]
@@ -178,14 +179,14 @@ class LogiCoLRetrievalTests(unittest.TestCase):
 
     def test_invalid_export(self):
         with self.assertRaisesRegex(ValueError, "epoch"):
-            runner.read_export(self.path / "state/epoch-5")
+            read_export(self.path / "state/epoch-5")
         manifest = self.checkpoint / "retrieval.json"
         original = json.loads(manifest.read_text())
         for key, value in [("max_length", 0), ("pooling", "mean"), ("normalize", False),
                            ("document_format", "text"), ("query_prefix", "")]:
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, "retrieval.json"):
                 manifest.write_text(json.dumps({**original, key: value}))
-                runner.read_export(self.checkpoint)
+                read_export(self.checkpoint)
 
     def test_cutoffs_and_template_macro(self):
         data = dataset()

@@ -1,8 +1,6 @@
 """Live retrieval over the same ZhQuest corpus and settings as the Base runs."""
 from __future__ import annotations
 
-import time
-
 from zhquest.methods.retrieval.bm25 import BM25 as BM25Index
 from zhquest.methods.retrieval.core import document_text
 
@@ -25,10 +23,8 @@ class ZhQuestRetriever:
             {"id": row["id"], "contents": document_text(row)} for row in corpus
         ]
         documents = [row["contents"] for row in self.corpus]
-        start = time.perf_counter()
         self.backend = BM25(documents, spec)
         self.info = self.backend.info
-        self.setup_seconds = time.perf_counter() - start
 
     def retrieve(self, queries, topk=3):
         return {

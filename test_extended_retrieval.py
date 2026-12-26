@@ -12,7 +12,9 @@ import torch
 
 from zhquest.methods.rerank.nsir import NSIR, nsir_vectors
 from zhquest.methods.rerank.orlog import parse_orlog, problog_score
-from zhquest.methods.retrieval.m3 import colbert_block, document_representations, open_score_checkpoint, sparse_matrix
+from zhquest.methods.retrieval.m3 import (
+    colbert_scores, document_representations, open_score_checkpoint, padded_vectors, sparse_matrix,
+)
 from zhquest.io import atomic_json
 from zhquest.methods.config import load_config
 from zhquest.methods.encoding import pool_embeddings
@@ -38,7 +40,8 @@ class ExtendedRetrievalTests(unittest.TestCase):
         self.assertAlmostEqual((matrix @ matrix.T).toarray()[0, 1], 1)
         queries = [np.array([[1, 0], [0, 1], [1, 0]]), np.array([[1, 0]])]
         documents = [np.array([[-1, -1]]), np.array([[0, 1], [1, 0]])]
-        np.testing.assert_allclose(colbert_block(queries, documents, "cpu"), [[-1, 1], [-1, 1]])
+        scores = colbert_scores(padded_vectors(queries, "cpu"), padded_vectors(documents, "cpu"))
+        torch.testing.assert_close(scores, torch.tensor([[-1., 1.], [-1., 1.]]))
 
     def test_colbert_checkpoint_reopens_committed_shard(self):
         with tempfile.TemporaryDirectory() as folder:

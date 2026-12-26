@@ -80,9 +80,3 @@ def run_pool(method, scorer, output, inputs, data, config):
     atomic_json(output / "metrics.json", {"summary": report["summary"],
                                           "fallbacks": sum(row["fallback"] for row in states),
                                           "candidate_recall": report["diagnostics"][0]["candidate_recall"], **config})
-
-
-def run_method(method, scorer, output, pool, queries, corpus, data, config):
-    """Keep the direct runner API used by existing evaluation scripts."""
-    inputs = MethodInput.for_candidates(queries, corpus.values(), pool)
-    return run_pool(method, scorer, output, inputs, data, config)

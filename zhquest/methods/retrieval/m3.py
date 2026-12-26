@@ -46,10 +46,6 @@ def colbert_scores(query_batch, document_batch):
     return maxima.masked_fill(~q_mask[:, :, None], 0).sum(dim=1) / q_lengths[:, None]
 
 
-def colbert_block(query_vectors, document_vectors, device):
-    return colbert_scores(padded_vectors(query_vectors, device), padded_vectors(document_vectors, device)).cpu().numpy()
-
-
 def colbert_shard(query_blocks, vectors, device, output, block_size=32):
     import torch
 

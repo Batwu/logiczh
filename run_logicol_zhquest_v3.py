@@ -13,7 +13,7 @@ from zhquest.methods.base import MethodInput, export_ranking
 from zhquest.io import atomic_json, digest, now
 from zhquest.methods.config import DEFAULT_CONFIG, ROOT, device_name, load_config
 from zhquest.methods.retrieval import document_text, retrieve
-from zhquest.methods.retrieval.logicol import Export, load_logicol, read_export
+from zhquest.methods.retrieval.logicol import Export, load_logicol
 from zhquest.evaluation.evaluator import finish_run
 from summarize_zhquest_v3_base import checked_ranks
 from zhquest.data.sampling import freeze_sample, select_queries

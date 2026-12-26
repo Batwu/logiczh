@@ -5,19 +5,10 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import sys
-import subprocess
 
 from dci_macos import check_macos, run_native
-from zhquest.methods.agents.dci import (
-    docker_image, export_corpus, openai_base_url, parse_ranking, require_api_key, retrieve, run, score_run,
-)
-from zhquest.methods.config import AGENT_CONFIGS, ROOT, load_agent_config
-
-
-def run_query(work, query, corpus_dir, image_id, config, native=None, api_base_url=None):
-    """Compatibility entry for one resumable DCI launch."""
-    return retrieve(work, [query], corpus_dir, image_id, config, native, api_base_url,
-                    native_runner=run_native)[0]
+from zhquest.methods.agents.dci import docker_image, openai_base_url, run
+from zhquest.methods.config import AGENT_CONFIGS, load_agent_config
 
 
 def main(argv=None):

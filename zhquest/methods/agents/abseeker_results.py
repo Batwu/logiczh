@@ -2,17 +2,12 @@
 import csv
 import json
 
-from zhquest.evaluation.metrics import metrics_for_ranking
 from zhquest.evaluation.reports import write_csv
 from ..base import QueryResult
 from . import protocol
 from .core import TraceStore, publish
 
 VALID_SUBMISSIONS = {"completed", "empty_submission"}
-
-
-def metrics(ranking, gold):
-    return metrics_for_ranking(ranking, gold, 50)
 
 
 def compare(folders, output):

@@ -3,14 +3,15 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pyarrow.parquet as pq
 
 from dci_ir import adapt_prompt
 from zhquest.contracts import Dataset, Labels
 from dci_macos import MacOSRuntime
-from run_dci import ROOT, export_corpus, openai_base_url, parse_ranking, run_query, score_run
+from zhquest.methods.agents.dci import export_corpus, openai_base_url, parse_ranking, retrieve, score_run
+from zhquest.methods.config import ROOT
 
 
 class DCITests(unittest.TestCase):
@@ -75,14 +76,14 @@ class DCITests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            with patch("run_dci.subprocess.run", side_effect=complete) as launch:
-                record = run_query(root / "runs", query, root / "corpus", "test-image", config)
-                self.assertEqual(record, run_query(root / "runs", query, root / "corpus", "test-image", config))
+            with patch("zhquest.methods.agents.dci.subprocess.run", side_effect=complete) as launch:
+                records = retrieve(root / "runs", [query], root / "corpus", "test-image", config)
+                self.assertEqual(records, retrieve(root / "runs", [query], root / "corpus", "test-image", config))
                 self.assertEqual(launch.call_count, 1)
             data = Dataset([{"id": "Q1"}, {"id": "Q2"}], [query], {
                 query["id"]: {"template_id": "Q1", "domain": "book", "has_not": False},
             }, Labels({query["id"]: {"Q2"}}, {}, {}, set()), {"dataset_sha256": "test"})
-            score_run(root, [record], data, [query], 50)
+            score_run(root, records, data, [query], 50)
             self.assertEqual(pq.read_table(root / "ranking.parquet")["corpus_id"].to_pylist(), ["Q2", "Q1"])
             metrics = json.loads((root / "metrics.json").read_text())
             self.assertEqual(metrics["summary"]["ndcg_at_10"], 1.0)
@@ -91,11 +92,11 @@ class DCITests(unittest.TestCase):
         config = json.loads((ROOT / "experiment_zhquest_v3_dci.json").read_text())
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            with patch("run_dci.subprocess.run", side_effect=[
+            with patch("zhquest.methods.agents.dci.subprocess.run", side_effect=[
                 subprocess.TimeoutExpired("docker run", 5400),
                 subprocess.CompletedProcess("docker rm", 0),
             ]) as launch:
-                record = run_query(root / "runs", {"id": "q", "text": "查询"}, root / "corpus", "test", config)
+                record, = retrieve(root / "runs", [{"id": "q", "text": "查询"}], root / "corpus", "test", config)
             command = launch.call_args_list[0].args[0]
             self.assertEqual(launch.call_args_list[1].args[0],
                              ["docker", "rm", "-f", command[command.index("--name") + 1]])
@@ -109,9 +110,9 @@ class DCITests(unittest.TestCase):
             root = Path(tmp)
             native = MacOSRuntime(root / "dci", root / "pi", root / "venv", root / "python",
                                   (Path("/usr/bin/true"),))
-            with patch("run_dci.run_native", side_effect=subprocess.TimeoutExpired("native", 5400)) as launch:
-                record = run_query(root / "runs", {"id": "q", "text": "查询"}, root / "corpus",
-                                   None, config, native, base_url)
+            launch = Mock(side_effect=subprocess.TimeoutExpired("native", 5400))
+            record, = retrieve(root / "runs", [{"id": "q", "text": "查询"}], root / "corpus",
+                               None, config, native, base_url, native_runner=launch)
             args = launch.call_args.args[0]
             self.assertEqual(args[:2], ["/usr/bin/sandbox-exec", "-f"])
             self.assertEqual(args[6:8], [str(native.dci / "scripts/bcplus_eval/run_bcplus_eval.py"), "50"])

@@ -63,7 +63,7 @@ def evaluate_files(folder, data, output, manifest, states, templates=None):
         pool = saved["candidates"]
         settings = saved["settings"]
         if (digest(pool) != manifest["candidate_sha256"] or set(pool) != set(ids)
-                or settings["dataset_sha256"] != manifest.get("source_dataset_sha256", manifest["dataset_sha256"]) or settings["top_k"] != k
+                or settings["dataset_sha256"] != manifest["dataset_sha256"] or settings["top_k"] != k
                 or settings["candidate_sha256"] != manifest["candidate_sha256"]):
             raise ValueError("Candidate fingerprint or scope mismatch")
     if templates:
