@@ -51,6 +51,16 @@ For each route, `comparison.csv` includes `positive_hit_at_50` (higher is better
 
 Each new run and each offline `run-*/per_pair.csv` contains one row per route and selected contrast pair with both endpoints in scope. Use `pair_id` to join the release table and `route` with either query ID to join `per_query.csv`. Full runs have 3,858 rows per route. A selection without pairs produces a header only. Unrequested cutoffs are blank. To reconstruct `contrast.csv`, average per-pair pMRR equally and weight Coverage and both directional hit rates by `transition_count`. The offline command regenerates this file for prior runs without changing their original outputs.
 
+## Full-corpus retrieval contracts
+
+[The retrieval package](zhquest/methods/retrieval/) implements all 12 Base systems and local LogiCoL inference. The CLI commands below still select the original settings. Compare the model ID and locked revision, document formatting, exact query prefix, token limits, padding, pooling, normalization, scoring rule and tie order against `main` at `f74d6ae`. LogiCoL uses that revision’s training and export contract and the standalone evaluation adapter from `3ceed11`. Keep the current release and evaluation protocol fixed for comparisons.
+
+```bash
+python -m unittest -v zhquest.methods.retrieval.test_retrieval test_experiment test_extended_retrieval test_logicol_zhquest_v3
+```
+
+The offline tests use small fixtures and model-call spies. They check the eight dense configurations, BM25 tool parity, M3 head selection and checkpoint recovery, and the local LogiCoL training export. For the complete suite, use the [test prerequisites](#test-prerequisites).
+
 ## Original Base retrieval
 
 Install `requirements.txt` in a Python virtual environment. The original configuration includes BM25, BGE-small, BGE-large and three Qwen3-Embedding sizes.

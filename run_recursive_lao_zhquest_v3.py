@@ -24,7 +24,7 @@ from zhquest.methods.resources import choose_device, resolve_model, load_m3
 from zhquest.methods.encoding import top_indices
 from zhquest.evaluation.evaluator import finish_run
 from zhquest.evaluation.reports import write_csv
-from m3_retrieval import sparse_matrix
+from zhquest.methods.retrieval.m3 import sparse_matrix
 from zhquest.data.annotations import set_trees, terms
 from zhquest.data.sampling import freeze_sample, select_queries
 from zhquest.methods.vectors import read_documents

@@ -135,13 +135,6 @@ def _encode_texts(texts, tokenizer, model, spec, config, device, folder, kind, s
 
 
 def exact_dense_search(documents, queries, top_k, block_size=64):
-    k = min(top_k, len(documents))
-    ranks = np.empty((len(queries), k), dtype=np.int32)
-    scores = np.empty(ranks.shape, dtype=np.float32)
-    for start in range(0, len(queries), block_size):
-        matrix = np.asarray(queries[start:start + block_size], dtype=np.float32) @ documents.T
-        for j, row in enumerate(matrix):
-            indices = top_indices(row, k)
-            ranks[start + j] = indices
-            scores[start + j] = row[indices]
-    return ranks, scores
+    """Compatibility import for callers of the first-stage encoding module."""
+    from .retrieval.dense import exact_dense_search as search
+    return search(documents, queries, top_k, block_size)

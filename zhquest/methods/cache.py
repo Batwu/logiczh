@@ -75,23 +75,29 @@ def m3_signature(documents_hash, details, modes, *, code=None):
 
     keys = ("model", "max_length", "device", "batch_size", "search", "dtype", "FlagEmbedding")
     return digest({"documents": documents_hash, "details": {k: details[k] for k in keys},
-                   "modes": sorted(modes), "code": code or file_sha(ROOT / "m3_retrieval.py"),
+                   "modes": sorted(modes), "code": code or file_sha(Path(__file__).parent / "retrieval/m3.py"),
                    "torch": torch.__version__, "transformers": version("transformers"),
                    "shard_size": M3_SHARD_SIZE})
 
 
+def m3_signatures(documents_hash, details, modes):
+    """Current implementation first, followed by verified format-compatible predecessors."""
+    for code in (None,
+                 "b0b7ffa0c8ff053f69984392e609efdeb0c1030f9e0a2f3bdd7e338a2ab9a2eb",  # 3ceed11
+                 "e9fe9f7c2dc51fdcd15e96dd5b64c93bebd6d5381919701e720769cbac43c121"):  # f74d6ae
+        yield m3_signature(documents_hash, details, modes, code=code)
+
+
 def checked_m3_signature(documents_hash, details):
-    # The pre-extraction implementation used the same representation and shard format.
-    previous = "e9fe9f7c2dc51fdcd15e96dd5b64c93bebd6d5381919701e720769cbac43c121"
-    for code in (None, previous):
-        signature = m3_signature(documents_hash, details, details["joint_modes"], code=code)
+    for signature in m3_signatures(documents_hash, details, details["joint_modes"]):
         if signature == details["document_cache_signature"]:
             return signature
     raise ValueError("Incompatible BGE-M3 document cache signature")
 
 
 def methods_hash():
-    return digest({p.name: file_sha(p) for p in Path(__file__).parent.glob("*.py")
+    root = Path(__file__).parent
+    return digest({p.relative_to(root).as_posix(): file_sha(p) for p in root.rglob("*.py")
                    if not p.name.startswith("test_")})
 
 

@@ -19,7 +19,7 @@ from zhquest.methods.encoding import top_indices
 from zhquest.evaluation.evaluator import finish_run
 from zhquest.methods.vectors import read_documents
 from zhquest.methods.registry import SETCOMP, get_method
-from m3_retrieval import sparse_matrix
+from zhquest.methods.retrieval.m3 import sparse_matrix
 from zhquest.data.annotations import set_trees, terms
 from zhquest.data.sampling import freeze_sample, select_queries
 from summarize_zhquest_v3_base import checked_ranks

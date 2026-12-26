@@ -4,13 +4,13 @@
 
 运行 `python run_experiment.py --prepare-only` 可校验四表并冻结全量查询清单。实验直接读取仓库内的发布目录，无需原始 ZIP。构建、打包与 MTEB 验证见[发布规范](DATASET_SCHEMA.md)。3.4 使用独立的结果目录，旧版排名和向量请单独保留。
 
-[三层架构设计](ARCHITECTURE.md)说明 22 项方法如何共享数据和评测、哪些执行流程需要单独保留，以及如何分阶段迁移。下表中的入口均接入[模型方法层公共接口](ARCHITECTURE.md#公共接口与配置)和统一评测层。运行 `python -c "from zhquest.methods import METHODS; print(*METHODS)"` 可列出全部方法标识，无需加载权重。
+[三层架构设计](ARCHITECTURE.md)说明 22 项方法如何共享数据和评测、哪些执行流程需要单独保留，以及如何分阶段迁移。13 项全库检索已迁入 [retrieval/](zhquest/methods/retrieval/)，共用[索引构建、编码和检索流程](ARCHITECTURE.md#全库检索的复现约定)。下表中的入口均接入[模型方法层公共接口](ARCHITECTURE.md#公共接口与配置)和统一评测层。运行 `python -c "from zhquest.methods import METHODS; print(*METHODS)"` 可列出全部方法标识，无需加载权重。
 
 | 类别 | 模型或方法 | 入口 |
 | --- | --- | --- |
 | 稀疏检索（2） | BM25、BGE-M3 Sparse | [Base](run_experiment.py) |
 | 密集检索（9） | BGE-small-zh-v1.5、BGE-base-zh-v1.5、BGE-large-zh-v1.5、BGE-M3 Dense、Qwen3-Embedding-0.6B、Qwen3-Embedding-4B、Qwen3-Embedding-8B、Multilingual-E5-large-instruct、GTE-Qwen2-1.5B-instruct | [Base](run_experiment.py) |
-| 多向量检索（1） | BGE-M3 ColBERT | [Base](run_experiment.py)、[多向量打分](m3_retrieval.py) |
+| 多向量检索（1） | BGE-M3 ColBERT | [Base](run_experiment.py)、[多向量打分](zhquest/methods/retrieval/m3.py) |
 | 智能体检索（2） | DCI-Agent-Lite、ABSeeker | [DCI](run_dci.py)、[ABSeeker](run_agent_search.py) |
 | 组合逻辑检索 · 集合（1） | BoolDecomposed | [集合运算](run_booldecomposed_zhquest_v3.py) |
 | 组合逻辑检索 · 分数（1） | ITLR | [分数合成](run_itlr_zhquest_v3.py) |

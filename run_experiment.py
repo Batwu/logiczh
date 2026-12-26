@@ -9,12 +9,11 @@ import logging
 import platform
 import sys
 import time
-from collections import Counter
 from pathlib import Path
 
 from zhquest.methods.config import DEFAULT_CONFIG, ROOT, configure_environment, device_name, load_config
-from zhquest.methods.cache import cache_dir, dense_signature, methods_hash
-from zhquest.methods.resources import choose_device, empty_device_cache, load_dense, precision, resolve_model
+from zhquest.methods.cache import cache_dir, methods_hash
+from zhquest.methods.resources import choose_device, resolve_model
 from zhquest.methods.base import MethodInput, export_ranking
 
 configure_environment()
@@ -22,9 +21,12 @@ configure_environment()
 import numpy as np
 import pyarrow.parquet as pq
 from zhquest.methods.encoding import (
-    encode_texts, exact_dense_search, model_max_length, pool_embeddings, tokenize, tokenize_texts, top_indices,
+    encode_texts, model_max_length, pool_embeddings, tokenize, tokenize_texts, top_indices,
 )
 
+from zhquest.methods.retrieval.batch import BaseSearch
+from zhquest.methods.retrieval.bm25 import bm25_rank
+from zhquest.methods.retrieval.dense import dense_rank as _dense_rank, exact_dense_search
 from zhquest.data.dataset import load_dataset
 from zhquest.data.sampling import freeze_sample, select_queries
 from zhquest.io import atomic_json, digest, file_sha, now
@@ -38,100 +40,11 @@ from zhquest.evaluation.reports import write_csv
 LOG = logging.getLogger("experiment")
 
 
-def bm25_rank(documents, query_texts, config, output):
-    # Only text enters this function; labels/AST/Wikidata never enter the index.
-    import jieba
-    from scipy import sparse
-
-    started = time.perf_counter()
-    tokenizer = jieba.Tokenizer()
-    tokenizer.tmp_dir = str(cache_dir())
-    tokenizer.initialize()
-    vocab, row_index, col_index, tf_values, lengths = {}, [], [], [], []
-    for i, text in enumerate(documents):
-        counts = Counter(tokenize(text, tokenizer, config["bm25"]["hmm"]))
-        lengths.append(sum(counts.values()))
-        for term, tf in counts.items():
-            if term not in vocab:
-                vocab[term] = len(vocab)
-            row_index.append(i)
-            col_index.append(vocab[term])
-            tf_values.append(tf)
-        if (i + 1) % 2000 == 0:
-            LOG.info("BM25 indexed %s/%s documents", i + 1, len(documents))
-    lengths = np.asarray(lengths, dtype=np.float64)
-    average_length = float(lengths.mean())
-    n = len(documents)
-    tf = sparse.csr_matrix((np.asarray(tf_values, dtype=np.float64), (row_index, col_index)), shape=(n, len(vocab)))
-    del row_index, col_index, tf_values
-    df = np.bincount(tf.indices, minlength=len(vocab))
-    idf = np.log1p((n - df + 0.5) / (df + 0.5))
-    k1, b = config["bm25"]["k1"], config["bm25"]["b"]
-    normalization = k1 * (1 - b + b * lengths / max(average_length, 1.0))
-    denominators = tf.data + np.repeat(normalization, np.diff(tf.indptr))
-    tf.data = idf[tf.indices] * tf.data * (k1 + 1) / denominators
-    tf = tf.astype(np.float32)
-    index_seconds = time.perf_counter() - started
-    query_started = time.perf_counter()
-    k = min(config["top_k"], n)
-    ranks = np.empty((len(query_texts), k), dtype=np.int32)
-    scores = np.empty(ranks.shape, dtype=np.float32)
-    for i, text in enumerate(query_texts):
-        counts = Counter(tokenize(text, tokenizer, config["bm25"]["hmm"]))
-        terms = [(vocab[t], count) for t, count in counts.items() if t in vocab]
-        if terms:
-            q = sparse.csc_matrix(([c for _, c in terms], ([j for j, _ in terms], [0] * len(terms))), shape=(len(vocab), 1), dtype=np.float32)
-            values = (tf @ q).toarray().ravel()
-        else:
-            values = np.zeros(n, dtype=np.float32)
-        ranks[i] = top_indices(values, k)
-        scores[i] = values[ranks[i]]
-    details = {
-        "index_seconds": index_seconds, "search_seconds": time.perf_counter() - query_started,
-        "vocabulary_size": len(vocab), "average_document_tokens": average_length,
-        "tokenizer": "jieba default dictionary; HMM=True; no stopword list or task dictionary",
-        "idf": "log(1 + (N-df+0.5)/(df+0.5))", "query_tf": "linear",
-        "document_input": "complete title + newline + text", "device": "cpu", "dtype": "float32",
-    }
-    return ranks, scores, details
-
-
 def dense_rank(documents, query_texts, system, config, output, device_arg, offline=False, benchmark_size=0,
                *, runtime_batch_size=None):
-    import torch
-
-    spec = config["models"][system]
-    model_path, lock = resolve_model(system, spec, offline=offline)
-    device = choose_device(device_arg)
-    # Both models use the same numerical precision on the selected accelerator.
-    dtype = precision(device)
-    torch.manual_seed(config["seed"])
-    torch.set_num_threads(config["torch_threads"])
-    tokenizer, model = load_dense(model_path, spec, device, dtype)
-    folder = output / system / "embeddings"
-    folder.mkdir(parents=True, exist_ok=True)
-    signature = dense_signature(config, lock["revision"], device, dtype, digest(documents), digest(query_texts))
-    # Batch boundaries can change without changing the length-sorted resume order.
-    encoding_spec = spec if runtime_batch_size is None else {**spec, "batch_size": runtime_batch_size}
-    if benchmark_size:
-        _, stats = encode_texts(documents, tokenizer, model, encoding_spec, config, device, folder, "benchmark", signature, benchmark_size)
-        return None, None, {"model": lock, "device": device, "dtype": str(dtype), "benchmark": stats}
-    docs, doc_stats = encode_texts(documents, tokenizer, model, encoding_spec, config, device, folder, "documents", signature)
-    prompted = [spec["query_prefix"] + text for text in query_texts]
-    qvecs, query_stats = encode_texts(prompted, tokenizer, model, encoding_spec, config, device, folder, "queries", signature)
-    # No approximate index: score against every corpus document in small blocks.
-    started = time.perf_counter()
-    ranks, values = exact_dense_search(docs, qvecs, config["top_k"], config["query_block_size"])
-    details = {"model": lock, "device": device, "dtype": str(dtype), "pooling": spec["pooling"], "dimension": spec["dimension"],
-               "query_prefix": spec["query_prefix"], "max_length": model_max_length(config, spec), "document_encoding": doc_stats,
-               "query_encoding": query_stats, "search_seconds": time.perf_counter() - started, "search": "exact normalized float32 dot product; no ANN"}
-    if device.startswith("npu"):
-        index = int(device.split(":")[1]) if ":" in device else torch.npu.current_device()
-        details.update(device_name=torch.npu.get_device_name(index), device_index=index,
-                       attention=model.config._attn_implementation)
-    del model
-    empty_device_cache(device)
-    return ranks, values, details
+    """Compatibility API for direct callers that provide a local model resolver."""
+    return _dense_rank(documents, query_texts, system, config, output, device_arg, offline, benchmark_size,
+                       runtime_batch_size=runtime_batch_size, resolver=resolve_model)
 
 
 def write_comparison(output, config):
@@ -186,11 +99,8 @@ def main(argv=None):
     parser.add_argument("--runtime-batch-size", type=int,
                         help="Override the initial dense encoding batch size without changing the config or checkpoint signature")
     args = parser.parse_args(argv)
-    dense_options = {}
-    if args.runtime_batch_size is not None:
-        if args.runtime_batch_size < 1:
-            parser.error("--runtime-batch-size must be at least 1")
-        dense_options["runtime_batch_size"] = args.runtime_batch_size
+    if args.runtime_batch_size is not None and args.runtime_batch_size < 1:
+        parser.error("--runtime-batch-size must be at least 1")
     config = load_config(args.config)
     systems = args.systems or config["systems"]
     if len(systems) != len(set(systems)):
@@ -237,17 +147,14 @@ def main(argv=None):
     corpus, queries = inputs.corpus, inputs.queries
     doc_ids = [r["id"] for r in corpus]
     query_ids = [r["id"] for r in queries]
-    # These are the only payloads passed to retrieval code.
-    documents = [r["title"] + "\n" + r["text"] for r in corpus]
-    query_texts = [r["text"] for r in queries]
-    source_hash = digest([methods_hash(), file_sha(Path(__file__)), file_sha(ROOT / "zhquest/data/sampling.py")])
-    m3_hash = digest([source_hash, file_sha(ROOT / "m3_retrieval.py")]) if m3_systems else None
-    m3_results = None
+    search = BaseSearch(inputs, systems, config, output, full_output, device=args.device, offline=args.offline,
+                        batch_size=args.runtime_batch_size, benchmark_size=args.benchmark,
+                        stop_after_shards=args.m3_max_new_shards)
+    implementation_hash = digest([methods_hash(), file_sha(Path(__file__)), file_sha(ROOT / "zhquest/data/sampling.py")])
     for system in systems:
         folder = output / system
         folder.mkdir(exist_ok=True)
         metrics_path = folder / "metrics.json"
-        implementation_hash = m3_hash if system in m3_systems else source_hash
         if metrics_path.is_file() and not args.benchmark:
             completed = json.loads(metrics_path.read_text())
             if completed["source_sha256"] != implementation_hash:
@@ -256,39 +163,16 @@ def main(argv=None):
             continue
         started = time.perf_counter()
         LOG.info("Starting %s", system)
-        if system == "bm25":
-            if args.benchmark:
-                continue
-            ranks, scores, details = bm25_rank(documents, query_texts, config, output)
-        elif config["models"][system].get("m3_mode"):
-            from m3_retrieval import m3_rank_many
-            if args.benchmark:
-                result = m3_rank_many(documents, query_texts, [system], config, args.device,
-                                      args.offline, args.benchmark, **dense_options)
-                ranks, scores, details = result[system]
-            else:
-                if m3_results is None:
-                    modes = sorted(config["models"][name]["m3_mode"] for name in m3_systems)
-                    m3_results = m3_rank_many(
-                        documents, query_texts, m3_systems, config, args.device, args.offline,
-                        checkpoint=output / "m3-checkpoints" / "-".join(modes),
-                        document_cache=full_output / "m3-document-vectors",
-                        stop_after_shards=args.m3_max_new_shards, check_reference=True, **dense_options,
-                    )
-                    if not m3_results:
-                        LOG.info("BGE-M3 paused at the saved document checkpoint")
-                        return
-                ranks, scores, details = m3_results[system]
-        else:
-            ranks, scores, details = dense_rank(documents, query_texts, system, config, output, args.device,
-                                                args.offline, args.benchmark, **dense_options)
+        if system == "bm25" and args.benchmark:
+            continue
+        result = search.rank(system)
+        if result is None:
+            LOG.info("BGE-M3 paused at the saved document checkpoint")
+            return
+        ranks, scores, details = result
         if args.benchmark:
             atomic_json(folder / "benchmark.json", {"system": system, "details": details, "created_at_utc": now()})
             continue
-        if ranks.shape != (len(queries), min(config["top_k"], len(corpus))) or scores.shape != ranks.shape:
-            raise ValueError("Invalid result dimensions")
-        if not np.isfinite(scores).all() or any(len(set(r)) != len(r) for r in ranks):
-            raise ValueError("Invalid result scores or duplicate document IDs")
         export_ranking(folder / "ranking.parquet", ranks, scores, doc_ids, query_ids)
         if args.m3_smoke_per_template:
             from summarize_zhquest_v3_base import checked_ranks

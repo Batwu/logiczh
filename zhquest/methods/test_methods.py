@@ -73,7 +73,7 @@ class MethodTests(unittest.TestCase):
         with patch("run_experiment.load_dataset", return_value=inputs), \
                 create_method("bm25", config=config, device="cpu", offline=True) as method:
             output = method.run()
-            with patch("run_experiment.bm25_rank", side_effect=AssertionError("ranked twice")):
+            with patch("zhquest.methods.retrieval.bm25.BM25.build_index", side_effect=AssertionError("ranked twice")):
                 self.assertEqual(method.run(), output)
         report = score_saved(output / "bm25", inputs, self.folder / "offline")
         self.assertEqual(report["summary"][0]["recall_at_50"], 1)

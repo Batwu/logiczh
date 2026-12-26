@@ -10,10 +10,11 @@ import numpy as np
 
 from zhquest.data.dataset import load_dataset
 from zhquest.methods.base import MethodInput, export_ranking
-from zhquest.io import atomic_json, digest, file_sha, now
+from zhquest.io import atomic_json, file_sha, now
 from zhquest.methods.config import DEFAULT_CONFIG, ROOT, device_name, load_config
-from zhquest.methods.resources import choose_device, read_export, load_encoder
-from zhquest.methods.encoding import encode_texts, exact_dense_search
+from zhquest.methods.resources import choose_device
+from zhquest.methods.retrieval import document_text, retrieve
+from zhquest.methods.retrieval.logicol import Export, LogiCoL, read_export
 from zhquest.evaluation.evaluator import finish_run
 from zhquest.evaluation.grouping import evaluate  # Public compatibility import.
 from zhquest.methods.cache import methods_hash
@@ -32,8 +33,8 @@ def run(checkpoint, output_dir=None, device="auto", batch_size=4, per_template=N
     started = time.perf_counter()
     checkpoint = Path(checkpoint).resolve()
     logging.info("Checking local LogiCoL export at %s", checkpoint)
-    retrieval, files = read_export(checkpoint)
-    revision = digest(files)
+    export = Export.inspect(checkpoint)
+    revision = export.revision
     scope = "full" if per_template is None else f"smoke-{per_template}-per-template"
     output = (Path(output_dir) if output_dir else
               OUTPUT / f"{checkpoint.name}-{revision[:12]}" / scope)
@@ -46,15 +47,13 @@ def run(checkpoint, output_dir=None, device="auto", batch_size=4, per_template=N
     queries = select_queries(inputs.queries, data.metadata, per_template, config["seed"])
     doc_ids = [row["id"] for row in corpus]
     query_ids = [row["id"] for row in queries]
-    tokenizer, model = load_encoder(checkpoint, device)
-    spec = {**retrieval, "dimension": model.config.hidden_size, "batch_size": batch_size}
     sources = {name: file_sha(ROOT / name) for name in
                (Path(__file__).name, "run_experiment.py", "zhquest/data/sampling.py")}
     sources["zhquest/methods"] = methods_hash()
-    settings = {"checkpoint_sha256": revision, "files_sha256": files, "retrieval": retrieval,
-                "dataset_sha256": dataset["dataset_sha256"], "scope": scope, "top_k": config["top_k"],
-                "query_ids_sha256": digest(query_ids), "device": device, "dtype": str(model.dtype),
-                "dimension": spec["dimension"], "source_sha256": sources}
+    backend, settings = LogiCoL.from_export(
+        export, config, device, batch_size, output / "embeddings",
+        dataset_sha256=dataset["dataset_sha256"], scope=scope, query_ids=query_ids, sources=sources,
+    )
     manifest = output / "config.json"
     if output.exists() and any(output.iterdir()):
         if not manifest.is_file() or json.loads(manifest.read_text()) != settings:
@@ -63,16 +62,8 @@ def run(checkpoint, output_dir=None, device="auto", batch_size=4, per_template=N
     atomic_json(manifest, settings)
     atomic_json(output / "dataset.json", dataset)
     logging.info("Retrieving for %d queries against %d documents on %s", len(queries), len(corpus), device)
-    cache = output / "embeddings"
-    cache.mkdir(exist_ok=True)
-    signature = digest(settings)
-    documents = [(row["title"] + "\n" + row["text"]).strip() for row in corpus]
-    prompted = [retrieval["query_prefix"] + row["text"] for row in queries]
-    docs, doc_stats = encode_texts(documents, tokenizer, model, spec, config, device,
-                                        cache, "documents", signature)
-    vectors, query_stats = encode_texts(prompted, tokenizer, model, spec, config, device,
-                                            cache, "queries", signature)
-    ranks, scores = exact_dense_search(docs, vectors, config["top_k"], config["query_block_size"])
+    ranks, scores, details = retrieve(backend, [document_text(row) for row in corpus],
+                                      [row["text"] for row in queries], config["top_k"])["logicol"]
     ranking = output / "ranking.parquet"
     export_ranking(ranking, ranks, scores, doc_ids, query_ids)
     np.testing.assert_array_equal(checked_ranks(ranking, query_ids, doc_ids, ranks.shape[1]), ranks)
@@ -82,7 +73,7 @@ def run(checkpoint, output_dir=None, device="auto", batch_size=4, per_template=N
         "system": "logicol", "checkpoint": str(checkpoint), **settings,
         "completed_at_utc": now(), "elapsed_seconds": time.perf_counter() - started,
         "document_count": len(doc_ids), "query_count": len(query_ids),
-        "document_encoding": doc_stats, "query_encoding": query_stats, "summary": summary,
+        "document_encoding": details["document_encoding"], "query_encoding": details["query_encoding"], "summary": summary,
     })
     logging.info("LogiCoL results in %s: %s", output, summary[0])
     return output

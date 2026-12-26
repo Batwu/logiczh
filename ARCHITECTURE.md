@@ -35,7 +35,7 @@ flowchart TB
 
 ### 目录与迁移边界
 
-模型方法层第一阶段已完成。下图列出已实现的公共模块。各算法和实验入口仍位于仓库根目录，后续再按执行方式迁移和整合命令行。
+模型方法层第二阶段已将 13 项全库检索实现迁入 [retrieval/](zhquest/methods/retrieval/)。根目录保留实验命令、抽样和结果落盘。其余 9 项沿用第一阶段的公共接口。
 
 ```text
 zhquest/
@@ -53,9 +53,16 @@ zhquest/
     runner.py            # 按需绑定原实验入口，统一 prepare、run、close
     base.py              # MethodInput、QueryResult、矩阵与短榜写入
     resources.py         # 权重解析、模型工厂、设备与精度
-    encoding.py          # 分词、池化、分批编码、精确搜索与同分顺序
+    encoding.py          # 分词、池化、分批编码、归一化与同分顺序
     cache.py             # 缓存目录、锁、签名、向量断点与生成缓存
     vectors.py           # Base 文档向量和标注原子向量的读取、校验与复用
+    retrieval/
+      core.py            # 建索引、编码、检索协议，逐行选取 Top-K 和结果校验
+      batch.py           # 分派 12 个 Base 系统，合并同一批 M3 任务
+      bm25.py            # 离线检索和智能体共用的稀疏矩阵打分实现
+      dense.py           # 8 个密集模型与 LogiCoL 共用向量索引和精确搜索
+      m3.py              # BGE-M3 三路编码、文档分片与分数矩阵断点
+      logicol.py         # 训练导出检查、专用输入格式与权重指纹
   evaluation/
     __main__.py          # 离线批量复算和跨运行汇总
     evaluator.py         # 在线导出后和离线评测共用入口
@@ -77,9 +84,9 @@ logicol/                 # 保留独立训练、导出和训练数据依赖
 
 | 编号 | 模型或方法 | 评测标识 | 当前实现与接入方式 |
 | --- | --- | --- | --- |
-| 01 | BM25 | `bm25` | [全库打分](run_experiment.py)和[智能体检索工具](agent_retrieval.py)共用分词规则和缓存目录，各自构建索引 |
-| 02 | BGE-M3 Sparse | `bge-m3-sparse` | [M3 联合编码](m3_retrieval.py)，保留稀疏特征和文档分片 |
-| 03 | BGE-small-zh-v1.5 | `bge-small` | [通用密集检索](run_experiment.py)，使用原始配置 |
+| 01 | BM25 | `bm25` | [离线检索](zhquest/methods/retrieval/bm25.py)和[智能体工具](agent_retrieval.py)调用同一索引构建和查询打分实现 |
+| 02 | BGE-M3 Sparse | `bge-m3-sparse` | [M3 联合编码](zhquest/methods/retrieval/m3.py)，保留稀疏特征和文档分片 |
+| 03 | BGE-small-zh-v1.5 | `bge-small` | [通用密集检索](zhquest/methods/retrieval/dense.py)，使用原始配置 |
 | 04 | BGE-base-zh-v1.5 | `bge-base` | 通用密集检索，使用[扩展配置](experiment_zhquest_v3_extended.json) |
 | 05 | BGE-large-zh-v1.5 | `bge-large` | 通用密集检索，文档向量也可供逻辑组合使用 |
 | 06 | BGE-M3 Dense | `bge-m3-dense` | M3 联合编码，提供密集向量和精确检索 |
@@ -88,8 +95,8 @@ logicol/                 # 保留独立训练、导出和训练数据依赖
 | 09 | Qwen3-Embedding-8B | `qwen3-8b` | 同一编码器接口，单独设置批大小 |
 | 10 | Multilingual-E5-large-instruct | `m-e5-large-instruct` | 通用密集检索，保留均值池化和专用前缀 |
 | 11 | GTE-Qwen2-1.5B-instruct | `gte-qwen2-1.5b` | 通用密集检索，保留模型加载配置与最后有效 token 池化 |
-| 12 | BGE-M3 ColBERT | `bge-m3-colbert` | M3 联合编码，使用[多向量打分](m3_retrieval.py)，保留分片与断点 |
-| 13 | LogiCoL | `logicol` | [加载本地导出权重](run_logicol_zhquest_v3.py)，遵守 `retrieval.json`，复用密集编码与精确检索 |
+| 12 | BGE-M3 ColBERT | `bge-m3-colbert` | M3 联合编码，使用[多向量打分](zhquest/methods/retrieval/m3.py)，保留分片与断点 |
+| 13 | LogiCoL | `logicol` | [加载本地导出权重](zhquest/methods/retrieval/logicol.py)，遵守 `retrieval.json`，复用密集编码与精确检索 |
 | 14 | BoolDecomposed | `booldecomposed` | [集合组合](run_booldecomposed_zhquest_v3.py)，需要标注树、原子向量和成员掩码，允许短榜和空榜 |
 | 15 | ITLR | `itlr` | [分数组合](itlr.py)，需要标注树和每个原子对全库文档的分数 |
 | 16 | Set-Comp LSR | `setcomp-lsr` | [稀疏组合](run_setcomp_lsr_zhquest_v3.py)和[递归 LAO](run_recursive_lao_zhquest_v3.py)作为同一方法的不同变体 |
@@ -99,6 +106,26 @@ logicol/                 # 保留独立训练、导出和训练数据依赖
 | 20 | Qwen3-Reranker-4B | `qwen3-reranker-4b` | 同一打分接口，保留 yes/no 提示词及分数计算 |
 | 21 | NS-IR | `nsir` | [NS-IR](logic_rerankers.py)，保留逻辑式生成、对齐、打分和回退记录 |
 | 22 | OrLog | `orlog` | [OrLog](logic_rerankers.py)，保留谓词解析、概率推理和回退记录 |
+
+### 全库检索的复现约定
+
+[共同流程](zhquest/methods/retrieval/core.py)为 `build_index(documents) → encode_queries(queries) → search(encoded, k)`。每个后端接收纯文本列表，结果以系统标识映射到 `Ranking(ranks, scores, details)`。内部保留从 0 起的语料行号，统一按得分降序、同分时按语料行号升序取前 `min(K, 文档数)` 条。写出时映射回文档 ID 和从 1 起的排名。暂停的 M3 任务只保存断点，完成后才交给评测层。
+
+[Base 入口](run_experiment.py)使用 [BaseSearch](zhquest/methods/retrieval/batch.py) 调度。文档按 ID 排列，输入为标题、换行符和正文。文档不加查询指令。模型参数以[基础配置](experiment_zhquest_v3.json)、[扩展配置](experiment_zhquest_v3_extended.json)和[权重锁](models.lock.json)为准。单独的 [LogiCoL 入口](run_logicol_zhquest_v3.py)处理本地权重、抽样和落盘，也使用同一检索流程。
+
+| 方法 | 索引与输入 | 编码和打分 |
+| --- | --- | --- |
+| BM25 | jieba 默认词典，HMM 开启，保留全文和查询词频，只保留含 Unicode 字母或数字的词元 | `k1=1.2`、`b=0.75`，IDF 为 `ln(1+(N-df+0.5)/(df+0.5))`。文档饱和词频乘 IDF 和线性查询词频，再按词求和。无匹配时全库零分 |
+| BGE-small / base / large | 中文检索前缀，最长 512，右侧补齐 | CLS 池化，维度分别为 512、768、1024 |
+| Qwen3-Embedding 0.6B / 4B / 8B | 英文电影与图书检索指令，保留 `Query:` 后原始空白设置，最长 8192，左侧补齐 | 最后一个有效 token，维度分别为 1024、2560、4096 |
+| Multilingual-E5-large-instruct | 中文检索指令，最长 512，右侧补齐 | 按注意力掩码求均值，1024 维 |
+| GTE-Qwen2-1.5B-instruct | 中文检索指令，最长 8192，左侧补齐，按配置允许加载锁定快照内的模型代码 | 最后一个有效 token，1536 维 |
+| BGE-M3 三种模式 | 同一权重锁，最长 8192，默认批大小 8。官方 `encode_queries` 和 `encode_corpus` 只打开所选输出头 | Dense 取向量点积，Sparse 对词项权重做稀疏点积，ColBERT 对每个有效查询 token 取文档有效 token 的最大相似度，再对查询 token 求均值。三路独立排名 |
+| LogiCoL | 固定训练导出的 `epoch-N`。保持训练时的 `(title + "\n" + text).strip()`，从 `retrieval.json` 读取指令和截断长度 | Qwen3 左侧补齐，最后有效 token 池化，沿用训练导出的归一化约定 |
+
+通用密集检索和 LogiCoL 将向量转换为 FP32 后做 L2 归一化，分块逐一计算与全库的点积。动态工具查询单独编码，避免覆盖固定测试查询的向量。M3 延迟到打分时逐片加载或构建文档表示，每片 128 篇，共享同一批次的模型和分片。恢复时重新核对模式、文档、查询、模型和环境签名。保留 [旧模块导入路径](m3_retrieval.py)。
+
+本次以 `main` 的 `f74d6ae` 为复现基准，核对上述参数、模型调用和算子。该版本只有 LogiCoL 的[训练编码](logicol/objective.py)与[权重导出](logicol/train.py)，独立检索另按第一阶段 `3ceed11` 的导出加载约定核对。旧版 3,222 条查询和 C-SCIR 的 3,212 条查询范围不同。复现验收关注相同输入下的方法与模型使用方式，跨数据版本或硬件的历史分数不作为验收条件。相关测试见[检索接口](zhquest/methods/retrieval/test_retrieval.py)、[基础检索](test_experiment.py)、[扩展检索](test_extended_retrieval.py)和 [LogiCoL](test_logicol_zhquest_v3.py)。
 
 ### 公共接口与配置
 
@@ -161,7 +188,7 @@ with create_method("bm25", device="cpu", offline=True) as method:
 
 - `auto` 依次尝试 MPS、CUDA、NPU、CPU。显式指定的设备不可用或编号越界时中止。支持 `cuda:N` 和 `npu:N`。通用编码默认 CPU FP32、加速器 FP16，LogiCoL 在支持的 CUDA 设备上优先 BF16。保留 NPU 的 eager 注意力与密集编码显存不足时的批大小减半重试。
 - 远程权重通过 `models.lock.json` 固定仓库与提交，BGE-M3 三种模式共用同一版本。新增版本在写锁内再次检查。离线加载只读已锁定的本地快照。Hugging Face 默认缓存位于 `.cache/huggingface`，尊重预设的 `HF_HOME`。外部模型服务与 DCI 运行环境各自管理资源。
-- 密集向量沿用原有签名，包含配置、权重版本、设备、精度、有序语料及查询文本摘要。断点按稳定长度顺序记录进度，先刷新向量再更新状态。只读复用要求进度完整、维度和类型匹配。BGE-M3 文档分片单独校验模型、模式、编码设置、代码和依赖版本，查询打分断点再加入查询摘要。组合方法可只读复用上一版签名匹配的 M3 分片。
+- 密集向量沿用原有签名，包含配置、权重版本、设备、精度、有序语料及查询文本摘要。断点按稳定长度顺序记录进度，先刷新向量再更新状态。只读复用要求进度完整、维度和类型匹配。BGE-M3 文档分片单独校验模型、模式、编码设置、代码和依赖版本，查询打分断点再加入查询摘要。签名匹配时可恢复 `f74d6ae` 和 `3ceed11` 的同格式 M3 打分断点，组合方法可只读复用对应文档分片。
 - 原子向量缓存绑定 Base 签名、原子文本、前缀和实现摘要，ITLR 与 BoolDecomposed 可以共用。逻辑重排生成缓存按解析设备分目录，按模型版本和完整提示词区分。候选清单保留来源排名摘要和 K。保留既有目录和专用断点格式。实现摘要变化时，已有完成目录可能拒绝续跑，应保留历史结果并使用新目录。历史评测清单仍可离线复算。
 
 ## 4. 统一评测协议
