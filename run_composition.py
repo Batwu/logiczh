@@ -30,7 +30,7 @@ def main(argv=None):
         recursive = "recursive-lao" in args.variants
         if recursive and len(args.variants) != 1:
             parser.error("Run recursive-lao separately because it covers all twelve templates")
-        folder = "zhquest-3.4-recursive-lao-v1" if recursive else "zhquest-3.4-setcomp-lsr-v3"
+        folder = "zhquest-3.4-recursive-lao-v3" if recursive else "zhquest-3.4-setcomp-lsr-v3"
         return run_sparse(results / folder, args.variants, args.per_template)
     return run_dense(args.method, results / f"zhquest-3.4-{args.method}-annotated-v1",
                      args.systems, args.per_template)

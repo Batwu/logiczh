@@ -1,7 +1,9 @@
 """Recursive Set-Comp adaptation with on-demand, high-order CSC features."""
 from collections import defaultdict
+from itertools import product
 import json
 import logging
+from math import prod, sqrt
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import perf_counter
@@ -9,25 +11,54 @@ from time import perf_counter
 import numpy as np
 from scipy import sparse
 
+from zhquest.data.annotations import conjuncts
 from zhquest.io import atomic_json, digest, file_sha
 from ..encoding import top_indices
 from ..vectors import read_documents
+from .setcomp import CPT_CODE_TERMS
 
 LOG = logging.getLogger(__name__)
+
+
+def _top_terms(vector):
+    """Match code CPT's weight order and break ties by feature ID."""
+    if len(vector) <= CPT_CODE_TERMS:
+        return vector
+    keys = sorted(vector, key=lambda key: (-vector[key], key))
+    return {key: vector[key] for key in keys[:CPT_CODE_TERMS]}
+
+
+def _cpt(operands):
+    """Apply the square root to each Cartesian product before merging permutations."""
+    result = defaultdict(float)
+    for combination in product(*(_top_terms(row).items() for row in operands)):
+        key = tuple(sorted(i for (i,), _ in combination))
+        result[key] += sqrt(prod(weight for _, weight in combination))
+    return dict(result)
+
+
+def _diagonal(vector):
+    """Preserve singleton scores in CPT space since sqrt(d_i * d_i) = d_i."""
+    return {(i, i): weight for (i,), weight in vector.items()}
 
 
 def compile_query(tree, atoms):
     op = tree['op']
     if op == 'ATOM':
         return atoms[tree['text']]
+    if op == 'AND':
+        # Q5 keeps every intermediate product. Q12 pools the union before selection.
+        return _cpt(compile_query(child, atoms) for child in conjuncts(tree))
     left = compile_query(tree['left'], atoms)
     right = compile_query(tree['right'], atoms)
-    if op == 'AND':
-        result = defaultdict(float)
-        for left_key, a in left.items():
-            for right_key, b in right.items():
-                result[tuple(sorted(left_key + right_key))] += a * b
-    elif op == 'OR':
+    # Q7, Q10 and Q11 combine a CPT with an untruncated first-order operand.
+    if left and right:
+        degrees = len(next(iter(left))), len(next(iter(right)))
+        if degrees == (2, 1):
+            right = _diagonal(right)
+        elif degrees == (1, 2):
+            left = _diagonal(left)
+    if op == 'OR':
         result = {key: max(left.get(key, 0), right.get(key, 0)) for key in left.keys() | right.keys()}
     elif op == 'DIFF':
         result = {key: -weight for key, weight in right.items() if key not in left}

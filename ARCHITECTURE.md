@@ -141,7 +141,11 @@ Qwen3-Embedding 和 LogiCoL 在 `Query:` 后直接拼接查询，E5 和 GTE 多�
 | ITLR | Q1–Q12 | AND 乘积、OR 加和、NOT 用 `1 − s`。原始相似度不裁剪，不套用候选掩码 |
 | Set-Comp LSR alpha / beta | Q3、Q4、Q8、Q9 | alpha 使用稀疏加减。beta 并集逐维取最大值，差集只在左侧没有正权重的维度扣分。保留带符号的查询权重 |
 | Set-Comp LSR CPT | Q2 | 论文版每侧最多 5 个词项，查询权重乘积开平方。代码版每侧最多 15 个，保留原乘积。两者都对文档词项权重乘积开平方 |
-| Recursive LAO | Q1–Q12 | 交集做多项式乘法，合并同类项并保留重复词项。并集逐特征取最大值，差集仅扣除左侧缺失的特征。高阶文档乘积只开一次平方根，以 FP64 累加后排序。`timings.csv` 保留各阶特征数和编译、检索时间 |
+| Recursive LAO | Q1–Q12 | 连续交集展平，每个操作数最多取 15 项。查询和文档均对每组词项的权重乘积开一次平方根。跨阶并集和差集先对角提升，再逐特征取最大值或仅扣除左侧缺失的特征。以 FP64 累加后排序。`timings.csv` 保留各阶特征数和编译、检索时间 |
+
+[Recursive LAO](zhquest/methods/composition/recursive_lao.py) 采用[论文式 6–8](https://arxiv.org/pdf/2501.07679#page=4)的二元 CPT 权重 `sqrt(a_i * b_j)` 和 `sqrt(d_i * d_j)`，沿用公开代码配置的 Top-15 选词数。同权重时按特征 ID 升序选取。仅在交集入口截断。Q5 的三个原子分别选词，最多形成 3,375 个组合，每组计算 `sqrt(a_i * b_j * c_k)`。先对每个组合开方，再把排序后键相同的权重相加，保留重复词项。Q12 先计算完整并集，再对并集和另一侧原子分别选词。
+
+Q7、Q10、Q11 将一阶侧的每个 `(i,)` 映射到 `(i,i)`，保留完整权重。由于文档权重非负，`sqrt(d_i * d_i) = d_i`，提升保持单侧得分。Q7 和 Q10 分别提升负向侧和正向侧，执行解耦否定。Q11 提升原子侧后逐特征取最大值。只有相同的对角键会触发保护或去重，`(i,j)` 在 `i != j` 时仍是独立联合证据。三元交集与跨阶对角提升均为 C-SCIR 扩展。`metrics.json` 记录 `cpt_terms_per_operand=15`、`cpt_query_weight=sqrt_product` 和 `mixed_degree_alignment=diagonal`，新排名写入 `results/zhquest-3.4-recursive-lao-v3/`。
 
 [组合检索回归测试](zhquest/methods/composition/test_composition.py)通过公开方法入口检查密集输入、否定作用域、空榜、稀疏输出头、变体样本、索引复用和离线复算。`--per-template` 仍对完整语料执行各算子的独立参考检查。命令见[复现指南](REPRODUCE.md#annotated-composition)。
 

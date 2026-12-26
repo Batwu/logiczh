@@ -99,6 +99,8 @@ def run_recursive(batch, data, vectors, docs, k, audit, encoding_started):
               for row, rank in zip(timings, ranks, strict=True)]
     peak_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     audit.update(method="recursive-lao", document_feature="sqrt_product_for_degree_ge_2",
+                 cpt_query_weight="sqrt_product", mixed_degree_alignment="diagonal",
+                 cpt_terms_per_operand=setcomp.CPT_CODE_TERMS,
                  reference_queries_checked=len(ids) if batch.smoke else 0, query_encoding_seconds=encoding_seconds,
                  peak_rss_bytes=peak_rss if sys.platform == "darwin" else peak_rss * 1024)
     publish(batch, data, "recursive-lao", k, ranks, scores, audit, states=states)

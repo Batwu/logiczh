@@ -3,6 +3,9 @@ import numpy as np
 from scipy import sparse
 
 
+# Upstream compute_top_term_pairs selects 3 * CPT_topkterms with the setting 5.
+CPT_CODE_TERMS = 15
+
 TEMPLATE_SHAPES = {
     'Q2': ('AND', 'ATOM', 'ATOM'),
     'Q3': ('OR', 'ATOM', 'ATOM'),
@@ -60,7 +63,7 @@ def compose(tree, vectors, variant):
 def cpt_scores(left, right, square_root_docs, code_variant):
     # The dot product over all Cartesian pairs factors into two term-weighted sums.
     def factor(row):
-        size = 15 if code_variant else 5
+        size = CPT_CODE_TERMS if code_variant else 5
         order = np.lexsort((row.indices, -row.data))[:size]
         weights = row.data[order] if code_variant else np.sqrt(row.data[order])
         return square_root_docs[:, row.indices[order]] @ weights
@@ -71,7 +74,8 @@ def cpt_scores(left, right, square_root_docs, code_variant):
 def explicit_cpt(left, right, square_root_docs, code_variant):
     """Independent direct Cartesian-pair sum for the smoke check."""
     def top(row):
-        return sorted(zip(row.indices, row.data), key=lambda item: (-item[1], item[0]))[:15 if code_variant else 5]
+        size = CPT_CODE_TERMS if code_variant else 5
+        return sorted(zip(row.indices, row.data), key=lambda item: (-item[1], item[0]))[:size]
 
     result = np.zeros(square_root_docs.shape[0], dtype=np.float64)
     for i, a in top(left):

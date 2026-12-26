@@ -22,10 +22,11 @@ def _binary(op, left, right):
     return {"op": op, "left": left, "right": right}
 
 
-def _conjuncts(node):
+def conjuncts(node):
+    """Flatten consecutive ANDs while keeping every other subtree intact."""
     if node["op"] == "AND":
-        yield from _conjuncts(node["left"])
-        yield from _conjuncts(node["right"])
+        yield from conjuncts(node["left"])
+        yield from conjuncts(node["right"])
     else:
         yield node
 
@@ -48,7 +49,7 @@ def _set_expression(node):
     if op != "AND":
         raise ValueError(f"Unsupported operator: {op}")
     positives, exclusions = [], []
-    for child in _conjuncts(node):
+    for child in conjuncts(node):
         negative, expression = _set_expression(child)
         (exclusions if negative else positives).append(expression)
     # Q7 intersects the positive atoms first. Q9 excludes both atoms together.
