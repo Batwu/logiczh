@@ -73,7 +73,8 @@ def rrf(searches, field):
         for rank, hit in enumerate(event[field], 1):
             doc = hit["id"]
             scores[doc] = scores.get(doc, 0.0) + 1 / (60 + rank)
-    return sorted(scores, key=lambda doc: (-scores[doc], doc))[:50]
+    # Break ties by QID so the book/film prefix does not decide the order.
+    return sorted(scores, key=lambda doc: (-scores[doc], doc.rsplit(":", 1)[-1], doc))[:50]
 
 
 def rankings(record):
