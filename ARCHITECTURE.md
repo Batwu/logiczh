@@ -177,7 +177,7 @@ Qwen3-Embedding 和 LogiCoL 在 `Query:` 后直接拼接查询，E5 和 GTE 多�
 
 [加载器](zhquest/methods/resources.py)从本地锁定快照读取基座配置和分词器，核对导出架构、分词器、完整权重分片和加载报告。只有权重来自指定轮次。缓存签名包含基座版本、导出文件摘要、推理配置和有序输入。
 
-[训练](logicol/train.py)沿用原指令、默认 512 token 截断和原有导出格式。`retrieval.json` 作为训练记录校验，保存在结果的 `training_retrieval`，实际推理参数保存在 `retrieval`。即使训练时关闭指令，推理也使用指令 B。基础检索、基础结果汇总、LogiCoL 和重排默认写入 `v2` 目录，旧排名可离线复算原指标。要对比新指令的效果，需重新检索或重排。
+[训练](logicol/train.py)默认使用同规模 Qwen3-Embedding 的指令 B、8192 token 上限和锁定版本，开启 Flip，保留原有导出格式。新训练写入 `outputs/logicol-v2/`。`retrieval.json` 作为训练记录校验，保存在结果的 `training_retrieval`，实际推理参数保存在 `retrieval`。即使训练时关闭指令，推理也使用指令 B。基础检索、基础结果汇总、LogiCoL 和重排默认写入 `v2` 目录，旧排名可离线复算原指标。要对比新指令的效果，需重新检索或重排。
 
 验收核对相同输入、相同权重下两条推理路径的行为，以及替换权重后加载的实际参数。相关测试见[检索接口](zhquest/methods/retrieval/test_retrieval.py)、[基础检索](test_experiment.py)、[扩展检索](test_extended_retrieval.py)和 [LogiCoL](test_logicol_zhquest_v3.py)。
 

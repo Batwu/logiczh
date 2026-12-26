@@ -375,7 +375,10 @@ products. Documents keep the full `{title}\n{text}` including outer whitespace.
 Ties follow corpus order. The initial batch sizes are 2 for 0.6B and 1 for 4B.
 Use `--batch-size` to override this at runtime. Compare `training_retrieval`
 with `retrieval` in `config.json` to see the exported training settings and
-the actual inference settings. The training recipe and export format are unchanged.
+the actual inference settings. New training runs default to the same Qwen prefix,
+length and pinned revision, enable Flip, and write to `outputs/logicol-v2/<size>/`.
+For the new 0.6B export, use `--checkpoint outputs/logicol-v2/0.6B/epoch-10`.
+The commands above remain valid for historical exports.
 Choose the epoch before evaluation to avoid tuning on test labels.
 
 Results go to `results/zhquest-3.4-logicol-v2/<epoch>-<digest>/<scope>/` by

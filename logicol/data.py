@@ -21,7 +21,7 @@ def load_data(root):
     for row in read(root / "corpus.jsonl"):
         if row["idx"] in corpus or not row["text"].strip():
             raise ValueError(f"Invalid document {row['idx']}")
-        corpus[row["idx"]] = (row["title"] + "\n" + row["text"]).strip()
+        corpus[row["idx"]] = row["title"] + "\n" + row["text"]
     pairs = set()
     ids = set()
     for q in queries:
@@ -77,20 +77,30 @@ def groups(rows, alpha, seed):
     return result
 
 
-def batches(pool, epoch, seed, world, per_device, smoke=False):
+def batch_width(world, per_device):
+    # Three whole groups average ~16 query/document pairs on the Chinese split.
+    return max(3, world) if per_device is None else world * per_device
+
+
+def batches(pool, epoch, seed, world, per_device=None, smoke=False):
     rng = random.Random(seed + epoch)
     ordered = list(pool)
     rng.shuffle(ordered)
     if smoke:
         ordered.sort(key=lambda g: (len(g.rows), g.logical), reverse=True)
-    width = world * per_device
+    width = batch_width(world, per_device)
     # Pad by whole groups, as in DistributedSampler. Never split a logic group.
     ordered += [ordered[i % len(pool)] for i in range(-len(pool) % width)]
     for i in range(0, len(ordered), width):
         part = ordered[i:i+width]
         if sum(len(g.rows) for g in part) == 1:
             part.append(max(pool, key=lambda g: len(g.rows)))
-        yield [part[r::world] for r in range(world)]
+        shards = [part[r::world] for r in range(world)]
+        # Rotate the extra group when three groups are shared by two ranks.
+        if width % world:
+            shift = (i // width) % world
+            shards = shards[shift:] + shards[:shift]
+        yield shards
 
 
 def relations(group):

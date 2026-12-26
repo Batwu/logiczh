@@ -6,37 +6,61 @@ import math
 import os
 from pathlib import Path
 import random
+import re
 import time
 
 import torch
 import torch.distributed as dist
 
-from .data import load_data, groups, batches, describe
-from .objective import inputs, encode, objective
+from .data import load_data, groups, batches, batch_width, describe
+from .objective import inputs, encode, objective, query_prefix
 
-TASK = ("Given a Chinese search query, retrieve Wikipedia articles about entities "
-        "that satisfy all logical conditions expressed in the query.")
 HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
 
 
-def arguments():
+def qwen_defaults(size):
+    # Read the same two files as evaluation, including in the standalone bundle.
+    key = "qwen3-" + size.lower()
+    spec = json.loads((ROOT/"experiment_zhquest_v3.json").read_text())["models"][key]
+    lock = json.loads((ROOT/"models.lock.json").read_text())[key]
+    if lock["model_id"] != spec["model_id"] or not re.fullmatch(r"[0-9a-f]{40}", lock["revision"]):
+        raise ValueError(f"Invalid model lock for {key}")
+    prefix = spec["query_prefix"]
+    task = prefix.removeprefix("Instruct: ").removesuffix("\nQuery:")
+    if query_prefix(task) != prefix or spec["pooling"] != "last_token":
+        raise ValueError(f"Unsupported Qwen input format for {key}")
+    return spec, lock["revision"], task
+
+
+TASK = qwen_defaults("4B")[2]
+
+
+def arguments(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--size", choices=["4B", "0.6B"], default="4B")
     p.add_argument("--model", help="Local HF directory or Hub identifier")
+    p.add_argument("--revision", help="Override the pinned Hub revision for both model and tokenizer")
     p.add_argument("--data", type=Path, default=Path("data/logicol/hybrid"))
     p.add_argument("--output", type=Path)
     p.add_argument("--strategy", choices=["auto","zero3","single"], default="auto")
-    p.add_argument("--groups-per-device", type=int, default=1)
+    p.add_argument("--groups-per-device", type=int,
+                   help="Fix groups per rank (default: 3 groups globally, at least one per rank)")
     p.add_argument("--accumulation", type=int, default=1)
     p.add_argument("--epochs", type=int, default=10)
-    p.add_argument("--max-length", type=int, default=512)
+    p.add_argument("--max-length", type=int, help="Defaults to the Qwen retrieval limit (8192)")
     p.add_argument("--lr", type=float, default=5e-6)
     p.add_argument("--warmup", type=int, default=25)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--flip-false-negative-full", "--flip_false_negative_full",
+                   action="store_true", default=True, help="Promote known positives within each rank's batch (default)")
+    p.add_argument("--no-flip-false-negative-full", "--no_flip_false_negative_full",
+                   dest="flip_false_negative_full", action="store_false", help="Disable positive correction")
+    p.add_argument("--temperature", type=float, default=.1)
     p.add_argument("--alpha", type=float, default=.5)
     p.add_argument("--subset-weight", type=float, default=.2)
     p.add_argument("--exclusion-weight", type=float, default=.1)
-    p.add_argument("--instruction", default=TASK)
+    p.add_argument("--instruction", help="Defaults to the Qwen retrieval task. Pass an empty string to disable")
     p.add_argument("--attention", choices=["sdpa","flash_attention_2"], default="sdpa")
     p.add_argument("--checkpointing", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--save-every", type=int, default=5)
@@ -44,14 +68,28 @@ def arguments():
     p.add_argument("--resume", type=Path, help="state/epoch-N directory; use a new --output")
     p.add_argument("--smoke-steps", type=int, default=0, help="Full optimizer updates, largest groups first")
     p.add_argument("--check-data", action="store_true")
-    a = p.parse_args()
-    if min(a.groups_per_device,a.accumulation,a.epochs,a.max_length,a.save_every)<1 or not 0<=a.alpha<=1 or min(a.smoke_steps,a.warmup)<0 or a.lr<=0:
+    a = p.parse_args(argv)
+    spec, revision, task = qwen_defaults(a.size)
+    if a.instruction is None:
+        a.instruction = task
+    if a.max_length is None:
+        a.max_length = spec["max_length"]
+    if a.groups_per_device is not None and a.groups_per_device < 1:
+        p.error("--groups-per-device must be positive")
+    if not math.isfinite(a.temperature) or a.temperature <= 0:
+        p.error("--temperature must be finite and positive")
+    if min(a.accumulation,a.epochs,a.max_length,a.save_every)<1 or not 0<=a.alpha<=1 or min(a.smoke_steps,a.warmup)<0 or a.lr<=0:
         p.error("Invalid positive counts, alpha, learning rate or warmup")
     if a.resume and a.smoke_steps:
         p.error("Do not resume a smoke run")
-    a.model = a.model or "Qwen/Qwen3-Embedding-"+a.size
+    a.model = a.model or spec["model_id"]
+    if Path(a.model).is_dir():
+        if a.revision is not None:
+            p.error("--revision applies only to Hub models")
+    elif a.model == spec["model_id"] and a.revision is None:
+        a.revision = revision
     if not a.output:
-        a.output = Path("outputs") / ("logicol-"+a.size+("-smoke" if a.smoke_steps else ""))
+        a.output = Path("outputs/logicol-v2") / (a.size + ("-smoke" if a.smoke_steps else ""))
     return a
 
 
@@ -86,9 +124,16 @@ def export(model, tokenizer, target, zero, rank, args):
         (target/"retrieval.json").write_text(json.dumps(dict(
             instruction=args.instruction, pooling="last_token", normalize=True,
             max_length=args.max_length, document_format="title\ntext",
-            query_prefix=f"Instruct: {args.instruction}\nQuery:" if args.instruction else ""
+            query_prefix=query_prefix(args.instruction)
         ), ensure_ascii=False, indent=2))
     sync()
+
+
+def training_device(local):
+    if not torch.cuda.is_available():
+        raise RuntimeError("Training requires a CUDA GPU. For CPU tests use --check-data or unittest.")
+    torch.cuda.set_device(local)
+    return torch.device("cuda", local)
 
 
 def main():
@@ -101,16 +146,29 @@ def main():
     rows, corpus = load_data(a.data)
     pool = groups(rows, a.alpha, a.seed)
     info = describe(rows, corpus, pool)
+    width = batch_width(world, a.groups_per_device)
+    steps = math.ceil(len(pool)/(width*a.accumulation))
+    info.update(global_groups_per_batch=width, estimated_pairs_per_batch=info["slots"]*width/len(pool),
+                updates_per_epoch=steps)
     if rank == 0:
         print(json.dumps(info), flush=True)
     if a.check_data:
+        if rank == 0:
+            print(json.dumps(vars(a), default=str, ensure_ascii=False), flush=True)
         return
-    if not torch.cuda.is_available():
-        raise RuntimeError("Training requires a BF16 CUDA GPU. For CPU tests use --check-data or unittest.")
-    torch.cuda.set_device(local)
-    if not torch.cuda.is_bf16_supported():
-        raise RuntimeError("BF16 CUDA GPU required")
-    device = torch.device("cuda", local)
+    if a.output.exists():
+        raise FileExistsError(f"Choose a new --output directory: {a.output}")
+    device = training_device(local)
+    native_bf16 = torch.cuda.is_bf16_supported(including_emulation=False)
+    if zero and not native_bf16:
+        raise RuntimeError("ZeRO-3 requires a native BF16 CUDA GPU")
+    amp_dtype = torch.bfloat16 if native_bf16 else torch.float16
+    scaler = torch.amp.GradScaler(device.type, enabled=not native_bf16, init_scale=128)
+    if scaler.is_enabled():
+        a.amp_dtype = "float16"
+        print("Using FP16 autocast with dynamic gradient scaling", flush=True)
+    if (ROOT/".cache/huggingface").is_dir():
+        os.environ.setdefault("HF_HOME", str(ROOT/".cache/huggingface"))
     if zero:
         import deepspeed
         if "LOCAL_RANK" not in os.environ:
@@ -118,13 +176,22 @@ def main():
         deepspeed.init_distributed(dist_backend="nccl", auto_mpi_discovery=False)
     torch.manual_seed(a.seed)
     from transformers import AutoModel, AutoTokenizer, get_constant_schedule_with_warmup
-    steps = math.ceil(len(pool)/(world*a.groups_per_device*a.accumulation))
     signature = dict(data_sha256=fingerprint(a.data), world=world, zero3=zero,
                      **{k:v for k,v in vars(a).items() if k not in
                         {"data","output","resume","epochs","save_state","save_every","check_data","strategy","smoke_steps"}})
+    # Pre-flag optimizer checkpoints used the default (disabled) behavior.
+    if not a.flip_false_negative_full:
+        signature.pop("flip_false_negative_full")
+    if a.revision is None:
+        signature.pop("revision")
+    if a.groups_per_device is None:
+        signature["global_groups_per_batch"] = width
+    if a.temperature == .1:
+        signature.pop("temperature")  # Fixed at 0.1 in legacy checkpoints.
     if zero:
         cfg = json.loads((HERE/"zero3.json").read_text())
-        cfg.update(train_micro_batch_size_per_gpu=a.groups_per_device,
+        # The automatic sampler supplies one variable-size shard per rank.
+        cfg.update(train_micro_batch_size_per_gpu=a.groups_per_device or 1,
                    gradient_accumulation_steps=a.accumulation)
         signature["ds_config"] = cfg
         signatures = [None]*world
@@ -136,11 +203,12 @@ def main():
         (a.output/"run.json").write_text(json.dumps(dict(args=vars(a), sampler=info,
             signature=signature, updates_per_epoch=steps), default=str, indent=2, ensure_ascii=False))
     sync()
-    tok = AutoTokenizer.from_pretrained(a.model, padding_side="left")
+    source = {"revision": a.revision} if a.revision is not None else {}
+    tok = AutoTokenizer.from_pretrained(a.model, padding_side="left", **source)
     if tok.pad_token_id is None:
         tok.pad_token = tok.eos_token
     net = AutoModel.from_pretrained(a.model, dtype=torch.bfloat16 if zero else torch.float32,
-                                    attn_implementation=a.attention)
+                                    attn_implementation=a.attention, **source)
     if net.config.model_type != "qwen3" or net.config.hidden_size != {"0.6B":1024, "4B":2560}[a.size]:
         raise ValueError("Backbone mismatch; check --size and --model")
     net.config.use_cache = False
@@ -168,11 +236,22 @@ def main():
                 raise FileNotFoundError(a.resume)
         else:
             state = torch.load(a.resume/"state.pt", map_location="cpu", weights_only=True)
+        previous = state["signature"]
+        # Legacy Hub checkpoints did not record a revision. Keep every other
+        # check strict, including the original model ID and explicit group size.
+        if ("revision" not in previous and a.revision == qwen_defaults(a.size)[1]
+                and previous.get("groups_per_device") is not None):
+            previous = dict(previous, revision=a.revision)
+            if rank == 0:
+                print("Legacy checkpoint has no recorded Hub revision. Using the pinned revision.", flush=True)
+        if previous != signature:
+            raise ValueError("Checkpoint and training configuration differ")
+        if not zero:
             net.load_state_dict(state.pop("model"))
             optimizer.load_state_dict(state.pop("optimizer"))
             scheduler.load_state_dict(state.pop("scheduler"))
-        if state["signature"] != signature:
-            raise ValueError("Checkpoint and training configuration differ")
+            if scaler.is_enabled():
+                scaler.load_state_dict(state.pop("scaler"))
         start = state["epoch"]
         if start >= a.epochs:
             raise ValueError("--epochs must exceed the resumed epoch")
@@ -186,14 +265,23 @@ def main():
         # Complete the last accumulation window symmetrically on all ranks.
         plan += [plan[i % len(plan)] for i in range(-len(plan) % a.accumulation)]
         metrics = torch.zeros(4, device=device)
-        for k, batch in enumerate(plan):
-            texts = inputs(batch[rank], corpus, rng, a.instruction)
-            tokens = tok(texts, padding="max_length" if a.smoke_steps else True,
+        k = 0
+        while k < len(plan):
+            if k % a.accumulation == 0:
+                pairs_in_update = 0
+                if scaler.is_enabled():
+                    window_rng = rng.getstate()
+            batch = plan[k]
+            pairs_in_update += sum(len(g.rows) for shard in batch for g in shard)
+            texts, sampled_ids = inputs(batch[rank], corpus, rng, a.instruction, return_ids=True)
+            tokens = tok(texts, add_special_tokens=True, padding="max_length" if a.smoke_steps else True,
                          truncation=True, max_length=a.max_length, return_tensors="pt")
             tokens = {k:v.to(device) for k,v in tokens.items() if k in ("input_ids","attention_mask")}
-            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=not zero):
+            with torch.autocast(device.type, dtype=amp_dtype, enabled=not zero):
                 vec = encode(net, tokens)
-            loss, values = objective(vec, batch, a.subset_weight, a.exclusion_weight)
+            loss, values = objective(vec, batch, a.subset_weight, a.exclusion_weight,
+                                     temperature=a.temperature,
+                                     sampled_ids=sampled_ids if a.flip_false_negative_full else None)
             if not torch.isfinite(values).all():
                 raise FloatingPointError(f"Non-finite losses {values}")
             metrics += values / a.accumulation
@@ -206,12 +294,28 @@ def main():
                 if boundary:
                     norm = net.get_global_grad_norm()
             else:
-                (loss/a.accumulation).backward()
+                scaler.scale(loss/a.accumulation).backward()
                 if boundary:
-                    norm = torch.nn.utils.clip_grad_norm_(net.parameters(), float("inf"), error_if_nonfinite=True)
-                    optimizer.step()
+                    scaler.unscale_(optimizer)
+                    norm = torch.nn.utils.get_total_norm(
+                        [p.grad for p in net.parameters() if p.grad is not None])
+                    old_scale = scaler.get_scale()
+                    if not scaler.is_enabled() and not torch.isfinite(norm):
+                        raise FloatingPointError("Non-finite gradient norm")
+                    scaler.step(optimizer)
+                    scaler.update()
                     optimizer.zero_grad(set_to_none=True)
+                    if scaler.get_scale() < old_scale:
+                        # Overflow skipped the update. Replay the same positive samples.
+                        if scaler.get_scale() < 1e-5:
+                            raise FloatingPointError("Repeated FP16 overflows")
+                        print("Retrying with scale", scaler.get_scale(), flush=True)
+                        rng.setstate(window_rng)
+                        metrics.zero_()
+                        k -= a.accumulation - 1
+                        continue
                     scheduler.step()
+            k += 1
             if not boundary:
                 continue
             if norm is not None and not math.isfinite(float(norm)):
@@ -223,6 +327,7 @@ def main():
                 dist.all_reduce(peak, op=dist.ReduceOp.MAX)
             if rank == 0:
                 entry = dict(epoch=epoch+1, update=update, lr=lr_used,
+                             pairs_in_update=pairs_in_update,
                              grad_norm=float(norm) if norm is not None else None,
                              seconds=round(time.monotonic()-begin, 2),
                              peak_allocated_GiB=round(peak[0].item(), 3),
@@ -246,7 +351,7 @@ def main():
                     folder = a.output/"state"/tag
                     folder.mkdir(parents=True)
                     torch.save(dict(state, model=net.state_dict(), optimizer=optimizer.state_dict(),
-                                    scheduler=scheduler.state_dict()), folder/"state.pt")
+                                    scheduler=scheduler.state_dict(), scaler=scaler.state_dict()), folder/"state.pt")
             export(net, tok, a.output/tag, zero, rank, a)
     if a.smoke_steps and update < a.smoke_steps:
         raise ValueError("Smoke steps exceed available updates")
