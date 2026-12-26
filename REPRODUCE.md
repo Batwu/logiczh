@@ -227,6 +227,33 @@ Run `python summarize_zhquest_v3_base.py` after Base jobs finish. It reads compl
 
 Report scores in comparison tables and experiment analyses on a 100-point scale with two decimal places. Multiply the original metric by 100 and round half up. Omit the percent sign. Compute differences and comparisons from the original precision. The Base comparison Markdown and CSV use this display scale. The audit and per-run metrics retain the original precision for recomputation.
 
+## Annotated composition
+
+The four CLI scripts below call the [composition package](zhquest/methods/composition/). The same methods are available through `create_method`. The dense paths reuse a completed Base run for the chosen backbone. The sparse paths need the full BGE-M3 Sparse document shards. Neither path can reconstruct its inputs from the Base ranking alone. Use the current C-SCIR release and the same locked model cache as the Base run.
+
+```python
+from zhquest.methods import create_method
+
+for name, options in [
+    ("booldecomposed", {"backbone": "bge-large"}),
+    ("itlr", {"backbone": "bge-large"}),
+    ("setcomp-lsr", {"variant": "alpha"}),
+    ("setcomp-lsr", {"variant": "recursive-lao"}),
+]:
+    with create_method(name, per_template=1, **options) as method:
+        print(method.run())
+```
+
+Run the offline regression tests without model weights using the test environment described below.
+
+```bash
+python -m unittest -v zhquest.methods.composition.test_composition \
+  test_booldecomposed_zhquest_v3 test_itlr test_itlr_zhquest_v3 test_logic_composition \
+  test_setcomp_lsr_zhquest_v3 test_recursive_lao_zhquest_v3 test_zhquest_data
+```
+
+The sample manifest fixes the ordered query IDs. For the original Set-Comp variants, use the manifest inside each variant folder for comparisons. The parent sample records the shared encoding scope. To recompute metrics, pass a completed run directory to `python -m zhquest.evaluation` with a fresh `--output` directory. Keep the original ranking, state and evaluation files together.
+
 ## ITLR with annotated ZhQuest 3.4 decomposition
 
 The runner uses the exact positive `text` of each ATOM in `queries.ast_json`. It preserves the original ordering, nesting and scope of AND, OR and NOT. It computes exact full-corpus scores with the paper's default product, sum and complement operators. Query decomposition comes from the annotations. Relevance labels are used for evaluation. See [the ITLR paper](https://aclanthology.org/2025.acl-short.34/).

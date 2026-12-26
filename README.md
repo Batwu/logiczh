@@ -4,7 +4,7 @@
 
 运行 `python run_experiment.py --prepare-only` 可校验四表并冻结全量查询清单。实验直接读取仓库内的发布目录，无需原始 ZIP。构建、打包与 MTEB 验证见[发布规范](DATASET_SCHEMA.md)。3.4 使用独立的结果目录，旧版排名和向量请单独保留。
 
-[三层架构设计](ARCHITECTURE.md)说明 22 项方法如何共享数据和评测、哪些执行流程需要单独保留，以及如何分阶段迁移。13 项全库检索已迁入 [retrieval/](zhquest/methods/retrieval/)，共用[索引构建、编码和检索流程](ARCHITECTURE.md#全库检索的复现约定)。下表中的入口均接入[模型方法层公共接口](ARCHITECTURE.md#公共接口与配置)和统一评测层。运行 `python -c "from zhquest.methods import METHODS; print(*METHODS)"` 可列出全部方法标识，无需加载权重。
+[三层架构设计](ARCHITECTURE.md)说明 22 项方法如何共享数据和评测、哪些执行流程需要单独保留，以及如何分阶段迁移。13 项全库检索已迁入 [retrieval/](zhquest/methods/retrieval/)，共用[索引构建、编码和检索流程](ARCHITECTURE.md#全库检索的复现约定)。3 项组合逻辑检索已迁入 [composition/](zhquest/methods/composition/)。下表中的入口均接入[模型方法层公共接口](ARCHITECTURE.md#公共接口与配置)和统一评测层。运行 `python -c "from zhquest.methods import METHODS; print(*METHODS)"` 可列出全部方法标识，无需加载权重。
 
 | 类别 | 模型或方法 | 入口 |
 | --- | --- | --- |
@@ -18,7 +18,7 @@
 | 通用重排（2） | BGE-Reranker-v2-m3、Qwen3-Reranker-4B | [共享候选入口](run_rerank.py)、[模型](rerank_models.py) |
 | 组合逻辑重排（2） | NS-IR、OrLog | [共享候选入口](run_rerank.py)、[逻辑重排](logic_rerankers.py) |
 
-基础检索使用[原始配置](experiment_zhquest_v3.json)和[扩展配置](experiment_zhquest_v3_extended.json)。完成全量运行后可用 [summarize_zhquest_v3_base.py](summarize_zhquest_v3_base.py) 汇总。ITLR、BoolDecomposed 和 Set-Comp LSR 直接读取标注树，原子输入统一使用叶子 `text`。前两项复用对应的 Base 密集文档向量，后者使用 BGE-M3 Sparse 文档分片。Recursive LAO 是面向 Q1–Q12 的递归适配，计入同一项。
+基础检索使用[原始配置](experiment_zhquest_v3.json)和[扩展配置](experiment_zhquest_v3_extended.json)。完成全量运行后可用 [summarize_zhquest_v3_base.py](summarize_zhquest_v3_base.py) 汇总。ITLR、BoolDecomposed 和 Set-Comp LSR 共用[组合检索流程](ARCHITECTURE.md#第三阶段的组合逻辑检索)，直接读取标注树，原子输入统一使用叶子 `text`。前两项复用对应的 Base 密集文档向量，后者使用 BGE-M3 Sparse 文档分片。Recursive LAO 是面向 Q1–Q12 的递归适配，计入同一项。
 
 LogiCoL 使用同规模 Qwen3-Embedding 的配置、分词器和检索流程，权重来自训练导出的 `epoch-N`。各模型的[查询指令与输入模板](ARCHITECTURE.md#查询指令与输入模板)按 C-SCIR 实验统一。运行示例见[独立评测说明](REPRODUCE.md#logicol)。
 

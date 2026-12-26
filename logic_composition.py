@@ -8,6 +8,8 @@ from __future__ import annotations
 import re
 import numpy as np
 
+from zhquest.methods.composition.booldecomposed import compose, raw_scores
+
 
 def atom(text):
     return {"op": "ATOM", "text": text}
@@ -83,39 +85,3 @@ def stable_order(scores):
     if not np.isfinite(scores).all():
         raise ValueError("Non-finite scores")
     return np.lexsort((np.arange(len(scores)), -scores))
-
-
-def compose(tree, scores, masks):
-    """Return eligibility and scores for a recursively composed candidate list.
-
-    Atoms have full-corpus cosine scores and finite top-2k membership masks.
-    AND adds; OR maximizes scores of branches that retrieved the document.
-    DIFF subtracts the excluded expression's unmasked dense score because
-    surviving documents, by definition, are absent from its candidate list.
-    No intermediate top-k truncation and no backfilling of rejected documents.
-    """
-    if tree["op"] == "ATOM":
-        return masks[tree["text"]].copy(), scores[tree["text"]].copy()
-    lm, ls = compose(tree["left"], scores, masks)
-    rm, rs = compose(tree["right"], scores, masks)
-    if tree["op"] == "AND":
-        return lm & rm, ls + rs
-    if tree["op"] == "OR":
-        result = np.maximum(ls, rs)
-        result[lm & ~rm] = ls[lm & ~rm]
-        result[rm & ~lm] = rs[rm & ~lm]
-        return lm | rm, result
-    if tree["op"] == "DIFF":
-        return lm & ~rm, ls - raw_scores(tree["right"], scores)
-    raise ValueError(tree["op"])
-
-
-def raw_scores(tree, scores):
-    if tree["op"] == "ATOM":
-        return scores[tree["text"]]
-    a, b = raw_scores(tree["left"], scores), raw_scores(tree["right"], scores)
-    if tree["op"] == "AND":
-        return a + b
-    if tree["op"] == "OR":
-        return np.maximum(a, b)
-    return a - b

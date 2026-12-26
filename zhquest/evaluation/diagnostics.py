@@ -25,3 +25,9 @@ def diagnostics(rows, k, elapsed_seconds=None):
     if "candidate_recall" in rows[0]:
         result["pools_without_positives"] = sum(r["candidate_recall"] == 0 for r in rows)
     return result
+
+
+def evaluate_removals(diagnostics, gold):
+    """Count excluded positives only after BoolDecomposed has finalized the ranking."""
+    for row in diagnostics:
+        row["gold_removed_by_difference"] = sum(doc in gold[row["query_id"]] for doc in row.pop("removed_ids"))

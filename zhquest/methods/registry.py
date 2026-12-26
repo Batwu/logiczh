@@ -35,7 +35,8 @@ DENSE = ("bge-small", "bge-base", "bge-large", "qwen3-0.6b", "qwen3-4b", "qwen3-
          "m-e5-large-instruct", "gte-qwen2-1.5b")
 M3 = ("bge-m3-sparse", "bge-m3-dense", "bge-m3-colbert")
 BASE = ("bm25", *DENSE, *M3)
-SETCOMP = ("alpha", "beta", "cpt-paper-q2", "cpt-code-q2", "recursive-lao")
+ORIGINAL_SETCOMP = ("alpha", "beta", "cpt-paper-q2", "cpt-code-q2")
+SETCOMP = (*ORIGINAL_SETCOMP, "recursive-lao")
 RERANK_DEPTH = 50
 RERANKERS = ("bge-reranker-v2-m3", "qwen3-reranker-4b", "nsir", "orlog")
 _SPECS = (

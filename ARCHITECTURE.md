@@ -12,6 +12,7 @@ flowchart TB
     D --> T["文本查询、文档和授权的附加输入"]
     T --> R["全库检索 · 13 项"]
     T --> L["逻辑组合 · 3 项"]
+    R -->|Base 文档向量或稀疏分片| L
     T --> A["智能体检索 · 2 项"]
     R --> P["冻结候选集"]
     P --> K["候选重排 · 4 项"]
@@ -35,7 +36,7 @@ flowchart TB
 
 ### 目录与迁移边界
 
-模型方法层第二阶段已将 13 项全库检索实现迁入 [retrieval/](zhquest/methods/retrieval/)。根目录保留实验命令、抽样和结果落盘。其余 9 项沿用第一阶段的公共接口。
+模型方法层第二阶段将 13 项全库检索迁入 [retrieval/](zhquest/methods/retrieval/)，第三阶段将 3 项组合逻辑检索迁入 [composition/](zhquest/methods/composition/)。根目录保留原命令行入口。2 项智能体检索和 4 项重排仍通过第一阶段的公共接口调用原执行流程。
 
 ```text
 zhquest/
@@ -63,6 +64,15 @@ zhquest/
       dense.py           # 8 个密集模型与 LogiCoL 共用向量索引和精确搜索
       m3.py              # BGE-M3 三路编码、文档分片与分数矩阵断点
       logicol.py         # 训练导出检查、Qwen3 基座匹配与权重指纹
+    composition/
+      cli.py             # 保持四个脚本的命令行接口和默认值
+      core.py            # 标注输入、模板抽样、原子去重、排名回读与评测
+      dense.py           # 共用 Base 密集向量和全库原子分数
+      sparse.py          # 共用 BGE-M3 Sparse 文档与原子编码，按变体分发
+      booldecomposed.py  # 候选成员掩码、集合运算与差集诊断
+      itlr.py            # 原树、公式解析与数值逻辑运算
+      setcomp.py         # 模板形状、alpha、beta 和两种 CPT
+      recursive_lao.py   # 一阶 CSC 索引与递归高阶特征
   evaluation/
     __main__.py          # 离线批量复算和跨运行汇总
     evaluator.py         # 在线导出后和离线评测共用入口
@@ -97,9 +107,9 @@ logicol/                 # 保留独立训练、导出和训练数据依赖
 | 11 | GTE-Qwen2-1.5B-instruct | `gte-qwen2-1.5b` | 通用密集检索，保留模型加载配置与最后有效 token 池化 |
 | 12 | BGE-M3 ColBERT | `bge-m3-colbert` | M3 联合编码，使用[多向量打分](zhquest/methods/retrieval/m3.py)，保留分片与断点 |
 | 13 | LogiCoL | `logicol` | [加载本地导出权重](zhquest/methods/retrieval/logicol.py)，复用同规模 Qwen3-Embedding 的推理配置与检索流程 |
-| 14 | BoolDecomposed | `booldecomposed` | [集合组合](run_booldecomposed_zhquest_v3.py)，需要标注树、原子向量和成员掩码，允许短榜和空榜 |
-| 15 | ITLR | `itlr` | [分数组合](itlr.py)，需要标注树和每个原子对全库文档的分数 |
-| 16 | Set-Comp LSR | `setcomp-lsr` | [稀疏组合](run_setcomp_lsr_zhquest_v3.py)和[递归 LAO](run_recursive_lao_zhquest_v3.py)作为同一方法的不同变体 |
+| 14 | BoolDecomposed | `booldecomposed` | [集合组合](zhquest/methods/composition/booldecomposed.py)，需要标注树、原子向量和成员掩码，允许短榜和空榜 |
+| 15 | ITLR | `itlr` | [分数组合](zhquest/methods/composition/itlr.py)，需要标注树和每个原子对全库文档的分数 |
+| 16 | Set-Comp LSR | `setcomp-lsr` | [稀疏组合](zhquest/methods/composition/setcomp.py)和[递归 LAO](zhquest/methods/composition/recursive_lao.py)作为同一方法的不同变体 |
 | 17 | DCI-Agent-Lite | `dci-agent-lite` | [DCI](run_dci.py)，保留只读语料目录、运行隔离、超时、路径解析和失败状态 |
 | 18 | ABSeeker | `abseeker` | [智能体循环](agent_search_native.py)和[轨迹评测](run_agent_search.py)，保留检索、阅读、提交及三路排名 |
 | 19 | BGE-Reranker-v2-m3 | `bge-reranker-v2-m3` | [通用重排器](rerank_models.py)，对冻结候选逐对打分 |
@@ -154,6 +164,25 @@ Qwen3-Embedding 和 LogiCoL 在 `Query:` 后直接拼接查询，E5 和 GTE 多�
 [训练](logicol/train.py)沿用原指令、默认 512 token 截断和原有导出格式。`retrieval.json` 作为训练记录校验，保存在结果的 `training_retrieval`，实际推理参数保存在 `retrieval`。即使训练时关闭指令，推理也使用指令 B。基础检索、基础结果汇总、LogiCoL 和重排默认写入 `v2` 目录，旧排名可离线复算原指标。要对比新指令的效果，需重新检索或重排。
 
 验收核对相同输入、相同权重下两条推理路径的行为，以及替换权重后加载的实际参数。相关测试见[检索接口](zhquest/methods/retrieval/test_retrieval.py)、[基础检索](test_experiment.py)、[扩展检索](test_extended_retrieval.py)和 [LogiCoL](test_logicol_zhquest_v3.py)。
+
+### 第三阶段的组合逻辑检索
+
+[组合检索模块](zhquest/methods/composition/)承接三个注册方法。保留四个命令行入口、`create_method` 参数、原有结果目录及根目录 `itlr.py`、`logic_composition.py` 的算子导入路径。Recursive LAO 仍是 `setcomp-lsr` 的一个变体。
+
+1. [准备输入](zhquest/methods/composition/core.py)。从四表读取标注分解，按支持的模板筛选、按种子抽样，冻结 `sample.json`。`CompositionBatch` 保存完整 Base 输入顺序和本次选中的题目。按原子 `text` 去重并排序，评分函数只接收查询结构与检索表示。相关性标签由宿主留给评测和诊断。
+2. **生成计划**。ITLR 的 `plans.json` 保留原始 AST、原子、数值树和可回读的公式。其余方法在 `query_inputs.json` 记录[集合视图](zhquest/data/annotations.py)。Q9 排除并集，Q10 排除交集。这种改写会改变数值补分，因此 ITLR 直接使用原始否定作用域。
+3. **编码与组合**。[密集流程](zhquest/methods/composition/dense.py)验证已有 Base 的设备、精度、输入和文档签名，复用同一原子向量缓存，每 64 个原子分块计算 FP32 全库点积。[稀疏流程](zhquest/methods/composition/sparse.py)核对 BGE-M3 版本、数据和分片覆盖，用 Base 的设备、精度、批大小与长度，仅启用 Sparse 查询输出头。原始四个变体在一次调用中共用原子编码，各自冻结实际参评查询。递归变体复用或构建独立 CSC 索引。
+4. **排序与评测**。按得分降序，同分按原语料行号升序。排名保留请求深度和实际长度。统一导出前先写临时文件，逐行回读核对查询、文档、名次、分数和路径，再替换正式文件并调用 `finish_run`。保留可离线复算的排名、状态、逐题和逐对报告。
+
+| 方法或变体 | 模板 | 保留的算子和诊断 |
+| --- | --- | --- |
+| BoolDecomposed | Q1–Q12 | 每个原子取前 `min(2K, N)` 篇。交集加分，并集取已命中分支的最大值。差集先剔除右侧候选，再减去右侧表达式的全库分数。中间集合不截断，最终短榜和空榜不补齐。评测层在排序后统计被剔除的正例，写入 `candidate_diagnostics.csv` |
+| ITLR | Q1–Q12 | AND 乘积、OR 加和、NOT 用 `1 − s`。原始相似度不裁剪，不套用候选掩码 |
+| Set-Comp LSR alpha / beta | Q3、Q4、Q8、Q9 | alpha 使用稀疏加减。beta 并集逐维取最大值，差集只在左侧没有正权重的维度扣分。保留带符号的查询权重 |
+| Set-Comp LSR CPT | Q2 | 论文版每侧最多 5 个词项，查询权重乘积开平方。代码版每侧最多 15 个，保留原乘积。两者都对文档词项权重乘积开平方 |
+| Recursive LAO | Q1–Q12 | 交集做多项式乘法，合并同类项并保留重复词项。并集逐特征取最大值，差集仅扣除左侧缺失的特征。高阶文档乘积只开一次平方根，以 FP64 累加后排序。`timings.csv` 保留各阶特征数和编译、检索时间 |
+
+[组合检索回归测试](zhquest/methods/composition/test_composition.py)通过公开方法入口检查密集输入、否定作用域、空榜、稀疏输出头、变体样本、索引复用和离线复算。`--per-template` 仍对完整语料执行各算子的独立参考检查。命令见[复现指南](REPRODUCE.md#annotated-composition)。
 
 ### 公共接口与配置
 
