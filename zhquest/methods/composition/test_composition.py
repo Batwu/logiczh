@@ -26,12 +26,15 @@ def fixture():
 
     nb, nc = ({"op": "NOT", "arg": leaf} for leaf in (b, c))
     trees = {"q1": a, "q2": binary("AND", a, b), "q3": binary("OR", a, b),
-             "q4": binary("AND", a, nb), "q8": binary("AND", binary("OR", a, b), nc),
+             "q4": binary("AND", a, nb), "q5": binary("AND", binary("AND", a, b), c),
+             "q6": binary("OR", binary("OR", a, b), c), "q7": binary("AND", binary("AND", a, b), nc),
+             "q8": binary("AND", binary("OR", a, b), nc),
              "q9": binary("AND", a, binary("AND", nb, nc)),
-             "q10": binary("AND", a, binary("OR", nb, nc))}
+             "q10": binary("AND", a, binary("OR", nb, nc)),
+             "q11": binary("OR", binary("AND", a, b), c), "q12": binary("AND", a, binary("OR", b, c))}
     docs = [{"id": str(i), "title": "", "text": f"文档{i}"} for i in range(6)]
     queries = [{"id": key, "text": f"题面{key}"} for key in trees]
-    meta = {key: {"template_id": key.upper(), "domain": "film", "has_not": key not in ("q1", "q2", "q3")}
+    meta = {key: {"template_id": key.upper(), "domain": "film", "has_not": key in ("q4", "q7", "q8", "q9", "q10")}
             for key in trees}
     return Dataset(docs, queries, meta, Labels({key: {"0"} for key in trees}, {}, {}, set()),
                    {"dataset_sha256": "fixture", "corpus_ids_sha256": "documents"}, trees)
@@ -85,7 +88,7 @@ class CompositionTests(unittest.TestCase):
         for output in outputs:
             self.check_report(output / "bge-large")
 
-    def test_sparse_variants_use_one_head_and_preserve_scopes_and_index(self):
+    def test_setcomp_runs_recursive_lao_on_all_templates_and_reuses_index(self):
         cfg = {**load_config(EXTENDED_CONFIG), "top_k": 2, "output_dir": str(self.root / "base")}
         source = Path(cfg["output_dir"])
         lock = {"revision": "fixture"}
@@ -100,21 +103,18 @@ class CompositionTests(unittest.TestCase):
         with patch.object(sparse, "load_config", return_value=cfg), \
                 patch.object(sparse, "resolve_model", return_value=("path", lock)), \
                 patch.object(sparse, "load_m3", return_value=model) as load, \
-                patch.object(sparse, "read_documents", return_value=(docs, "sig")), \
                 patch.object(recursive_lao, "read_documents", return_value=(docs, "sig")) as shards:
-            output = create_method("setcomp-lsr", per_template=1).run()
+            method = create_method("setcomp-lsr", per_template=1)
+            recursive = method.run()
             load.assert_called_once_with("path", "cpu", "float32")
             model.encode_queries.assert_called_once_with(sorted("甲乙丙"), batch_size=7, max_length=8192,
                                                           return_dense=False, return_sparse=True,
                                                           return_colbert_vecs=False)
-            for variant in ("alpha", "beta", "cpt-code-q2", "cpt-paper-q2"):
-                folder = output / variant
-                expected = ["q2"] if variant.startswith("cpt") else ["q3", "q4", "q8", "q9"]
-                self.assertEqual(read(folder, "sample.json")["query_ids"], expected)
-                self.assertEqual(read(folder, "evaluation.json")["query_ids"], expected)
-                self.check_report(folder)
-            method = create_method("setcomp-lsr", variant="recursive-lao", per_template=1)
-            recursive = method.run()
+            evaluation = read(recursive, "evaluation.json")
+            self.assertEqual(evaluation["method"], "setcomp-lsr")
+            self.assertEqual(evaluation["variant"], "recursive-lao")
+            self.assertEqual(evaluation["query_ids"], read(recursive, "sample.json")["query_ids"])
+            self.assertCountEqual(evaluation["query_ids"], [f"q{i}" for i in range(1, 13)])
             self.assertEqual(read(recursive)["cpt_terms_per_operand"], 15)
             self.assertEqual(read(recursive)["cpt_query_weight"], "sqrt_product")
             self.assertEqual(read(recursive)["mixed_degree_alignment"], "diagonal")
@@ -124,12 +124,12 @@ class CompositionTests(unittest.TestCase):
             method.run()
             shards.assert_called_once()
             self.assertTrue(read(recursive)["reused_csc_index"])
-            self.assertEqual(model.encode_queries.call_args_list, [model.encode_queries.call_args_list[0]] * 3)
+            self.assertEqual(model.encode_queries.call_args_list, [model.encode_queries.call_args_list[0]] * 2)
             details["mode"] = "dense"
             atomic_json(source / sparse.SYSTEM / "metrics.json", {"details": details})
             with self.assertRaisesRegex(ValueError, "Incompatible"):
                 method.run()
-            self.assertEqual(load.call_count, 3)
+            self.assertEqual(load.call_count, 2)
 
     def test_duplicate_ranks_do_not_replace_existing_export(self):
         path = self.root / "ranking.parquet"

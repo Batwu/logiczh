@@ -15,9 +15,10 @@ from zhquest.data.annotations import conjuncts
 from zhquest.io import atomic_json, digest, file_sha
 from ..encoding import top_indices
 from ..vectors import read_documents
-from .setcomp import CPT_CODE_TERMS
 
 LOG = logging.getLogger(__name__)
+# Upstream compute_top_term_pairs selects 3 * CPT_topkterms with the setting 5.
+CPT_CODE_TERMS = 15
 
 
 def _top_terms(vector):

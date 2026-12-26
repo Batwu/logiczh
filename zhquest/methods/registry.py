@@ -1,4 +1,4 @@
-"""Dependency-free method catalog. Backbones, routes and variants are not methods."""
+"""Dependency-free method catalog with per-method backbones and routes."""
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -10,7 +10,6 @@ class MethodSpec:
     module: str
     default_k: int = 1000
     backbones: tuple[str, ...] = ()
-    variants: tuple[str, ...] = ()
     routes: tuple[str, ...] = ("default",)
 
     @property
@@ -30,8 +29,6 @@ DENSE = ("bge-small", "bge-base", "bge-large", "qwen3-0.6b", "qwen3-4b", "qwen3-
          "m-e5-large-instruct", "gte-qwen2-1.5b")
 M3 = ("bge-m3-sparse", "bge-m3-dense", "bge-m3-colbert")
 BASE = ("bm25", *DENSE, *M3)
-ORIGINAL_SETCOMP = ("alpha", "beta", "cpt-paper-q2", "cpt-code-q2")
-SETCOMP = (*ORIGINAL_SETCOMP, "recursive-lao")
 RERANK_DEPTH = 50
 RERANKERS = ("bge-reranker-v2-m3", "qwen3-reranker-4b", "nsir", "orlog")
 _SPECS = (
@@ -42,8 +39,7 @@ _SPECS = (
     MethodSpec("booldecomposed", "composition", "run_composition",
                backbones=("bge-large", "bge-m3-dense")),
     MethodSpec("itlr", "composition", "run_composition", backbones=(*DENSE, "bge-m3-dense")),
-    MethodSpec("setcomp-lsr", "composition", "run_composition",
-               backbones=("bge-m3-sparse",), variants=SETCOMP),
+    MethodSpec("setcomp-lsr", "composition", "run_composition", backbones=("bge-m3-sparse",)),
     MethodSpec("abseeker", "agent", "run_agent_search", 50, ("bm25",),
                routes=("rrf_visible", "rrf_backend", "agent_ranking")),
     MethodSpec("dci-agent-lite", "agent", "run_dci", 50),

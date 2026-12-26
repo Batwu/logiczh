@@ -53,7 +53,6 @@
 !/test_agent_search.py
 !/test_logicol_zhquest_v3.py
 !/test_recursive_lao_zhquest_v3.py
-!/test_setcomp_lsr_zhquest_v3.py
 
 !/logicol/
 /logicol/__pycache__/

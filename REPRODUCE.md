@@ -21,7 +21,7 @@ with create_method("bge-reranker-v2-m3", backbone="bm25", base_dir=base,
     output = reranker.run()
 ```
 
-Use `create_method("setcomp-lsr", variant="recursive-lao", per_template=1)` for recursive LAO after building the full sparse document cache. The original Set-Comp entry also accepts `--variants alpha beta cpt-paper-q2 cpt-code-q2` or a subset. For a local LogiCoL export use `create_method("logicol", checkpoint="path/to/epoch-1", device="cpu")`. Call `.run()` on the returned method. Agent runs require an explicit mode. The execution hosts retain the same output layouts and input fingerprints. Choose a fresh directory after changing the scoring algorithm. Unrelated model code no longer invalidates a run.
+Use `create_method("setcomp-lsr", per_template=1)` for recursive LAO after building the full sparse document cache. For a local LogiCoL export use `create_method("logicol", checkpoint="path/to/epoch-1", device="cpu")`. Call `.run()` on the returned method. Agent runs require an explicit mode. The execution hosts retain the same output layouts and input fingerprints. Choose a fresh directory after changing the scoring algorithm. Unrelated model code no longer invalidates a run.
 
 ## Offline evaluation
 
@@ -33,7 +33,7 @@ python -m zhquest.evaluation results --output reports/cscir-all
 
 # Recompute a single ranking or restrict multiple runs to common templates.
 python -m zhquest.evaluation results/zhquest-3.4-base-bge512-qwen8192-v2/bm25/ranking.parquet --output reports/bm25
-python -m zhquest.evaluation "$BASE_RUN" "$ALPHA_RUN" --templates Q3 Q4 Q8 Q9 --output reports/alpha
+python -m zhquest.evaluation "$BASE_RUN" results/zhquest-3.4-recursive-lao-v3/full --templates Q7 Q10 Q11 --output reports/recursive-lao
 ```
 
 Keep `evaluation.json`, `queries.parquet` and `ranking.parquet` together. Rerankers also need the parent directory's `candidates.json`. A root scan discovers only runs with an evaluation manifest. Each manifest must use format version 1 and match the current C-SCIR release fingerprint. If a ranking lacks its manifest or query states, rerun that method.
@@ -254,7 +254,7 @@ Report scores in comparison tables and experiment analyses on a 100-point scale 
 
 ## Annotated composition
 
-The three subcommands of [run_composition.py](run_composition.py) call the [composition package](zhquest/methods/composition/). The same methods are available through `create_method`. The dense paths reuse a completed Base run for the chosen backbone. The sparse paths need the full BGE-M3 Sparse document shards. Neither path can reconstruct its inputs from the Base ranking alone. Use the current C-SCIR release and the same locked model cache as the Base run.
+The three subcommands of [run_composition.py](run_composition.py) call the [composition package](zhquest/methods/composition/). The same methods are available through `create_method`. The dense paths reuse a completed Base run for the chosen backbone. The sparse path needs the full BGE-M3 Sparse document shards. Neither path can reconstruct its inputs from the Base ranking alone. Use the current C-SCIR release and the same locked model cache as the Base run.
 
 ```python
 from zhquest.methods import create_method
@@ -262,8 +262,7 @@ from zhquest.methods import create_method
 for name, options in [
     ("booldecomposed", {"backbone": "bge-large"}),
     ("itlr", {"backbone": "bge-large"}),
-    ("setcomp-lsr", {"variant": "alpha"}),
-    ("setcomp-lsr", {"variant": "recursive-lao"}),
+    ("setcomp-lsr", {}),
 ]:
     with create_method(name, per_template=1, **options) as method:
         print(method.run())
@@ -274,10 +273,10 @@ Run the offline regression tests without model weights using the test environmen
 ```bash
 python -m unittest -v zhquest.methods.composition.test_composition \
   test_booldecomposed_zhquest_v3 test_itlr test_itlr_zhquest_v3 test_logic_composition \
-  test_setcomp_lsr_zhquest_v3 test_recursive_lao_zhquest_v3 test_zhquest_data
+  test_recursive_lao_zhquest_v3 test_zhquest_data
 ```
 
-The sample manifest fixes the ordered query IDs. For the original Set-Comp variants, use the manifest inside each variant folder for comparisons. The parent sample records the shared encoding scope. To recompute metrics, pass a completed run directory to `python -m zhquest.evaluation` with a fresh `--output` directory. Keep the original ranking, state and evaluation files together.
+The sample manifest fixes the ordered query IDs. To recompute metrics, pass a completed run directory to `python -m zhquest.evaluation` with a fresh `--output` directory. Keep the original ranking, state and evaluation files together.
 
 ## ITLR with annotated ZhQuest 3.4 decomposition
 
@@ -299,7 +298,7 @@ Keep the completed Base results, offline model weights and document vector cache
 
 This runner reads `queries.ast_json` directly. ITLR and BoolDecomposed share matching Base document vectors and a cache of encoded atom texts in `.cache/zhquest-3.4-atoms/`. Either method can run first.
 
-BoolDecomposed, Set-Comp LSR and Recursive LAO use the [set view](zhquest/data/annotations.py). Q7 first intersects the positive operands. Q9 excludes a union and Q10 excludes an intersection. All leaves retain their full original `text`. Only ITLR uses the original numerical NOT structure.
+BoolDecomposed and Set-Comp LSR use the [set view](zhquest/data/annotations.py). Q7 first intersects the positive operands. Q9 excludes a union and Q10 excludes an intersection. All leaves retain their full original `text`. Only ITLR uses the original numerical NOT structure.
 
 For BoolDecomposed, at output depth `k=1000`, every atom retrieves `2k=2000` documents. AND intersects and adds scores, OR unions and keeps the maximum available score, and DIFF removes the right candidate set. For candidates surviving DIFF, the implementation subtracts the full-corpus score of the right expression. This follows the previous Chinese implementation's choice for right-side scores below the candidate cutoff. Intermediate sets retain their full length. Final rankings may contain fewer than `k` documents.
 
@@ -313,20 +312,9 @@ For BoolDecomposed, at output depth `k=1000`, every atom retrieves `2k=2000` doc
 
 Outputs are written under `results/zhquest-3.4-booldecomposed-annotated-v1/`. Candidate diagnostics record the number of surviving and returned documents, how many candidates and provisional positives a root DIFF removed, and whether subtraction changes the returned order compared with left-side scores on the same survivors. The smoke run checks the candidate sets and scores with a separate dictionary implementation, and ranking exports are read back in both scopes. See [BoolQuestions §6.3](https://aclanthology.org/2024.findings-emnlp.156.pdf#page=8).
 
-## Zero-shot Set-Comp LSR on ZhQuest 3.4
+## Set-Comp LSR (Recursive LAO)
 
-The adapter uses the four-table annotations and the completed 3.4 BGE-M3 Sparse document shards. It evaluates Q2 (intersection, 312 queries), Q3 (union, 265 queries), Q4 (set difference, 300 queries), Q8 (`(A OR B) AND NOT C`, 345 queries), and Q9 (`A AND NOT (B OR C)`, 266 queries). For union, alpha adds the two sparse vectors and beta takes their element-wise maxima. For difference, alpha subtracts the right vector and beta subtracts right-side weights only on dimensions where the left weight is non-positive. Q8 combines the positive branches before difference. Q9 combines the exclusion branches before difference. Signed query weights are retained for exact corpus-wide sparse dot products.
-
-Q2 runs two CPT implementations. `cpt-paper-q2` pairs up to five nonzero terms per side and applies Eq. 6–8. `cpt-code-q2` follows the public `rank_intersection` implementation with `--CPT_topkterms 5` and `--CPT_lambda 1`, pairing up to 15 nonzero terms per side and using the raw product for query pair weights. Both implementations apply the square root of the document term-weight product and rank by the CPT score. The paper lists Addition and Max Pool as intersection ablations in §4.2.2. BGE-M3 replaces SPLADE's encoder and has no SPLADE vocabulary expansion. No domain fine-tuning is performed. Compare each variant against the same-query BGE-M3 Sparse Base results. See the [paper](https://arxiv.org/html/2501.07679v1#S3.SS2) and [author repository](https://github.com/littlewine/compositional-LSR).
-
-```bash
-.venv/bin/python run_composition.py setcomp-lsr --per-template 1
-.venv/bin/python run_composition.py setcomp-lsr
-```
-
-The first command checks scores and Top-1,000 exports with one query from each of Q2, Q3, Q4, Q8, and Q9. The second runs each CPT implementation on the 312 Q2 queries and each of alpha and beta on the 1,176 Q3, Q4, Q8, and Q9 queries. Results are saved under `results/zhquest-3.4-setcomp-lsr-v3/` by scope and variant. The `query_inputs.json` file records the exact text and tree for each selected query.
-
-### Recursive LAO adaptation of Set-Comp LSR
+Run `setcomp-lsr` after building the full BGE-M3 Sparse document cache. The [Recursive LAO implementation](zhquest/methods/composition/recursive_lao.py) adapts the [authors' method](https://github.com/littlewine/compositional-LSR) to C-SCIR with BGE-M3 Sparse in place of SPLADE. There is no domain fine-tuning. The run records the selected trees and atom texts in `query_inputs.json` and identifies the implementation as `recursive-lao` in `evaluation.json`.
 
 This recursive adaptation covers Q1–Q12 using the frozen annotated trees and the same natural-language atom texts. OR takes the maximum per feature. DIFF preserves nonzero left coefficients and subtracts right coefficients on absent left features with weight 1. Both operations keep their full output.
 
@@ -338,10 +326,10 @@ The runner builds a persistent first-order CSC index from the existing BGE-M3 Sp
 
 ```bash
 # Verify one query per template against the dense reference and check Top-1,000 export.
-.venv/bin/python run_composition.py setcomp-lsr --variants recursive-lao --per-template 1
+.venv/bin/python run_composition.py setcomp-lsr --per-template 1
 
 # Start the full evaluation manually.
-.venv/bin/python run_composition.py setcomp-lsr --variants recursive-lao
+.venv/bin/python run_composition.py setcomp-lsr
 ```
 
 ## LogiCoL

@@ -39,8 +39,6 @@ def arguments(cfg):
         args.append(cfg.name)
         if cfg.name != "setcomp-lsr":
             option("--systems", cfg.backbone or ("bge-base" if cfg.name == "itlr" else spec.backbones[0]))
-        else:
-            option("--variants", cfg.variant)
     elif cfg.name == "logicol":
         if not cfg.checkpoint.is_dir():
             raise ValueError(f"Missing checkpoint directory: {cfg.checkpoint}")

@@ -10,7 +10,6 @@ from zhquest.methods.composition import itlr
 from zhquest.methods.config import DEFAULT_CONFIG, load_config
 from zhquest.evaluation.grouping import evaluate
 from zhquest.methods.composition.itlr import make_plans, reference_scores
-from zhquest.methods.composition.setcomp import supported_queries
 from zhquest.data.annotations import atoms, set_trees, terms
 from zhquest.data.candidates import ranking_source
 from zhquest.data.dataset import load_dataset
@@ -88,19 +87,19 @@ class DatasetTests(unittest.TestCase):
                 values = dict(zip(texts, bits))
                 self.assertEqual(truth(trees[qid], values), truth(ast, values), qid)
         self.assertEqual(references, 8227)
-        selected = supported_queries(data.queries, data.metadata, trees)
-        self.assertEqual(Counter(data.metadata[q["id"]]["template_id"] for q in selected),
-                         {"Q2": 312, "Q3": 265, "Q4": 300, "Q8": 345, "Q9": 266})
 
     def test_sample_freezes_order_and_pair_ids(self):
         data = self.data
         selected = select_queries(data.queries, data.metadata, 2, 42)
         self.assertEqual(len(selected), 24)
         self.assertEqual(selected, select_queries(data.queries[::-1], data.metadata, 2, 42))
-        def supported(rows):
-            return [q for q in rows if data.metadata[q["id"]]["template_id"] in {"Q2", "Q3", "Q4", "Q8", "Q9"}]
+        self.assertEqual(Counter(data.metadata[q["id"]]["template_id"] for q in selected),
+                         {f"Q{i}": 2 for i in range(1, 13)})
 
-        self.assertEqual(supported(selected), select_queries(supported(data.queries), data.metadata, 2, 42))
+        def subset(rows):
+            return [q for q in rows if data.metadata[q["id"]]["template_id"] in {"Q1", "Q12"}]
+
+        self.assertEqual(subset(selected), select_queries(subset(data.queries), data.metadata, 2, 42))
         queries, pids = select_pairs(data.queries, data.labels.pairs, 12, 42)
         self.assertEqual(len(set(pids)), 12)
         self.assertEqual({data.labels.pairs[p]["contrast_type"] for p in pids}, {"logic"})

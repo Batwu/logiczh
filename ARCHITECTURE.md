@@ -42,7 +42,7 @@ flowchart TB
 | 12 个 Base | [run_experiment.py](run_experiment.py) 用 `--systems` 选择模型，BGE-M3 三路可一次编码 | C-SCIR 和对应权重。BM25 无需权重 |
 | LogiCoL | [run_logicol_zhquest_v3.py](run_logicol_zhquest_v3.py) 指定 `--checkpoint` | 导出目录及匹配的 Qwen3-Embedding 快照 |
 | BoolDecomposed、ITLR | [run_composition.py](run_composition.py) 选择 `booldecomposed` 或 `itlr` | 对应 Base 的文档向量 |
-| Set-Comp LSR | 同一入口选择 `setcomp-lsr`。递归适配单独传入 `--variants recursive-lao` | BGE-M3 Sparse 文档分片 |
+| Set-Comp LSR | `python run_composition.py setcomp-lsr` 运行 Recursive LAO | BGE-M3 Sparse 文档分片 |
 | DCI-Agent-Lite、ABSeeker | [run_dci.py](run_dci.py) 和 [run_agent_search.py](run_agent_search.py) | 各自的上游运行环境和服务。ABSeeker 使用 BM25 |
 | 四种重排 | [run_rerank.py](run_rerank.py) 用 `--methods` 指定方法 | 论文对比使用相同的 BM25 Top-50 候选 |
 | 全部方法对比 | `python -m zhquest.evaluation results --output reports/cscir` | 已保存排名、查询状态、评测清单和必要的候选池 |
@@ -51,7 +51,7 @@ flowchart TB
 
 ## 2. 22 项如何接入
 
-下表按执行方式分组。标识与 `METHODS` 和评测清单一致。模型大小、检索骨干、候选来源、分解方式和变体会写入运行配置。只有目录中单独列出的项目占用编号。
+下表按执行方式分组。标识与 `METHODS` 和评测清单一致。模型大小、检索骨干、候选来源、分解方式会写入运行配置。只有目录中单独列出的项目占用编号。
 
 | 编号 | 模型或方法 | 评测标识 | 当前实现与接入方式 |
 | --- | --- | --- | --- |
@@ -70,7 +70,7 @@ flowchart TB
 | 13 | LogiCoL | `logicol` | [加载本地导出权重](zhquest/methods/retrieval/logicol.py)，复用同规模 Qwen3-Embedding 的推理配置与检索流程 |
 | 14 | BoolDecomposed | `booldecomposed` | [集合组合](zhquest/methods/composition/booldecomposed.py)，需要标注树、原子向量和成员掩码，允许短榜和空榜 |
 | 15 | ITLR | `itlr` | [分数组合](zhquest/methods/composition/itlr.py)，需要标注树和每个原子对全库文档的分数 |
-| 16 | Set-Comp LSR | `setcomp-lsr` | [稀疏组合](zhquest/methods/composition/setcomp.py)和[递归 LAO](zhquest/methods/composition/recursive_lao.py)作为同一方法的不同变体 |
+| 16 | Set-Comp LSR | `setcomp-lsr` | [稀疏编码](zhquest/methods/composition/sparse.py)与 [Recursive LAO](zhquest/methods/composition/recursive_lao.py) |
 | 17 | DCI-Agent-Lite | `dci-agent-lite` | [DCI 运行适配](zhquest/methods/agents/dci.py)，保留只读语料目录、运行隔离、超时、路径解析和失败状态 |
 | 18 | ABSeeker | `abseeker` | [调度](zhquest/methods/agents/abseeker.py)和[轨迹评测](zhquest/methods/agents/abseeker_results.py)，保留检索、阅读、提交及三路排名 |
 | 19 | BGE-Reranker-v2-m3 | `bge-reranker-v2-m3` | [通用重排器](zhquest/methods/rerank/pointwise.py)，对冻结候选逐对打分 |
@@ -128,26 +128,24 @@ Qwen3-Embedding 和 LogiCoL 在 `Query:` 后直接拼接查询，E5 和 GTE 多�
 
 ### 组合逻辑检索
 
-[组合检索模块](zhquest/methods/composition/)承接三个注册方法。统一从 [run_composition.py](run_composition.py) 选择方法。Recursive LAO 仍是 `setcomp-lsr` 的一个变体。
+[组合检索模块](zhquest/methods/composition/)承接三个注册方法。统一从 [run_composition.py](run_composition.py) 选择方法。`setcomp-lsr` 统一使用 Recursive LAO，覆盖 Q1–Q12。
 
-1. [准备输入](zhquest/methods/composition/core.py)。从四表读取标注分解，按支持的模板筛选、按种子抽样，冻结 `sample.json`。`CompositionBatch` 保存完整 Base 输入顺序和本次选中的题目。按原子 `text` 去重并排序，评分函数只接收查询结构与检索表示。相关性标签由宿主留给评测和诊断。
+1. [准备输入](zhquest/methods/composition/core.py)。从四表读取标注分解，运行全量查询或按种子分模板抽样，冻结 `sample.json`。`CompositionBatch` 保存完整 Base 输入顺序和本次选中的题目。按原子 `text` 去重并排序，评分函数只接收查询结构与检索表示。相关性标签由宿主留给评测和诊断。
 2. **生成计划**。ITLR 的 `plans.json` 保留原始 AST、原子、数值树和可回读的公式。其余方法在 `query_inputs.json` 记录[集合视图](zhquest/data/annotations.py)。Q9 排除并集，Q10 排除交集。这种改写会改变数值补分，因此 ITLR 直接使用原始否定作用域。
-3. **编码与组合**。[密集流程](zhquest/methods/composition/dense.py)验证已有 Base 的设备、精度、输入和文档签名，复用同一原子向量缓存，每 64 个原子分块计算 FP32 全库点积。[稀疏流程](zhquest/methods/composition/sparse.py)核对 BGE-M3 版本、数据和分片覆盖，用 Base 的设备、精度、批大小与长度，仅启用 Sparse 查询输出头。原始四个变体在一次调用中共用原子编码，各自冻结实际参评查询。递归变体复用或构建独立 CSC 索引。
+3. **编码与组合**。[密集流程](zhquest/methods/composition/dense.py)验证已有 Base 的设备、精度、输入和文档签名，复用同一原子向量缓存，每 64 个原子分块计算 FP32 全库点积。[稀疏流程](zhquest/methods/composition/sparse.py)核对 BGE-M3 版本、数据和分片覆盖，用 Base 的设备、精度、批大小与长度，仅启用 Sparse 查询输出头。Recursive LAO 复用或构建独立 CSC 索引。
 4. **排序与评测**。按得分降序，同分按原语料行号升序。排名保留请求深度和实际长度。统一导出前先写临时文件，逐行回读核对查询、文档、名次、分数和路径，再替换正式文件并调用 `finish_run`。保留可离线复算的排名、状态、逐题和逐对报告。
 
-| 方法或变体 | 模板 | 保留的算子和诊断 |
+| 方法 | 模板 | 保留的算子和诊断 |
 | --- | --- | --- |
 | BoolDecomposed | Q1–Q12 | 每个原子取前 `min(2K, N)` 篇。交集加分，并集取已命中分支的最大值。差集先剔除右侧候选，再减去右侧表达式的全库分数。中间集合不截断，最终短榜和空榜不补齐。评测层在排序后统计被剔除的正例，写入 `candidate_diagnostics.csv` |
 | ITLR | Q1–Q12 | AND 乘积、OR 加和、NOT 用 `1 − s`。原始相似度不裁剪，不套用候选掩码 |
-| Set-Comp LSR alpha / beta | Q3、Q4、Q8、Q9 | alpha 使用稀疏加减。beta 并集逐维取最大值，差集只在左侧没有正权重的维度扣分。保留带符号的查询权重 |
-| Set-Comp LSR CPT | Q2 | 论文版每侧最多 5 个词项，查询权重乘积开平方。代码版每侧最多 15 个，保留原乘积。两者都对文档词项权重乘积开平方 |
-| Recursive LAO | Q1–Q12 | 连续交集展平，每个操作数最多取 15 项。查询和文档均对每组词项的权重乘积开一次平方根。跨阶并集和差集先对角提升，再逐特征取最大值或仅扣除左侧缺失的特征。以 FP64 累加后排序。`timings.csv` 保留各阶特征数和编译、检索时间 |
+| Set-Comp LSR（Recursive LAO） | Q1–Q12 | 连续交集展平，每个操作数最多取 15 项。查询和文档均对每组词项的权重乘积开一次平方根。跨阶并集和差集先对角提升，再逐特征取最大值或仅扣除左侧缺失的特征。以 FP64 累加后排序。`timings.csv` 保留各阶特征数和编译、检索时间 |
 
 [Recursive LAO](zhquest/methods/composition/recursive_lao.py) 采用[论文式 6–8](https://arxiv.org/pdf/2501.07679#page=4)的二元 CPT 权重 `sqrt(a_i * b_j)` 和 `sqrt(d_i * d_j)`，沿用公开代码配置的 Top-15 选词数。同权重时按特征 ID 升序选取。仅在交集入口截断。Q5 的三个原子分别选词，最多形成 3,375 个组合，每组计算 `sqrt(a_i * b_j * c_k)`。先对每个组合开方，再把排序后键相同的权重相加，保留重复词项。Q12 先计算完整并集，再对并集和另一侧原子分别选词。
 
 Q7、Q10、Q11 将一阶侧的每个 `(i,)` 映射到 `(i,i)`，保留完整权重。由于文档权重非负，`sqrt(d_i * d_i) = d_i`，提升保持单侧得分。Q7 和 Q10 分别提升负向侧和正向侧，执行解耦否定。Q11 提升原子侧后逐特征取最大值。只有相同的对角键会触发保护或去重，`(i,j)` 在 `i != j` 时仍是独立联合证据。三元交集与跨阶对角提升均为 C-SCIR 扩展。`metrics.json` 记录 `cpt_terms_per_operand=15`、`cpt_query_weight=sqrt_product` 和 `mixed_degree_alignment=diagonal`，新排名写入 `results/zhquest-3.4-recursive-lao-v3/`。
 
-[组合检索回归测试](zhquest/methods/composition/test_composition.py)通过公开方法入口检查密集输入、否定作用域、空榜、稀疏输出头、变体样本、索引复用和离线复算。`--per-template` 仍对完整语料执行各算子的独立参考检查。命令见[复现指南](REPRODUCE.md#annotated-composition)。
+[组合检索回归测试](zhquest/methods/composition/test_composition.py)通过公开方法入口检查密集输入、否定作用域、空榜、稀疏输出头、Q1–Q12 样本覆盖、索引复用和离线复算。`--per-template` 对抽中的查询使用完整语料核对得分和排名。命令见[复现指南](REPRODUCE.md#annotated-composition)。
 
 ### 智能体检索
 
@@ -198,17 +196,17 @@ with create_method("bm25", device="cpu", offline=True) as method:
     output = method.run()
 ```
 
-`create_method(name, **settings)` 创建一个绑定 [MethodConfig](zhquest/methods/config.py) 的执行器。构造时校验骨干、变体、深度和选项组合。`prepare()` 解析配置并按需导入脚本。`run()` 可自动准备，使用进程内参数列表调用对应入口，返回本次输出根目录。模型在实际需要时加载，运行结束或异常退出时清理已选加速设备的空闲缓存。`close()` 解除入口绑定，可用 `with` 管理。输出根目录可能包含多个子运行，复算时由评测层递归查找完成清单。
+`create_method(name, **settings)` 创建一个绑定 [MethodConfig](zhquest/methods/config.py) 的执行器。构造时校验骨干、深度和选项组合。`prepare()` 解析配置并按需导入脚本。`run()` 可自动准备，使用进程内参数列表调用对应入口，返回本次输出根目录。模型在实际需要时加载，运行结束或异常退出时清理已选加速设备的空闲缓存。`close()` 解除入口绑定，可用 `with` 管理。输出根目录可能包含多个子运行，复算时由评测层递归查找完成清单。
 
 | 调用选项 | 适用范围和默认行为 |
 | --- | --- |
 | `config`、`offline`、`device`、`batch_size` | Base 自动选择原始或扩展配置。保留 JSON 继承、权重版本锁、模型专用前缀和长度。运行时批大小覆盖不改原配置。BM25 使用 CPU |
 | `checkpoint` | LogiCoL 读取本地锁定基座配置与分词器，校验训练导出及权重加载报告 |
-| `backbone`、`variant` | 单方法调用时 BoolDecomposed 默认 BGE-large，ITLR 默认 BGE-base。Set-Comp LSR 使用 BGE-M3 Sparse，默认跑四个原始变体，也可指定单个变体。指定 `recursive-lao` 进入递归适配。组合方法沿用 Base 设备、精度和输入设置 |
+| `backbone` | 单方法调用时 BoolDecomposed 默认 BGE-large，ITLR 默认 BGE-base。Set-Comp LSR 固定使用 BGE-M3 Sparse。组合方法沿用 Base 设备、精度和输入设置 |
 | `backbone`、`base_dir`、`top_k`、`parser_device` | 重排默认 BM25 Top-50，候选来源限 12 个 Base 系统。逻辑重排可单独配置解析模型设备。保留原顺序的 `base` 对照单独输出 |
 | `mode`、`output` | 智能体须显式选模式。ABSeeker 指定目录并选 `replay`、`run` 或 `evaluate`，正式推理需服务和分词器。DCI 选 `prepare`、`verify` 或 `run`，保留原生隔离和 1–50 篇限制。离线模式禁止调用在线智能体 |
 
-实验脚本支持多系统联合编码、多候选池、断点和完整服务参数。重排的 `base`、ABSeeker 的三路排名、Set-Comp 的各变体和辅助解析模型均不另占方法编号。
+实验脚本支持多系统联合编码、多候选池、断点和完整服务参数。重排的 `base`、ABSeeker 的三路排名和辅助解析模型均不另占方法编号。
 
 ### 四类方法的输入和输出
 
@@ -219,7 +217,7 @@ with create_method("bm25", device="cpu", offline=True) as method:
 | 接口 | 方法可见的输入 | 需要保留的行为 |
 | --- | --- | --- |
 | 全库检索 | 文档、文本查询、权重与编码设置 | 可按批构建表示或复用已有索引。M3 三种模式满足相同加载条件时可以一次编码，分别产出三份排名 |
-| 逻辑组合 | 文档、查询、显式授权的逻辑树、原子及对应表示 | 每个变体声明模板范围与所需表示。保留 3.4 原始 AND、OR、NOT 嵌套与否定作用域，单独验证旧版 DIFF 算子的适配。仅有 Top-K 排名无法恢复 ITLR 的全库原子分数 |
+| 逻辑组合 | 文档、查询、显式授权的逻辑树、原子及对应表示 | 三个方法均覆盖 Q1–Q12。ITLR 使用原始逻辑树，BoolDecomposed 和 Set-Comp LSR 使用等价的集合表达式。仅有 Top-K 排名无法恢复 ITLR 的全库原子分数 |
 | 智能体检索 | 文本查询、受限的语料访问工具、执行预算 | 保留工具轨迹与终止原因。一次 ABSeeker 运行派生 `rrf_visible`、`rrf_backend`、`agent_ranking`，分别计分 |
 | 候选重排 | 文本查询、候选文档、原始顺序及分数 | [四种打分器](zhquest/methods/rerank/core.py)共用一份固定候选，不能增删文档。同分或明确回退时保留原顺序 |
 
@@ -229,7 +227,7 @@ with create_method("bm25", device="cpu", offline=True) as method:
 
 `load_dataset(config)` 返回 [Dataset](zhquest/contracts.py)。`corpus` 包含文档 ID、标题和正文，`queries` 仅含 ID 和自然语言题面。`metadata` 供抽样和评测按领域、模板、是否含否定及树深度分组。`labels` 单独存放正例、显式负例、题对和见证。`summary` 提供发布清单、计数和语料及查询顺序摘要。只有 `annotated=True` 才返回按查询 ID 索引的原始 `annotations`。
 
-每次运行用 `sample.json` 固定数据指纹、有序语料 ID 摘要、种子、模板、查询 ID、指定的题对 ID 和是否使用标注分解。按模板抽样时用种子和模板编号独立初始化随机数生成器，确保部分模板与全模板运行的交集相同。Set-Comp 还按变体分别记录实际查询。复用同一目录时，清单变化会中止运行。
+每次运行用 `sample.json` 固定数据指纹、有序语料 ID 摘要、种子、模板、查询 ID、指定的题对 ID 和是否使用标注分解。按模板抽样时用种子和模板编号独立初始化随机数生成器，确保部分模板与全模板运行的交集相同。复用同一目录时，清单变化会中止运行。
 
 - **普通方法**只接收查询 ID、文本和允许的语料。相关性标注、正确答案和评测分组留在评测侧。DCI 的工具继续只能访问允许的语料与临时工作目录。
 - **标注分解方法**从 `queries.ast_json` 读取逻辑树。原子叶子仅含 `op`、`atom`、`text`，直接使用正向原子题面。ITLR 按原树计算乘积、加和与补分。集合运算遇到多个否定时，Q9 转为排除并集，Q10 转为排除交集。BoolDecomposed 的 `gold_removed_by_difference` 由评测层根据被排除的文档计算。
@@ -241,7 +239,7 @@ with create_method("bm25", device="cpu", offline=True) as method:
 | 入口 | 当前依赖 | 复用方式 |
 | --- | --- | --- |
 | ITLR 和 BoolDecomposed | 标注树、对应 Base 的模型配置和文档向量 | 相同文本和编码设置下可复用向量，运行集合方法前无需先生成 ITLR 排名 |
-| Set-Comp LSR 两个入口 | 标注树、BGE-M3 Sparse 指标和文档分片 | 无需先计算 ITLR 分数。递归变体可按需派生 CSC 索引 |
+| Set-Comp LSR | 标注树、BGE-M3 Sparse 指标和文档分片 | 无需先计算 ITLR 分数。Recursive LAO 可按需派生 CSC 索引 |
 | 重排在多个 Base 目录中查找排名 | 显式指定来源运行和候选清单，保存原始顺序、分数及哈希 | 四个重排器只需冻结一次候选，方便核验候选一致性 |
 | ABSeeker 在执行后读取轨迹计算多路排名 | 版本化的查询轨迹与排名策略 | 修改 RRF 同分规则时，只需从轨迹重新生成排名并评测 |
 
@@ -340,7 +338,7 @@ python -m zhquest.evaluation results --output reports/cscir-all
 
 - 报告版本 `evaluation_version=3` 在 `summary` 和 `diagnostics` 分别记录 PairAcc@50 与 Pair Coverage@50，在 `report.json` 的 `contrast` 中保留分组命中率。离线 `comparison.csv` 以 `positive_hit_at_50`、`negative_hit_at_50` 汇总每条路径的整体结果，取值为 0 至 1。排名输入格式版本为 1。
 - 对比前核对数据、查询集合摘要和指标深度。比较对照指标时再核对题对摘要，比较重排时核对候选指纹。区分文本输入、标注分解、候选重排和回放，禁止混合求均值。
-- Set-Comp 的 CPT 对应 Q2（312 条），alpha、beta 对应 Q3/Q4/Q8/Q9（1,176 条）。用 `--templates Q2` 或 `--templates Q3 Q4 Q8 Q9` 同时筛选对应变体和基线。递归 LAO 可覆盖全部 3,212 条查询。
+- Set-Comp LSR 全量评测覆盖 3,212 条查询。按模板比较时，对该方法和基线使用相同的 `--templates` 筛选条件。
 - 离线复算只接受当前 C-SCIR 数据指纹和格式版本 1 的运行。单独指定 `ranking.parquet` 时，同目录必须有 `evaluation.json` 与 `queries.parquet`。重排还需要父目录下本轮的 `candidates.json`。缺少清单的旧排名须重新运行对应方法，不能从历史 CSV 推断执行状态。
 
 [评测回归测试](test_evaluation.py)覆盖深度、短榜、失败、候选回退、见证聚合、文件损坏、模板范围、批量输出和未完成运行的处理。运行示例见[复现指南](REPRODUCE.md#offline-evaluation)。

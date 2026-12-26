@@ -1,14 +1,23 @@
 import unittest
 
 import numpy as np
-from scipy.sparse import csc_matrix, csr_matrix
+from scipy.sparse import csc_matrix
 
 from test_logic_composition import atom, binary
 from zhquest.methods.composition.recursive_lao import compile_query, dynamic_scores, reference_scores
-from zhquest.methods.composition.setcomp import cpt_scores
 
 
 class RecursiveLAOTests(unittest.TestCase):
+    def test_q8_q9_protect_positive_terms_and_pool_exclusions(self):
+        atoms = {'A': {(0,): 2}, 'B': {(0,): 3, (1,): 4}, 'C': {(0,): 1, (1,): 2, (2,): 5}}
+        a, b, c = map(atom, 'ABC')
+        q8 = binary('DIFF', binary('OR', a, b), c)
+        q9 = binary('DIFF', a, binary('OR', b, c))
+        self.assertEqual(compile_query(q8, atoms), {(0,): 3, (1,): 4, (2,): -5})
+        self.assertEqual(compile_query(q9, atoms), {(0,): 2, (1,): -4, (2,): -5})
+        atoms['B'] = {}
+        self.assertEqual(compile_query(binary('DIFF', a, b), atoms), atoms['A'])
+
     def test_binary_intersection_uses_paper_weights_with_fifteen_term_cutoff(self):
         # The tied terms arrive in descending ID order. Keep the lower ID.
         a = np.array([*range(15, 0, -1), 1.], dtype=float)
@@ -25,12 +34,12 @@ class RecursiveLAOTests(unittest.TestCase):
         np.testing.assert_allclose(dynamic_scores(query, docs), expected)
 
     def test_binary_intersection_matches_paper_cpt_when_no_terms_are_truncated(self):
-        a, b = csr_matrix([[.5, .25]]), csr_matrix([[.5, .75]])
         atoms = {'A': {(0,): .5, (1,): .25}, 'B': {(0,): .5, (1,): .75}}
         query = compile_query(binary('AND', atom('A'), atom('B')), atoms)
         self.assertEqual(query[0, 0], .5)
         docs = csc_matrix([[.1, .4], [1., .5], [0., 0.]])
-        expected = cpt_scores(a, b, docs.sqrt(), code_variant=False)
+        weights = np.sqrt(np.outer([.5, .25], [.5, .75]))
+        expected = [np.sum(weights * np.sqrt(np.outer(d, d))) for d in docs.toarray()]
         np.testing.assert_allclose(dynamic_scores(query, docs), expected)
 
     def test_q5_prunes_each_operand_but_never_the_intermediate_product(self):

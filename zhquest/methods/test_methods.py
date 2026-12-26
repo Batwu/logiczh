@@ -78,11 +78,11 @@ class MethodTests(unittest.TestCase):
         report = score_saved(output / "bm25", inputs, self.folder / "offline")
         self.assertEqual(report["summary"][0]["recall_at_50"], 1)
 
-    def test_variant_backbone_and_runtime_settings(self):
-        cfg = MethodConfig("setcomp-lsr", variant="recursive-lao", per_template=1)
+    def test_composition_backbone_and_runtime_settings(self):
+        cfg = MethodConfig("setcomp-lsr", per_template=1)
         self.assertEqual(METHODS[cfg.name].module, "run_composition")
-        self.assertEqual(arguments(cfg), ["setcomp-lsr", "--variants", "recursive-lao", "--per-template", "1"])
-        self.assertEqual(arguments(MethodConfig("setcomp-lsr", variant="beta")), ["setcomp-lsr", "--variants", "beta"])
+        self.assertEqual(arguments(cfg), ["setcomp-lsr", "--per-template", "1"])
+        self.assertEqual(arguments(MethodConfig("setcomp-lsr")), ["setcomp-lsr"])
         self.assertEqual(arguments(MethodConfig("itlr", backbone="bge-large")), ["itlr", "--systems", "bge-large"])
         args = arguments(MethodConfig("bge-m3-dense", batch_size=2, offline=True, device="cuda:1"))
         self.assertIn("--offline", args)
@@ -92,7 +92,7 @@ class MethodTests(unittest.TestCase):
     def test_reject_incompatible_settings_before_loading(self):
         for name, kwargs in [
             ("other", {}), ("itlr", {"backbone": "bm25"}), ("logicol", {}),
-            ("setcomp-lsr", {"variant": "not-lao"}), ("bm25", {"checkpoint": self.folder}),
+            ("bm25", {"checkpoint": self.folder}),
             ("nsir", {"top_k": 9}), ("nsir", {"batch_size": True}), ("nsir", {"device": "cuda:-1"}),
             ("abseeker", {"mode": "run", "output": self.folder}), ("dci-agent-lite", {"mode": "run", "offline": True}),
         ]:

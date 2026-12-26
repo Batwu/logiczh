@@ -1,5 +1,5 @@
 """Sampling, label-free inputs and verified outputs for annotated composition."""
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import logging
 from pathlib import Path
 from time import perf_counter
@@ -23,7 +23,6 @@ class CompositionBatch:
     texts: list[str]
     trees: dict | None  # The set view is never used to compute ITLR scores.
     output: Path
-    seed: int
     per_template: int | None
 
     @property
@@ -34,32 +33,19 @@ class CompositionBatch:
     def doc_ids(self):
         return [doc["id"] for doc in self.inputs.corpus]
 
-    def subset(self, data, name, queries):
-        """Keep the joint atom encoding but freeze each Set-Comp variant's actual IDs."""
-        scope = replace(self, selected=queries, output=self.output / name)
-        freeze_sample(scope.output, data, queries, self.seed, self.per_template)
-        return scope
 
-
-def prepare(method, config, root, per_template, *, eligible=None):
+def prepare(method, config, root, per_template):
     data = load_dataset(config, annotated=True)
     inputs = MethodInput.from_dataset(data, method)
-    queries = inputs.queries
-    trees = None
-    if eligible is not None:
-        trees = set_trees(queries, inputs.annotations)
-        queries = eligible(queries, data.metadata, trees)
-    selected = select_queries(queries, data.metadata, per_template, config["seed"])
+    selected = select_queries(inputs.queries, data.metadata, per_template, config["seed"])
     output = root / (f"smoke-{per_template}-per-template" if per_template else "full")
     freeze_sample(output, data, selected, config["seed"], per_template)
     texts = sorted({text for q in selected for _, text in atoms(inputs.annotations[q["id"]])})
+    trees = None
     if method != "itlr":
-        if trees is None:
-            trees = set_trees(selected, inputs.annotations)
-        else:
-            trees = {q["id"]: trees[q["id"]] for q in selected}
+        trees = set_trees(selected, inputs.annotations)
         atomic_json(output / "query_inputs.json", {"atom_text": "text", "queries": trees})
-    return data, CompositionBatch(method, inputs, selected, texts, trees, output, config["seed"], per_template)
+    return data, CompositionBatch(method, inputs, selected, texts, trees, output, per_template)
 
 
 def export_and_verify(path, query_ids, doc_ids, ranks, scores):
@@ -103,9 +89,7 @@ def publish(batch, data, variant, k, ranks, scores, metrics, *, states=None, sta
     audit = {**metrics, "dataset_sha256": data.summary["dataset_sha256"], "query_count": len(ids),
              "unique_atom_texts": len(batch.texts), "top_k": k, "ranking_rows_verified": verified,
              "summary": report["summary"]}
-    if batch.method == "setcomp-lsr" and variant != "recursive-lao":
-        audit.update(variant=variant, templates=report["templates"])
-    if started is not None and batch.method != "setcomp-lsr":
+    if started is not None:
         audit["elapsed_seconds"] = perf_counter() - started
     atomic_json(folder / "metrics.json", audit)
     logging.info("%s/%s: verified %d ranked rows", batch.method, variant, verified)

@@ -92,7 +92,6 @@ class MethodConfig:
     name: str
     config: Path | str | None = None
     backbone: str | None = None
-    variant: str | None = None
     checkpoint: Path | str | None = None
     output: Path | None = None
     base_dir: Path | None = None
@@ -110,8 +109,6 @@ class MethodConfig:
 
     def __post_init__(self):
         spec = get_method(self.name)
-        if self.variant is not None and self.variant not in spec.variants:
-            raise ValueError(f"Unsupported variant for {self.name}: {self.variant}")
         if self.checkpoint is not None:
             object.__setattr__(self, "checkpoint", Path(self.checkpoint))
         device_name(self.device)
