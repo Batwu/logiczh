@@ -33,7 +33,7 @@ configs:
 ```python
 from datasets import load_dataset
 
-root = "./ZhQuest-3.4"
+root = "./C-SCIR"
 def read(name):
     return load_dataset(root, name, split="test")
 

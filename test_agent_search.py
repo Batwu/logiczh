@@ -8,10 +8,19 @@ from unittest.mock import MagicMock, patch
 
 import requests
 
+from zhquest.contracts import Dataset, Labels
+
 from agent_search import clipped_pmrr, rankings, submit
 from agent_search_native import FINAL_RANKING, NativeLoop, ReplayStream
 from run_agent_search import Episode, Replay, Runtime, compare, evaluate, metrics
 from run_experiment import atomic_json, digest
+
+
+def agent_data(gold, evidence=()):
+    pairs = {pid: {"query_a": a, "query_b": b, "contrast_type": "logic"} for pid, _, a, b in evidence}
+    return Dataset([{"id": f"Q{i}"} for i in range(1, 101)], [{"id": q} for q in gold],
+                   {q: {"template_id": "Q1", "domain": "book", "has_not": False} for q in gold},
+                   Labels(gold, {}, pairs, set(evidence)), {"dataset_sha256": "test"})
 
 
 class Tokenizer:
@@ -103,7 +112,7 @@ class AgentSearchTests(unittest.TestCase):
                     **record, "query_id": qid,
                 })
             evidence = [("pair-1", "Q1", "a", "b")]
-            args = (folder, {"queries": ["a", "b"], "pairs": ["pair-1"]}, {"a": {"Q1"}, "b": {"Q2"}}, evidence)
+            args = (folder, {"queries": ["a", "b"], "pairs": ["pair-1"]}, agent_data({"a": {"Q1"}, "b": {"Q2"}}, evidence))
             evaluate(*args)
             expected = (folder / "logic.csv").read_text()
             evaluate(*args)
@@ -264,10 +273,11 @@ class AgentSearchTests(unittest.TestCase):
             folder = Path(tmp)
             (folder / "traces").mkdir()
             atomic_json(folder / "traces" / f"{digest('q')}.json", {**record, "query_id": "q"})
-            evaluate(folder, {"queries": ["q"], "pairs": []}, {"q": {"Q1"}}, [])
+            evaluate(folder, {"queries": ["q"], "pairs": []}, agent_data({"q": {"Q1"}}))
             with (folder / "per_query.csv").open(encoding="utf-8-sig") as source:
                 rows = {row["route"]: row for row in csv.DictReader(source)}
-            self.assertEqual(rows["rrf_visible"]["recall_at_50"], "1.0")
+            self.assertGreater(int(rows["rrf_visible"]["returned_count"]), 0)
+            self.assertEqual(rows["rrf_visible"]["recall_at_50"], "0.0")
             self.assertEqual(rows["rrf_visible"]["failed"], "1")
             self.assertEqual(rows["rrf_visible"]["context_overflow_count"], "1")
             self.assertEqual(rows["agent_ranking"]["submission_status"], "no_submission")

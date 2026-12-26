@@ -11,6 +11,7 @@ import pyarrow.parquet as pq
 import logic_composition as logic
 import run_experiment as base
 import run_itlr_zhquest_v3 as itlr_runner
+from zhquest.evaluation.rankings import RANKING_SCHEMA, query_state
 from zhquest.data.annotations import set_trees
 from zhquest.data.dataset import load_dataset
 from zhquest.data.sampling import freeze_sample, select_queries
@@ -19,8 +20,6 @@ from zhquest.data.sampling import freeze_sample, select_queries
 OUTPUT = base.ROOT / 'results/zhquest-3.4-booldecomposed-annotated-v1'
 SYSTEMS = ('bge-large', 'bge-m3-dense')
 LOG = logging.getLogger(__name__)
-SCHEMA = pa.schema([('query_id', pa.string()), ('corpus_id', pa.string()),
-                    ('rank', pa.int32()), ('score', pa.float32())])
 
 
 def build_masks(similarities, atom_k):
@@ -70,16 +69,16 @@ def export_and_verify(path, query_ids, doc_ids, ranks, scores):
     def expected_rows():
         for qid, rank, score in zip(query_ids, ranks, scores, strict=True):
             for position, (doc, value) in enumerate(zip(rank, score, strict=True), 1):
-                yield qid, doc_ids[doc], position, float(value)
+                yield qid, doc_ids[doc], position, float(value), 'default'
 
     tmp = path.with_name(path.name + '.partial')
-    with pq.ParquetWriter(tmp, SCHEMA, compression='zstd') as writer:
+    with pq.ParquetWriter(tmp, RANKING_SCHEMA, compression='zstd') as writer:
         for start in range(0, len(query_ids), 32):
             end = min(start + 32, len(query_ids))
-            rows = [(query_ids[i], doc_ids[doc], j, float(score)) for i in range(start, end)
+            rows = [(query_ids[i], doc_ids[doc], j, float(score), 'default') for i in range(start, end)
                     for j, (doc, score) in enumerate(zip(ranks[i], scores[i], strict=True), 1)]
             if rows:
-                writer.write_table(pa.table(dict(zip(SCHEMA.names, zip(*rows), strict=True)), schema=SCHEMA))
+                writer.write_table(pa.table(dict(zip(RANKING_SCHEMA.names, zip(*rows), strict=True)), schema=RANKING_SCHEMA))
     expected = expected_rows()
     count = 0
     for batch in pq.ParquetFile(tmp).iter_batches():
@@ -131,7 +130,8 @@ def evaluate_removals(diagnostics, gold):
         row['gold_removed_by_difference'] = sum(doc in gold[row['query_id']] for doc in row.pop('removed_ids'))
 
 
-def run(system, trees, corpus, queries, selected, gold, metadata, dataset, output, smoke):
+def run(system, trees, corpus, queries, selected, data, output, smoke):
+    dataset = data.summary
     folder = output / system
     folder.mkdir(parents=True, exist_ok=True)
     source = itlr_runner.find_base(system)
@@ -153,12 +153,14 @@ def run(system, trees, corpus, queries, selected, gold, metadata, dataset, outpu
         rows[:] = vectors[start:start + len(rows)] @ documents.T
     k = config['top_k']
     ranks, scores, diagnostics = score_queries(trees, dict(zip(texts, all_scores)), selected, doc_ids, k, smoke)
-    evaluate_removals(diagnostics, gold)
-    per_query, summary = base.evaluate(ranks, doc_ids, selected, gold, metadata)
-    base.write_csv(folder / 'per_query.csv', per_query)
-    base.write_csv(folder / 'summary.csv', summary)
+    evaluate_removals(diagnostics, data.labels.positive)
     base.write_csv(folder / 'candidate_diagnostics.csv', diagnostics)
     verified_rows = export_and_verify(folder / 'ranking.parquet', query_ids, doc_ids, ranks, scores)
+    states = [query_state(row['query_id'], row['returned_count'], eligible_candidates=row['eligible_candidates'],
+                          removed_by_difference=row['removed_by_difference'],
+                          gold_removed_by_difference=row['gold_removed_by_difference']) for row in diagnostics]
+    summary = base.finish_run(folder, data, 'booldecomposed', query_ids, k, variant=system, states=states,
+                              elapsed_seconds=time.perf_counter() - started)['summary']
     base.atomic_json(folder / 'metrics.json', {'system': system, 'method': 'BoolDecomposed annotated decomposition',
         'source_base': str(source.relative_to(base.ROOT)), 'base_device': details['device'],
         'document_encoding_signature': doc_signature, 'dataset_sha256': dataset['dataset_sha256'],
@@ -187,8 +189,7 @@ def main():
     freeze_sample(output, data, selected, config['seed'], args.per_template)
     base.atomic_json(output / 'query_inputs.json', {'atom_text': 'text', 'queries': trees})
     for system in dict.fromkeys(args.systems):
-        run(system, trees, data.corpus, data.queries, selected, data.labels.positive,
-            data.metadata, data.summary, output, args.per_template is not None)
+        run(system, trees, data.corpus, data.queries, selected, data, output, args.per_template is not None)
 
 
 if __name__ == '__main__':

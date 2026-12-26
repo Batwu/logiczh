@@ -5,32 +5,35 @@ import gc
 import json
 import logging
 import math
+import time
 from pathlib import Path
 
 import numpy as np
 
 from rerank_models import LENGTHS, PointwiseReranker
 from run_experiment import (
-    DEFAULT_CONFIG, ROOT, atomic_json, choose_device, digest, evaluate, export_ranking,
+    DEFAULT_CONFIG, ROOT, atomic_json, choose_device, digest, export_ranking,
     file_sha, load_config, write_csv,
 )
 from zhquest.data.candidates import load_candidates, ranking_source
 from zhquest.data.dataset import load_dataset
 from zhquest.data.sampling import freeze_sample, select_queries
 from zhquest.io import freeze_json
+from zhquest.evaluation.evaluator import finish_run
+from zhquest.evaluation.rankings import query_state
 
 
 METHODS = (*LENGTHS, "nsir", "orlog")
 
 
-def run_method(method, scorer, output, pool, queries, corpus, gold, metadata, config):
+def run_method(method, scorer, output, pool, queries, corpus, data, config):
     output.mkdir(parents=True, exist_ok=True)
     freeze_json(output / "config.json", {**config, "method": method, "model_settings": scorer.info if scorer else {}})
     partial = output / "per_query"
     partial.mkdir(exist_ok=True)
     doc_ids = list(corpus)
     doc_indices = {doc: idx for idx, doc in enumerate(doc_ids)}
-    rankings, values, coverage = [], [], []
+    rankings, values, states = [], [], []
     fallbacks = 0
     for idx, row in enumerate(queries):
         qid = row["id"]
@@ -41,12 +44,15 @@ def run_method(method, scorer, output, pool, queries, corpus, gold, metadata, co
             if saved["query_id"] != qid or saved["base_order"] != base_docs:
                 raise ValueError(f"Candidate mismatch in checkpoint {path}")
         else:
+            start = time.monotonic()
             scores, trace = scorer.score(row["text"], [corpus[doc] for doc in base_docs]) if scorer else (base_scores, {})
             if scores is None:
                 scores = base_scores
+                trace = {**trace, "fallback": trace.get("fallback") or "no_scores"}
             if len(scores) != len(base_docs) or not all(math.isfinite(score) for score in scores):
                 raise ValueError(f"{method} returned invalid scores for {qid}")
-            saved = {"query_id": qid, "base_order": base_docs, "scores_in_base_order": scores, "trace": trace}
+            saved = {"query_id": qid, "elapsed_seconds": time.monotonic() - start if scorer else None,
+                     "base_order": base_docs, "scores_in_base_order": scores, "trace": trace}
             atomic_json(path, saved)
         scores = saved["scores_in_base_order"]
         fallback = bool(saved["trace"].get("fallback"))
@@ -56,23 +62,17 @@ def run_method(method, scorer, output, pool, queries, corpus, gold, metadata, co
         )
         rankings.append([doc_indices[base_docs[i]] for i in order])
         values.append([scores[i] for i in order])
-        coverage.append(len(set(base_docs) & gold[qid]) / len(gold[qid]))
+        states.append(query_state(qid, len(order), fallback=fallback, elapsed_seconds=saved.get("elapsed_seconds"),
+                                  fallback_reason=str(saved["trace"]["fallback"]) if fallback else None))
         if (idx + 1) % 25 == 0:
             logging.info("%s: %d/%d queries", method, idx + 1, len(queries))
     ranks = np.asarray(rankings, dtype=np.int32)
-    per_query, summary = evaluate(ranks, doc_ids, queries, gold, metadata)
-    omitted = {"recall_at_100", "recall_at_1000", "map_at_100"}
-    for row in [*per_query, *summary]:
-        for field in omitted:
-            row.pop(field, None)
-    for row, recall in zip(per_query, coverage):
-        row["candidate_recall"] = recall
-    write_csv(output / "per_query.csv", per_query)
-    write_csv(output / "summary.csv", summary)
     export_ranking(output / "ranking.parquet", ranks, np.asarray(values, dtype=np.float32),
                    doc_ids, [q["id"] for q in queries])
-    atomic_json(output / "metrics.json", {"summary": summary, "fallbacks": fallbacks,
-                                          "candidate_recall": float(np.mean(coverage)), **config})
+    report = finish_run(output, data, method, config["query_ids"], config["top_k"], states=states,
+                        candidate_sha256=config["candidate_sha256"], variant=config["base_system"])
+    atomic_json(output / "metrics.json", {"summary": report["summary"], "fallbacks": fallbacks,
+                                          "candidate_recall": report["diagnostics"][0]["candidate_recall"], **config})
 
 
 def main():
@@ -81,7 +81,7 @@ def main():
     parser.add_argument("--base-systems", nargs="+", required=True, help="Any systems in the Base configuration")
     parser.add_argument("--base-dir", action="append", type=Path, help="Repeat to search multiple Base result directories")
     parser.add_argument("--methods", nargs="+", choices=("base", *METHODS), default=list(LENGTHS))
-    parser.add_argument("--top-k", type=int, default=20)
+    parser.add_argument("--top-k", type=int, default=50)
     parser.add_argument("--per-template", type=int)
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--device", default="auto")
@@ -134,7 +134,7 @@ def main():
             scorer = None if method == "base" else PointwiseReranker(method, device, args.offline, args.batch_size)
         runtime = {"device": device, "batch_size": args.batch_size} if scorer is not None else {}
         for folder, pool, settings in outputs.values():
-            run_method(method, scorer, folder / method, pool, queries, corpus, data.labels.positive, data.metadata,
+            run_method(method, scorer, folder / method, pool, queries, corpus, data,
                        {**settings, "source_sha256": code, **runtime})
         del scorer
         gc.collect()

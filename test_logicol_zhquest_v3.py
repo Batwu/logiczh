@@ -126,7 +126,7 @@ class LogiCoLRetrievalTests(unittest.TestCase):
         self.assertAlmostEqual(rows[0]["ndcg_at_50"], 1 / math.log2(51) / (1 + 1 / math.log2(3)))
         self.assertEqual(groups["Q2"]["ndcg_at_50"], .5)
         self.assertEqual(groups["with_negation"]["recall_at_50"], 1)
-        self.assertAlmostEqual(groups["template_macro_Q1_Q12"]["ndcg_at_50"], (rows[0]["ndcg_at_50"] + .5) / 2)
+        self.assertAlmostEqual(groups["template_macro_Q1_Q2"]["ndcg_at_50"], (rows[0]["ndcg_at_50"] + .5) / 2)
 
 
 if __name__ == "__main__":

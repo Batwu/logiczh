@@ -1,0 +1,162 @@
+"""Cross-method regression checks for ranking exports and model-free evaluation."""
+import csv
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from zhquest.contracts import Dataset, Labels, Witness
+from zhquest.evaluation.__main__ import discover, recompute
+from zhquest.evaluation.contrast import contrast_scores
+from zhquest.evaluation.evaluator import finish_run, score_saved
+from zhquest.evaluation.metrics import metrics_for_ranking, pool_metrics
+from zhquest.evaluation.rankings import RANKING_SCHEMA, query_state, write_table
+from zhquest.io import atomic_json, digest
+
+
+class EvaluationTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.run = self.root / "run"
+        self.run.mkdir()
+        self.ids = ["a", "b", "c"]
+        pairs = {"p": {"query_a": "a", "query_b": "b", "contrast_type": "logic"},
+                 "q": {"query_a": "c", "query_b": "b", "contrast_type": "replace"}}
+        labels = Labels({"a": {"1", "2"}, "b": {"3"}, "c": {"4"}}, {"b": {"1", "2", "4"}}, pairs,
+                        {Witness("p", "1", "a", "b"), Witness("p", "2", "a", "b"), Witness("q", "4", "c", "b")})
+        self.data = Dataset([{"id": str(i)} for i in range(1, 52)],
+                            [{"id": q, "text": q} for q in self.ids],
+                            {q: {"domain": "book", "template_id": "Q1" if q == "a" else "Q2",
+                                 "depth": int(q != "a"), "has_not": q == "c"} for q in self.ids},
+                            labels, {"dataset_sha256": "test", "corpus_ids_sha256": "ids"})
+
+    def export(self, entries, folder=None):
+        write_table((folder or self.run) / "ranking.parquet", [
+            {"query_id": q, "corpus_id": doc, "rank": rank, "score": value, "route": "default"}
+            for q, doc, rank, value in entries], RANKING_SCHEMA)
+
+    def test_short_empty_failed_and_macro(self):
+        self.export([("a", "5", 2, 1), ("a", "1", 1, 0), ("c", "4", 1, None)])
+        states = [query_state("a", 2), query_state("b", 0), query_state("c", 1, status="failed")]
+        report = finish_run(self.run, self.data, "dci-agent-lite", self.ids, 50, states=states)
+        rows = {r["group"]: r for r in report["summary"]}
+        self.assertEqual(rows["Q1"]["mrr_at_10"], 1)
+        self.assertEqual(rows["overall"]["recall_at_50"], 0.5 / 3)
+        self.assertEqual(rows["depth_1"]["recall_at_50"], 0)
+        self.assertEqual(rows["template_macro_Q1_Q2"]["recall_at_50"], 0.25)
+        self.assertIsNone(rows["overall"]["map_at_100"])
+        stats = report["diagnostics"][0]
+        self.assertEqual(stats["failure_rate"], 1/3)
+        self.assertEqual(stats["empty_rate"], 1/3)
+        self.assertEqual(stats["under_50_rate"], 1)
+        self.assertFalse(stats["run_failed"])
+        self.assertEqual(report["contrast"][6]["pmrr"], 0)
+        output = self.root / "copy"
+        self.assertEqual(score_saved(self.run, self.data, output), report)
+        for filename in ("summary.csv", "per_query.csv", "contrast.csv", "diagnostics.csv", "report.json"):
+            self.assertEqual((output / filename).read_bytes(), (self.run / filename).read_bytes())
+
+    def test_depth_masks_and_fixed_gold(self):
+        for k in (10, 20, 49, 50, 100, 1000):
+            scores = metrics_for_ranking(["1"], {"1", "2"}, k)
+            self.assertEqual(scores["recall_at_10"], 0.5)
+            self.assertEqual(scores["ndcg_at_50"] is None, k < 50)
+            self.assertEqual(scores["recall_at_1000"] is None, k < 1000)
+            self.assertEqual(scores["map_at_100"] is None, k < 100)
+        self.assertAlmostEqual(scores["ndcg_at_50"], 1 / (1 + 1 / 1.584962500721156))
+        self.assertEqual(metrics_for_ranking([], {"1"}, 50)["ndcg_at_50"], 0)
+
+    def test_pair_macro_coverage_clipping_and_scope(self):
+        rankings = {"a": ["1"], "b": ["4"] + ["x"] * 9 + ["1"], "c": []}
+        scores = contrast_scores(rankings, self.data.labels, 50)
+        self.assertAlmostEqual(scores[0]["pmrr"], ((10/11)/2 - 10/11)/2)
+        self.assertEqual(scores[0]["coverage"], 2/3)
+        self.assertEqual(scores[1]["transitions"], 2)
+        self.assertEqual(scores[3]["pair_count"], 0)
+        self.assertIsNone(scores[3]["coverage"])
+        self.assertIsNone(scores[8]["pmrr"])
+        self.assertEqual(contrast_scores(rankings, self.data.labels, 50, ["p"], {"b"})[0]["pmrr"], 0)
+        self.assertIsNone(contrast_scores(rankings, self.data.labels, 50, [])[0]["pmrr"])
+
+    def test_reject_invalid_ranks_scores_states_and_hashes(self):
+        states = [query_state("a", 2)]
+        for bad in [("a", "1", 2, None), ("a", "2", 1, None), ("b", "2", 2, None),
+                    ("a", "2", 3, None), ("a", "2", 2, float("nan")), ("a", "unknown", 2, None)]:
+            with self.subTest(row=bad), self.assertRaises(ValueError):
+                self.export([("a", "1", 1, None), bad])
+                finish_run(self.run, self.data, "test", ["a"], 50, states=states)
+        self.export([])
+        for rows in ([], [query_state("a", 0)] * 2, [query_state("a", 1)], [query_state("a", 0, status="running")]):
+            with self.assertRaises(ValueError):
+                finish_run(self.run, self.data, "test", ["a"], 50, states=rows)
+        report = finish_run(self.run, self.data, "test", ["a"], 50, states=[query_state("a", 0, status="failed")])
+        self.assertTrue(report["diagnostics"][0]["run_failed"])
+        self.export([("a", "1", 1, None)])
+        with self.assertRaisesRegex(ValueError, "fingerprint"):
+            score_saved(self.run, self.data, self.root / "invalid")
+
+    def test_reranker_preserves_frozen_pool_and_fallback(self):
+        from run_rerank import run_method
+        from types import SimpleNamespace
+        corpus = {d["id"]: d for d in self.data.corpus}
+        pool = {"a": [[str(i), -i] for i in range(2, 52)]}
+        config = {"dataset_sha256": "test", "query_ids": ["a"], "top_k": 50, "base_system": "bm25",
+                  "candidate_sha256": digest(pool)}
+        atomic_json(self.root / "candidates.json", {"settings": config, "candidates": pool})
+        scorer = SimpleNamespace(info={}, score=lambda *args: (None, {"fallback": "invalid_parse"}))
+        run_method("nsir", scorer, self.run, pool, self.data.queries[:1], corpus, self.data, config)
+        stats = json.loads((self.run / "report.json").read_text())["diagnostics"][0]
+        self.assertEqual(stats["candidate_recall"], 0.5)
+        self.assertEqual(stats["pool_ndcg_at_50"], 1)
+        self.assertEqual(stats["fallback_rate"], 1)
+        self.assertIsNone(pool_metrics(["z"], {"x"}, ["z"], 1)["pool_ndcg_at_10"])
+        with self.assertRaises(ValueError):
+            pool_metrics(["z"], {"x"}, ["x"], 1)
+        self.export([("a", str(i), 52-i, None) for i in range(2, 52)])
+        with self.assertRaisesRegex(ValueError, "Fallback"):
+            finish_run(self.run, self.data, "nsir", ["a"], 50, candidate_sha256=digest(pool),
+                       states=[query_state("a", 50, fallback=True)])
+
+    def test_batch_templates_atomic_output_and_pair_selection(self):
+        for folder in (self.run, self.root / "agent"):
+            folder.mkdir(exist_ok=True)
+            self.export([], folder)
+            finish_run(folder, self.data, "abseeker", self.ids, 50, pair_ids=["p"], mode="replay",
+                       states=[query_state(q, 0) for q in self.ids])
+        folders = discover([self.root, self.run / "ranking.parquet"])
+        self.assertEqual(len(folders), 2)
+        output = self.root / "reports"
+        with self.assertRaises(ValueError):
+            recompute(folders, self.data, output, ["Q3"])
+        self.assertFalse(output.exists())
+        recompute(folders, self.data, output, ["Q2"])
+        with (output / "comparison.csv").open(encoding="utf-8-sig") as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual([r["pair_count"] for r in rows], ["0", "0"])
+        self.assertEqual(rows[0]["query_count"], "2")
+        self.assertEqual(rows[0]["mode"], "replay")
+        with self.assertRaises(FileExistsError):
+            recompute(folders, self.data, output)
+
+    def test_legacy_dci_depth_and_missing_queries(self):
+        self.export([("a", "1", 1, None)])
+        atomic_json(self.run / "sample.json", {**self.data.summary, "query_ids": ["a"], "pair_ids": [],
+                                              "annotated_decomposition": False})
+        atomic_json(self.run / "config.json", {"settings": {"max_ranked_documents": 20}, "dataset_sha256": "test"})
+        atomic_json(self.run / "metrics.json", {})
+        per_query = self.run / "per_query.csv"
+        header = "query_id,documents,status,turns,elapsed_seconds\n"
+        per_query.write_text(header + "a,1,completed,2,1.0\n")
+        with self.assertRaises(ValueError):
+            discover([self.run])
+        folders = discover([self.run], legacy=True)
+        output = self.root / "legacy"
+        recompute(folders, self.data, output)
+        scores = json.loads((output / "run-001/report.json").read_text())["summary"][0]
+        self.assertIsNone(scores["recall_at_50"])
+        self.assertEqual(scores["recall_at_10"], 0.5)
+        per_query.write_text(header)
+        with self.assertRaises(ValueError):
+            recompute(folders, self.data, self.root / "incomplete")

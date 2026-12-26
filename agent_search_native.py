@@ -452,6 +452,7 @@ class NativeLoop:
             "peak_prompt_tokens": peak_prompt_tokens,
             "input_tokens": episode.input_tokens, "output_tokens": episode.tokens,
             "seconds": time.monotonic() - episode.started,
+            "model_calls": request_number + int(structured["structured_submission_attempted"]),
             "native_tool_calls": result.get("tool_calls"),
         }
 

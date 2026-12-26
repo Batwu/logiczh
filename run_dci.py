@@ -12,18 +12,17 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import Counter, defaultdict
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-import pyarrow as pa
-import pyarrow.parquet as pq
+from zhquest.evaluation.evaluator import finish_run
+from zhquest.evaluation.rankings import RANKING_SCHEMA, query_state, write_table
 
 from zhquest.data.dataset import load_dataset
-from run_experiment import ROOT, atomic_json, digest, file_sha, load_config, metrics_for_ranking, write_csv
-from zhquest_common import PRIMARY_METRICS
+from run_experiment import ROOT, atomic_json, digest, file_sha, load_config
 from zhquest.data.sampling import freeze_sample, select_queries
 from dci_macos import MacOSRuntime, OFFICIAL_RUNNER, check_macos, run_native, verify_sandbox
 
@@ -128,6 +127,9 @@ def run_query(work, query, corpus_dir, image_id, config, native=None, api_base_u
     )
     name = f"zhquest-dci-{attempt}"
     paths = folder if native else Path("/run/query")
+    shutil.copyfile(Path(__file__).with_name("dci_ir.py"), folder / "dci_ir.py")
+    adapter = ["-I", str(paths / "dci_ir.py"), str((native.dci / OFFICIAL_RUNNER) if native else OFFICIAL_RUNNER),
+               str(config["max_ranked_documents"])]
     agent_relative = Path("home/pi-agent")
     if api_base_url:
         atomic_json(folder / agent_relative / "models.json", {
@@ -145,7 +147,7 @@ def run_query(work, query, corpus_dir, image_id, config, native=None, api_base_u
         arguments.extend(["--" + key.replace("_", "-"), str(config[key])])
     if native:
         arguments.extend(["--package-dir", str(native.pi / "packages" / "coding-agent")])
-        command = native.command(folder, corpus_dir, [native.python, native.dci / OFFICIAL_RUNNER, *arguments])
+        command = native.command(folder, corpus_dir, [native.python, *adapter, *arguments])
     else:
         command = [
             "docker", "run", "--rm", "--init", "--pull", "never", "--name", name,
@@ -153,7 +155,7 @@ def run_query(work, query, corpus_dir, image_id, config, native=None, api_base_u
             "--user", f"{os.getuid()}:{os.getgid()}", "--env", "OPENAI_API_KEY",
             "--mount", f"type=bind,source={corpus_dir},target=/corpus,readonly",
             "--mount", f"type=bind,source={folder},target=/run/query",
-            image_id, "uv", "run", "python", str(OFFICIAL_RUNNER), *arguments,
+            image_id, "uv", "run", "python", *adapter, *arguments,
         ]
     start = time.monotonic()
     returncode = None
@@ -187,39 +189,24 @@ def run_query(work, query, corpus_dir, image_id, config, native=None, api_base_u
     return record
 
 
-def score_run(output, records, corpus_ids, gold, metadata, limit, corpus_dir=None):
-    per_query, ranked = [], []
-    groups = defaultdict(list)
+def score_run(output, records, data, queries, limit, corpus_dir=None):
+    states, ranked = [], []
+    corpus_ids = {doc["id"] for doc in data.corpus}
     for record in records:
         qid = record["query_id"]
         ranking = parse_ranking(record["final_text"], corpus_ids, limit, corpus_dir)
-        meta = metadata[qid]
-        metrics = metrics_for_ranking(ranking, gold[qid])
-        row = {
-            "query_id": qid, "template_id": meta["template_id"], "domain": meta["domain"],
-            "has_not": meta["has_not"],
-            "status": record["status"], "documents": len(ranking), "turns": record["turn_count"],
-            "elapsed_seconds": record["elapsed_seconds"],
-            **{metric: metrics[metric] for metric in PRIMARY_METRICS},
-        }
-        per_query.append(row)
-        ranked.extend({"query_id": qid, "corpus_id": doc, "rank": rank}
+        usage = record.get("agent_usage") or {}
+        states.append(query_state(
+            qid, len(ranking), status="completed" if record["status"] == "completed" else "failed",
+            execution_status=record["status"], elapsed_seconds=record["elapsed_seconds"], turns=record["turn_count"],
+            tool_calls=(record.get("tool_metrics") or {}).get("call_count"),
+            input_tokens=usage.get("input_tokens"), output_tokens=usage.get("output_tokens")))
+        ranked.extend({"query_id": qid, "corpus_id": doc, "rank": rank, "route": "default"}
                       for rank, doc in enumerate(ranking, 1))
-        for label in ("overall", row["template_id"], row["domain"],
-                      f"has_not={row['has_not']}"):
-            groups[label].append(row)
-    summary = [{"group": label, "query_count": len(rows),
-                **{metric: sum(row[metric] for row in rows) / len(rows) for metric in PRIMARY_METRICS},
-                "empty_rankings": sum(row["documents"] == 0 for row in rows)}
-               for label, rows in groups.items()]
-    write_csv(output / "per_query.csv", per_query)
-    write_csv(output / "summary.csv", summary)
-    schema = pa.schema([("query_id", pa.string()), ("corpus_id", pa.string()), ("rank", pa.int32())])
-    temp = output / "ranking.parquet.partial"
-    pq.write_table(pa.Table.from_pylist(ranked, schema), temp, compression="zstd")
-    temp.replace(output / "ranking.parquet")
+    write_table(output / "ranking.parquet", ranked, RANKING_SCHEMA)
+    report = finish_run(output, data, "dci-agent-lite", [query["id"] for query in queries], limit, states=states)
     atomic_json(output / "metrics.json", {
-        "summary": summary[0], "status_counts": dict(Counter(row["status"] for row in per_query)),
+        "summary": report["summary"][0], "status_counts": dict(Counter(row["status"] for row in records)),
     })
 
 
@@ -242,6 +229,8 @@ def main():
     if args.backend == "macos" and not args.prepare_only:
         check_macos()
     config = json.loads(args.config.read_text())
+    if type(config["max_ranked_documents"]) is not int or not 1 <= config["max_ranked_documents"] <= 50:
+        parser.error("max_ranked_documents must be between 1 and 50")
     api_base_url = openai_base_url()
     if api_base_url and config["provider"] != "openai":
         parser.error("OPENAI_BASE_URL requires the openai provider")
@@ -259,6 +248,7 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         freeze_sample(output, data, queries, base["seed"], args.per_template)
         manifest = {
+            "ir_adapter_sha256": file_sha(Path(__file__).with_name("dci_ir.py")),
             "settings": config, "dataset_sha256": dataset_sha, "sample_seed": base["seed"],
             "query_ids": [query["id"] for query in queries], "adapter_sha256": file_sha(Path(__file__)),
         }
@@ -303,7 +293,7 @@ def main():
                 lambda query: run_query(work, query, corpus_dir, image_id, config, native, api_base_url),
                 queries,
             ))
-        score_run(output, records, {doc["id"] for doc in corpus}, data.labels.positive, data.metadata,
+        score_run(output, records, data, queries,
                   config["max_ranked_documents"], corpus_dir if native else None)
         counts = Counter(row["status"] for row in records)
         print(f"DCI query statuses: {dict(counts)}", flush=True)

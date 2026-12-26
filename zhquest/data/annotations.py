@@ -70,3 +70,12 @@ def set_trees(queries, annotations):
             raise ValueError(f"{qid}: set difference requires a positive operand")
         trees[qid] = tree
     return trees
+
+
+def depth(node):
+    """Number of operator levels on the longest path to an atom."""
+    if node["op"] == "ATOM":
+        return 0
+    if node["op"] == "NOT":
+        return 1 + depth(node["arg"])
+    return 1 + max(depth(node["left"]), depth(node["right"]))

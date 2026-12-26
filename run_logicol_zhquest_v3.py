@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 """Evaluate a local LogiCoL training export against the entire ZhQuest 3.4 corpus."""
 import argparse
-from collections import defaultdict
 import json
 import logging
-import math
 from pathlib import Path
 import time
 
 import numpy as np
 
 from zhquest.data.dataset import load_dataset
+from zhquest.evaluation.grouping import evaluate
 import run_experiment as base
 from summarize_zhquest_v3_base import checked_ranks
 from zhquest.data.sampling import freeze_sample, select_queries
@@ -74,34 +73,6 @@ def load_encoder(folder, device):
     return tokenizer, model.to(device).eval()
 
 
-def evaluate(ranks, doc_ids, queries, gold, metadata):
-    """Keep the Base metrics and add the comparison table's two @50 columns."""
-    rows, summary = base.evaluate(ranks, doc_ids, queries, gold, metadata)
-    groups = defaultdict(list)
-    discounts = [1 / math.log2(i + 2) for i in range(50)]
-    for row, ranking in zip(rows, ranks):
-        relevant = gold[row["query_id"]]
-        gains = [doc_ids[i] in relevant for i in ranking[:50]]
-        dcg = sum(w for w, hit in zip(discounts, gains) if hit)
-        row["ndcg_at_50"] = dcg / sum(discounts[:len(relevant)])
-        row["recall_at_50"] = sum(gains) / len(relevant)
-        template = row["template_id"]
-        groups["overall"].append(row)
-        groups[template].append(row)
-        groups[row["domain"]].append(row)
-        groups["atomic_Q1" if template == "Q1" else "compositional_Q2_Q12"].append(row)
-        groups["with_negation" if row["has_not"]
-               else "without_negation"].append(row)
-    # Average template means, so large templates do not dominate the macro score.
-    templates = {row["template_id"] for row in rows}
-    groups["template_macro_Q1_Q12"] = [item for item in summary if item["group"] in templates]
-    for item in sorted(summary, key=lambda r: r["group"] == "template_macro_Q1_Q12"):
-        subset = groups[item["group"]]
-        for key in ("ndcg_at_50", "recall_at_50"):
-            item[key] = float(np.mean([r[key] for r in subset]))
-    return rows, summary
-
-
 def run(checkpoint, output_dir=None, device="auto", batch_size=4, per_template=None):
     import torch
 
@@ -149,12 +120,11 @@ def run(checkpoint, output_dir=None, device="auto", batch_size=4, per_template=N
     vectors, query_stats = base.encode_texts(prompted, tokenizer, model, spec, config, device,
                                             cache, "queries", signature)
     ranks, scores = base.exact_dense_search(docs, vectors, config["top_k"], config["query_block_size"])
-    rows, summary = evaluate(ranks, doc_ids, queries, data.labels.positive, data.metadata)
     ranking = output / "ranking.parquet"
     base.export_ranking(ranking, ranks, scores, doc_ids, query_ids)
     np.testing.assert_array_equal(checked_ranks(ranking, query_ids, doc_ids, ranks.shape[1]), ranks)
-    base.write_csv(output / "per_query.csv", rows)
-    base.write_csv(output / "summary.csv", summary)
+    summary = base.finish_run(output, data, "logicol", query_ids, config["top_k"], variant=revision,
+                              elapsed_seconds=time.perf_counter() - started)["summary"]
     base.atomic_json(output / "metrics.json", {
         "system": "logicol", "checkpoint": str(checkpoint), **settings,
         "completed_at_utc": base.now(), "elapsed_seconds": time.perf_counter() - started,

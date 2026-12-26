@@ -32,7 +32,7 @@ class BoolDecomposedTests(unittest.TestCase):
             self.assertEqual(export_and_verify(path, ['empty', 'short'], ['a', 'b'],
                                                [np.array([], dtype=int), np.array([1])],
                                                [np.array([], dtype=np.float32), np.array([.5], dtype=np.float32)]), 1)
-            self.assertEqual(pq.read_table(path).to_pylist(), [dict(query_id='short', corpus_id='b', rank=1, score=.5)])
+            self.assertEqual(pq.read_table(path).to_pylist(), [dict(query_id='short', corpus_id='b', rank=1, score=.5, route='default')])
 
 
 if __name__ == '__main__':

@@ -4,6 +4,7 @@ import argparse
 from importlib.metadata import version
 import json
 import logging
+import time
 
 import numpy as np
 import pyarrow.parquet as pq
@@ -111,7 +112,8 @@ def cpt_scores(left, right, square_root_docs, code_variant):
     return factor(left) * factor(right)
 
 
-def rank_and_export(output, name, scored, corpus_ids, gold, metadata, k, smoke, audit):
+def rank_and_export(output, name, scored, corpus_ids, data, k, smoke, audit):
+    started = time.perf_counter()
     ranks, scores, queries = [], [], []
     for query, values, expected in scored:
         if smoke:
@@ -128,18 +130,13 @@ def rank_and_export(output, name, scored, corpus_ids, gold, metadata, k, smoke, 
     folder.mkdir(parents=True, exist_ok=True)
     ranks, scores = np.stack(ranks), np.stack(scores).astype(np.float32)
     ids = [row['id'] for row in queries]
-    per_query, summary = base.evaluate(ranks, corpus_ids, queries, gold, metadata)
-    templates = sorted({metadata[qid]['template_id'] for qid in ids})
-    summary = [row for row in summary if row['group'] != 'compositional_Q2_Q12']
-    for row in summary:
-        if row['group'] == 'template_macro_Q1_Q12':
-            row['group'] = 'template_macro_' + '_'.join(templates)
     path = folder / 'ranking.parquet'
     base.export_ranking(path, ranks, scores, corpus_ids, ids)
     np.testing.assert_array_equal(checked_ranks(path, ids, corpus_ids, k), ranks)
     np.testing.assert_array_equal(pq.read_table(path, columns=['score'])['score'].to_numpy(), scores.ravel())
-    base.write_csv(folder / 'per_query.csv', per_query)
-    base.write_csv(folder / 'summary.csv', summary)
+    report = base.finish_run(folder, data, 'setcomp-lsr', ids, k, variant=name,
+                             elapsed_seconds=time.perf_counter() - started)
+    templates, summary = report['templates'], report['summary']
     base.atomic_json(folder / 'metrics.json', {**audit, 'variant': name, 'query_count': len(queries), 'templates': templates,
         'reference_queries_checked': len(queries) if smoke else 0, 'ranking_rows_verified': ranks.size, 'summary': summary})
     LOG.info('%s: verified %d ranked rows', name, ranks.size)
@@ -205,7 +202,7 @@ def main():
                         expected = docs[:, a.indices].toarray().astype(np.float64) @ a.data
                     yield query, scores_batch[i], expected
 
-        rank_and_export(output, name, scored(), doc_ids, data.labels.positive, metadata, config['top_k'], smoke, audit)
+        rank_and_export(output, name, scored(), doc_ids, data, config['top_k'], smoke, audit)
     sqrt_docs = docs.sqrt().tocsc()
     for name, code_variant in (('cpt-paper-q2', False), ('cpt-code-q2', True)):
         freeze_sample(output / name, data, intersections, config['seed'], args.per_template)
@@ -218,7 +215,7 @@ def main():
                 expected = explicit_cpt(left, right, sqrt_docs, code_variant) if smoke else None
                 yield query, values, expected
 
-        rank_and_export(output, name, scored_cpt(), doc_ids, data.labels.positive, metadata, config['top_k'], smoke, audit)
+        rank_and_export(output, name, scored_cpt(), doc_ids, data, config['top_k'], smoke, audit)
 
 
 def terms(tree):

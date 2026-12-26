@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import importlib.metadata
 import json
 import logging
-import math
 import os
 import platform
 import re
@@ -34,24 +32,18 @@ from zhquest.data.dataset import load_dataset
 from zhquest.data.sampling import freeze_sample, select_queries
 from zhquest.io import atomic_json, digest, file_sha
 
+from zhquest.evaluation.evaluator import finish_run
+from zhquest.evaluation.grouping import evaluate
+from zhquest.evaluation.metrics import METRICS, metrics_for_ranking
+from zhquest.evaluation.rankings import RANKING_SCHEMA
+from zhquest.evaluation.reports import write_csv
+
 LOG = logging.getLogger("experiment")
-METRICS = ("ndcg_at_10", "recall_at_10", "recall_at_100", "recall_at_1000", "mrr_at_10", "map_at_100")
+
 
 
 def now():
     return datetime.now(timezone.utc).isoformat()
-
-
-def write_csv(path, rows):
-    if not rows:
-        return
-    path = Path(path)
-    temp = path.with_name(path.name + ".partial")
-    with temp.open("w", newline="", encoding="utf-8-sig") as f:
-        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
-    temp.replace(path)
 
 
 def top_indices(scores, k):
@@ -353,59 +345,17 @@ def exact_dense_search(documents, queries, top_k, block_size=64):
     return ranks, scores
 
 
-def metrics_for_ranking(ranking, gold):
-    if not gold:
-        raise ValueError("Empty Gold: cannot define these query-level metrics")
-    gains = [int(doc in gold) for doc in ranking]
-    ideal = sum(1 / math.log2(i + 2) for i in range(min(10, len(gold))))
-    dcg = sum(g / math.log2(i + 2) for i, g in enumerate(gains[:10]))
-    first = next((i for i, g in enumerate(gains[:10], 1) if g), None)
-    hits, ap = 0, 0.0
-    for i, g in enumerate(gains[:100], 1):
-        if g:
-            hits += 1
-            ap += hits / i
-    return {"ndcg_at_10": dcg / ideal, "recall_at_10": sum(gains[:10]) / len(gold),
-            "recall_at_100": sum(gains[:100]) / len(gold), "recall_at_1000": sum(gains[:1000]) / len(gold),
-            "mrr_at_10": 1 / first if first else 0.0, "map_at_100": ap / min(len(gold), 100)}
-
-
-def evaluate(ranks, doc_ids, queries, gold, metadata):
-    rows = []
-    for i, q in enumerate(queries):
-        qid, m = q["id"], metadata[q["id"]]
-        row = {"query_id": qid, "template_id": m["template_id"], "domain": m["domain"], "gold_count": len(gold[qid]),
-               "has_not": m["has_not"]}
-        row.update(metrics_for_ranking([doc_ids[j] for j in ranks[i]], gold[qid]))
-        rows.append(row)
-    summary = []
-    groups = {"overall": rows, "atomic_Q1": [r for r in rows if r["template_id"] == "Q1"],
-              "compositional_Q2_Q12": [r for r in rows if r["template_id"] != "Q1"],
-              "with_negation": [r for r in rows if r["has_not"]],
-              "without_negation": [r for r in rows if not r["has_not"]]}
-    for domain in ("book", "film"):
-        groups[domain] = [r for r in rows if r["domain"] == domain]
-    for template in [f"Q{i}" for i in range(1, 13)]:
-        groups[template] = [r for r in rows if r["template_id"] == template]
-    for group, subset in groups.items():
-        if subset:
-            summary.append({"group": group, "query_count": len(subset), **{m: float(np.mean([r[m] for r in subset])) for m in METRICS}})
-    templates = [r for r in summary if re.fullmatch(r"Q\d+", r["group"])]
-    summary.append({"group": "template_macro_Q1_Q12", "query_count": len(rows), **{m: float(np.mean([r[m] for r in templates])) for m in METRICS}})
-    return rows, summary
-
-
 def export_ranking(path, ranks, scores, doc_ids, query_ids):
     temp = path.with_name(path.name + ".partial")
-    schema = pa.schema([("query_id", pa.string()), ("corpus_id", pa.string()), ("rank", pa.int32()), ("score", pa.float32())])
-    with pq.ParquetWriter(temp, schema, compression="zstd") as writer:
+    with pq.ParquetWriter(temp, RANKING_SCHEMA, compression="zstd") as writer:
         for start in range(0, len(query_ids), 32):
             n = min(32, len(query_ids) - start)
             k = ranks.shape[1]
             table = pa.Table.from_arrays([
                 pa.array(np.repeat(query_ids[start:start + n], k)), pa.array(np.asarray(doc_ids)[ranks[start:start + n].ravel()]),
                 pa.array(np.tile(np.arange(1, k + 1, dtype=np.int32), n)), pa.array(scores[start:start + n].ravel()),
-            ], schema=schema)
+                pa.array(["default"] * (n * k)),
+            ], schema=RANKING_SCHEMA)
             writer.write_table(table)
     temp.replace(path)
 
@@ -421,13 +371,14 @@ def write_comparison(output, config):
             summaries.extend({"system": system, **r} for r in result["summary"])
     if summaries:
         write_csv(output / "comparison.csv", summaries)
-        lines = ["# 基础检索方法：当前 Gold 下的评测结果", "", "数值为 0–1。未标注项在指标计算中按 0 计分。", "",
-                 "| 方法 | 输入上限 | 查询数 | nDCG@10 | Recall@100 | Recall@1000 |", "|---|---|---:|---:|---:|---:|"]
+        lines = ["# 基础检索方法评测结果", "", "数值为 0–1。未标注项在指标计算中按 0 计分。", "",
+                 "| 方法 | 输入上限 | 查询数 | nDCG@10 | nDCG@50 | Recall@10 | Recall@50 |", "|---|---|---:|---:|---:|---:|---:|"]
         for system, result in by_system.items():
             r = next(r for r in result["summary"] if r["group"] == "overall")
             limit = result["details"].get("max_length")
             input_limit = f"{limit:,} tokens" if limit is not None else "全文"
-            lines.append(f"| {system} | {input_limit} | {r['query_count']} | {r['ndcg_at_10']:.4f} | {r['recall_at_100']:.4f} | {r['recall_at_1000']:.4f} |")
+            scores = " | ".join(f"{r[m]:.4f}" if r.get(m) is not None else "—" for m in METRICS[:4])
+            lines.append(f"| {system} | {input_limit} | {r['query_count']} | {scores} |")
         lines += ["", "稠密模型按各自 tokenizer 截断，输入上限包含特殊符号及查询指令。", "", "分模板及是否含否定分组结果见 comparison.csv。运行配置、模型版本、耗时及截断统计见各方法 metrics.json。", ""]
         (output / "RESULTS.md").write_text("\n".join(lines))
 
@@ -567,9 +518,6 @@ def main():
             raise ValueError("Invalid result dimensions")
         if not np.isfinite(scores).all() or any(len(set(r)) != len(r) for r in ranks):
             raise ValueError("Invalid result scores or duplicate document IDs")
-        per_query, summary = evaluate(ranks, doc_ids, queries, data.labels.positive, metadata)
-        write_csv(folder / "per_query.csv", per_query)
-        write_csv(folder / "summary.csv", summary)
         export_ranking(folder / "ranking.parquet", ranks, scores, doc_ids, query_ids)
         if args.m3_smoke_per_template:
             from summarize_zhquest_v3_base import checked_ranks
@@ -578,8 +526,10 @@ def main():
             saved_scores = pq.read_table(exported, columns=["score"])["score"].to_numpy()
             np.testing.assert_array_equal(saved_scores.reshape(scores.shape), scores)
             LOG.info("%s: verified exported Top-%d ranks and scores", system, config["top_k"])
+        elapsed = time.perf_counter() - started
+        summary = finish_run(folder, data, system, query_ids, config["top_k"], elapsed_seconds=elapsed)["summary"]
         result = {"system": system, "completed_at_utc": now(), "source_sha256": implementation_hash,
-                  "elapsed_seconds": time.perf_counter() - started, "details": details, "summary": summary,
+                  "elapsed_seconds": elapsed, "details": details, "summary": summary,
                   "limitations": ["Mixed annotations with incomplete relevance judgments", "Unjudged treated as zero for metric computation only", "Dense prefix truncation and full-text BM25 differ in input coverage"]}
         atomic_json(metrics_path, result)
         write_comparison(output, config)

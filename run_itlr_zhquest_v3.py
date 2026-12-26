@@ -178,7 +178,8 @@ def reference_scores(node, similarities):
     return left * right if op == 'AND' else left + right
 
 
-def run(system, plan, atom_texts, corpus, queries, selected, gold, metadata, dataset, source, spec, output, smoke):
+def run(system, plan, atom_texts, corpus, queries, selected, data, source, spec, output, smoke):
+    dataset = data.summary
     folder = output / system
     folder.mkdir(parents=True, exist_ok=True)
     path, lock = base.resolve_model(system, spec, offline=True)
@@ -212,13 +213,12 @@ def run(system, plan, atom_texts, corpus, queries, selected, gold, metadata, dat
             np.testing.assert_allclose(composed, reference, rtol=0, atol=1e-5)
         ranks[i] = base.top_indices(composed, k)
         scores[i] = composed[ranks[i]]
-    per_query, summary = base.evaluate(ranks, doc_ids, selected, gold, metadata)
-    base.write_csv(folder / 'per_query.csv', per_query)
-    base.write_csv(folder / 'summary.csv', summary)
     ranking = folder / 'ranking.parquet'
     base.export_ranking(ranking, ranks, scores, doc_ids, query_ids)
     np.testing.assert_array_equal(checked_ranks(ranking, query_ids, doc_ids, k), ranks)
     np.testing.assert_array_equal(pq.read_table(ranking, columns=['score'])['score'].to_numpy(), scores.ravel())
+    summary = base.finish_run(folder, data, 'itlr', query_ids, k, variant=system,
+                              elapsed_seconds=time.perf_counter() - started)['summary']
     base.atomic_json(folder / 'metrics.json', {'system': system, 'method': 'ITLR annotated decomposition', 'atom_source': atom_source,
         'source_base': str(Path(source).relative_to(base.ROOT)), 'base_details': details, 'dataset_sha256': dataset['dataset_sha256'],
         'document_encoding_signature': encoding_signature, 'document_count': len(corpus),
@@ -250,8 +250,7 @@ def main():
         spec = extended['models'].get(system, {})
         if not (spec.get('pooling') or spec.get('m3_mode') == 'dense'):
             parser.error(f'{system}: ITLR requires a dense Base encoder and document vectors')
-        run(system, plan, atom_texts, data.corpus, data.queries, selected, data.labels.positive,
-            data.metadata, data.summary, find_base(system), spec, output, args.per_template is not None)
+        run(system, plan, atom_texts, data.corpus, data.queries, selected, data, find_base(system), spec, output, args.per_template is not None)
 
 
 if __name__ == '__main__':

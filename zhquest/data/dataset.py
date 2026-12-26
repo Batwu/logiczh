@@ -3,7 +3,7 @@ import json
 import logging
 
 from zhquest.contracts import Dataset
-from zhquest.data.annotations import has_not
+from zhquest.data.annotations import depth, has_not
 from zhquest.data.validation import ROOT, read_release
 from zhquest.io import digest, file_sha
 
@@ -22,7 +22,7 @@ def load_dataset(config, *, annotated=False) -> Dataset:
         ast = json.loads(row["ast_json"])
         queries.append({"id": qid, "text": row["text"]})
         metadata[qid] = {"template_id": row["template_id"], "domain": row["domain"],
-                         "has_not": has_not(ast)}
+                         "has_not": has_not(ast), "depth": depth(ast)}
         if annotated:
             annotations[qid] = ast
     summary = {

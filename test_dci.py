@@ -7,6 +7,8 @@ from unittest.mock import patch
 
 import pyarrow.parquet as pq
 
+from dci_ir import adapt_prompt
+from zhquest.contracts import Dataset, Labels
 from dci_macos import MacOSRuntime
 from run_dci import ROOT, export_corpus, openai_base_url, parse_ranking, run_query, score_run
 
@@ -30,6 +32,17 @@ class DCITests(unittest.TestCase):
         )
         self.assertEqual(parse_ranking(final, {"Q1", "Q2", "Q3", "Q4"}, 2), ["Q2", "Q1"])
         self.assertEqual(parse_ranking(final, {"Q1", "Q2", "Q3", "Q4"}, 20), ["Q2", "Q1", "Q4"])
+
+    def test_depth_is_shared_by_prompt_and_parser(self):
+        limit = json.loads((ROOT / "experiment_zhquest_v3_dci.json").read_text())["max_ranked_documents"]
+        self.assertEqual(limit, 50)
+        footer = "Relevant Documents (ranked by relevance, most relevant first; maximum 20): list at most 20 documents;"
+        self.assertEqual(adapt_prompt(footer + footer, limit), footer + footer.replace("20", "50"))
+        with self.assertRaises(ValueError):
+            adapt_prompt(footer, 51)
+        docs = [f"Q{i}" for i in range(1, 55)]
+        text = "Relevant Documents\n" + "\n".join(f"{i}. {doc}.txt" for i, doc in enumerate(docs, 1))
+        self.assertEqual(parse_ranking(text, set(docs), limit), docs[:50])
 
     def test_native_absolute_corpus_paths_are_recognized(self):
         final = "\n".join([
@@ -66,9 +79,10 @@ class DCITests(unittest.TestCase):
                 record = run_query(root / "runs", query, root / "corpus", "test-image", config)
                 self.assertEqual(record, run_query(root / "runs", query, root / "corpus", "test-image", config))
                 self.assertEqual(launch.call_count, 1)
-            score_run(root, [record], {"Q1", "Q2"}, {query["id"]: {"Q2"}}, {
+            data = Dataset([{"id": "Q1"}, {"id": "Q2"}], [query], {
                 query["id"]: {"template_id": "Q1", "domain": "book", "has_not": False},
-            }, 20)
+            }, Labels({query["id"]: {"Q2"}}, {}, {}, set()), {"dataset_sha256": "test"})
+            score_run(root, [record], data, [query], 50)
             self.assertEqual(pq.read_table(root / "ranking.parquet")["corpus_id"].to_pylist(), ["Q2", "Q1"])
             metrics = json.loads((root / "metrics.json").read_text())
             self.assertEqual(metrics["summary"]["ndcg_at_10"], 1.0)
@@ -100,7 +114,7 @@ class DCITests(unittest.TestCase):
                                    None, config, native, base_url)
             args = launch.call_args.args[0]
             self.assertEqual(args[:2], ["/usr/bin/sandbox-exec", "-f"])
-            self.assertEqual(args[4], str(native.dci / "scripts/bcplus_eval/run_bcplus_eval.py"))
+            self.assertEqual(args[6:8], [str(native.dci / "scripts/bcplus_eval/run_bcplus_eval.py"), "50"])
             self.assertEqual(args[args.index("--corpus-dir") + 1], str(root / "corpus"))
             self.assertEqual(args[args.index("--max-turns") + 1], "300")
             agent_dir = Path(args[args.index("--agent-dir") + 1])

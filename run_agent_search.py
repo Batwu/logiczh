@@ -3,22 +3,21 @@ import argparse
 import csv
 import fcntl
 import json
-from math import log2
 import multiprocessing
 import re
 import time
-from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from pathlib import Path
 
-import pyarrow as pa
-import pyarrow.parquet as pq
 import requests
 from tokenizers import Tokenizer
 
 import agent_search as protocol
 import agent_search_native as native_protocol
 from zhquest.data.dataset import load_dataset
+from zhquest.evaluation.evaluator import finish_run
+from zhquest.evaluation.metrics import metrics_for_ranking
+from zhquest.evaluation.rankings import RANKING_SCHEMA, write_table
 from run_experiment import ROOT, atomic_json, digest, file_sha, load_config, write_csv
 from zhquest.data.sampling import freeze_sample, select_pairs, select_queries
 from agent_retrieval import BM25, ZhQuestRetriever
@@ -205,17 +204,7 @@ class Episode:
 
 
 def metrics(ranking, gold):
-    out = {}
-    for k in (10, 50):
-        gain = [doc in gold for doc in ranking[:k]]
-        ideal = sum(1 / log2(i + 2) for i in range(min(k, len(gold))))
-        out[f"ndcg_at_{k}"] = sum(v / log2(i + 2) for i, v in enumerate(gain)) / ideal
-        out[f"recall_at_{k}"] = sum(gain) / len(gold)
-    return out
-
-
-def index_rank(ranking):
-    return {doc: i for i, doc in enumerate(ranking, 1)}
+    return metrics_for_ranking(ranking, gold, 50)
 
 
 def compare(folders, output):
@@ -268,10 +257,9 @@ def compare(folders, output):
         write_csv(output / filename, report)
 
 
-def evaluate(folder, manifest, gold, evidence):
-    rows, ranks, logic = [], [], []
-    by_route = {name: {} for name in protocol.ROUTES}
-    pair_ids = set(manifest["pairs"])
+def evaluate(folder, manifest, data):
+    rows, ranks = [], []
+    gold = data.labels.positive
     for qid in manifest["queries"]:
         record = json.loads((folder / "traces" / f"{digest(qid)}.json").read_text())
         if record["query_id"] != qid:
@@ -288,9 +276,11 @@ def evaluate(folder, manifest, gold, evidence):
         })
         overflows = record.get("context_overflows")
         for route, ranking in results.items():
-            by_route[route][qid] = index_rank(ranking)
+            failed = submission_failed if route == "agent_ranking" else exploration_failed
             pool = deep if route == "rrf_backend" else visible
-            rows.append({"route": route, "query_id": qid, **metrics(ranking, gold[qid]),
+            rows.append({"route": route, "query_id": qid, "status": "failed" if failed else "completed",
+                         "elapsed_seconds": record["seconds"], "fallback": False, "returned_count": len(ranking),
+                         "model_calls": record.get("model_calls"), "tool_calls": record.get("native_tool_calls"),
                          "pool_size": len(pool), "pool_recall": len(pool & gold[qid]) / len(gold[qid]),
                          "visible_pool": len(visible), "backend_pool": len(deep),
                          "returned": len(ranking), "subqueries": len(record["searches"]),
@@ -314,42 +304,31 @@ def evaluate(folder, manifest, gold, evidence):
                          "peak_prompt_tokens": record.get("peak_prompt_tokens"),
                          "exploration_failed": int(exploration_failed),
                          "submission_failed": int(submission_failed),
-                         "failed": int(submission_failed if route == "agent_ranking" else exploration_failed)})
+                         "failed": int(failed)})
             ranks.extend({"route": route, "query_id": qid, "corpus_id": doc, "rank": rank}
-                         for doc, rank in by_route[route][qid].items())
+                         for rank, doc in enumerate(ranking, 1))
+    write_table(folder / "ranking.parquet", ranks, RANKING_SCHEMA)
+    report = finish_run(folder, data, manifest.get("agent", "abseeker"), manifest["queries"], 50,
+                        states=rows, routes=protocol.ROUTES, pair_ids=manifest["pairs"],
+                        mode=manifest.get("mode", "run"), variant=manifest.get("system"))
+    # Retain the route comparison format consumed by the agent compare command.
     summaries = []
-    for route, rankings_by_query in by_route.items():
-        subset = [row for row in rows if row["route"] == route]
-        summary = {"route": route, "query_count": len(subset)}
+    for overall in report["summary"]:
+        if overall["group"] != "overall":
+            continue
+        subset = [row for row in rows if row["route"] == overall["route"]]
+        summary = dict(overall)
         for field in subset[0]:
-            if field in {"route", "query_id", "exploration_stop", "submission_status",
-                         "original_submission_status", "structured_submission_status", "structured_submission_trigger"}:
-                continue
             values = [row[field] for row in subset if row[field] is not None]
-            summary[field] = sum(values) / len(values) if values else None
+            if not values or isinstance(values[0], (int, float)):
+                summary[field] = sum(values) / len(values) if values else None
         summaries.append(summary)
-        scores = defaultdict(list)
-        coverage = []
-        for pid, doc, positive, negative in evidence:
-            if pair_ids and pid not in pair_ids:
-                continue
-            rel = rankings_by_query.get(positive)
-            other = rankings_by_query.get(negative)
-            if rel is None or other is None:
-                continue
-            scores[pid].append(protocol.clipped_pmrr(rel, other, doc))
-            coverage.append(doc in rel or doc in other)
-        logic.append({"route": route, "pair_count": len(scores), "transitions": len(coverage),
-                      "pmrr_at_50_x100": 100 * sum(sum(v) / len(v) for v in scores.values()) / len(scores)
-                      if scores else None, "top50_either_side": sum(coverage) / len(coverage) if coverage else None})
-    write_csv(folder / "per_query.csv", rows)
+    logic = [{"route": row["route"], "pair_count": row["pair_count"], "transitions": row["transitions"],
+              "pmrr_at_50_x100": 100 * row["pmrr"] if row["pmrr"] is not None else None,
+              "top50_either_side": row["coverage"]}
+             for row in report["contrast"] if row["k"] == 50 and row["contrast_type"] == "overall"]
     write_csv(folder / "comparison.csv", summaries)
     write_csv(folder / "logic.csv", logic)
-    temporary = folder / "ranking.parquet.partial"
-    schema = pa.schema([("route", pa.string()), ("query_id", pa.string()),
-                        ("corpus_id", pa.string()), ("rank", pa.int32())])
-    pq.write_table(pa.Table.from_pylist(ranks, schema=schema), temporary)
-    temporary.replace(folder / "ranking.parquet")
 
 
 def positive_int(value):
@@ -471,7 +450,6 @@ def main():
     data = load_dataset(base)
     corpus, queries, dataset = data.corpus, data.queries, data.summary
     pair_sha = dataset["manifest"]["files"]["contrast_pairs/test.parquet"]["sha256"]
-    evidence = sorted(data.labels.witnesses)
     args.output.mkdir(parents=True, exist_ok=True)
     with (args.output / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -480,7 +458,7 @@ def main():
             manifest = json.loads(manifest_path.read_text())
             if manifest["dataset"] != dataset or manifest["pair_sha256"] != pair_sha:
                 raise ValueError("Evaluation dataset differs from the recorded manifest")
-            evaluate(args.output, manifest, data.labels.positive, evidence)
+            evaluate(args.output, manifest, data)
             return
         if args.system not in cfg["systems"]:
             parser.error(f"unknown retriever: {args.system}")
@@ -548,7 +526,7 @@ def main():
             "wall_seconds": elapsed,
             "queries_per_hour": 3600 * len(todo) / elapsed if todo and elapsed else None,
         })
-        evaluate(args.output, manifest, data.labels.positive, evidence)
+        evaluate(args.output, manifest, data)
 
 
 if __name__ == "__main__":

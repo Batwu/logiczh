@@ -7,7 +7,7 @@
   "source_sha256": "b35175b488ac977ce725e87ffddc1d9b95c9547f37d724c0b6e600810e2ef742",
   "files": {
     "README.md": {
-      "sha256": "2a066a1cfdea0c6da6db14fddfe6496a9c8be5a50edce1f441064662b1b74774"
+      "sha256": "0048f9fa6953c1396c18ff050c00c2808600f28c167ad0881bf8b35af6ddc2b8"
     },
     "corpus/test.parquet": {
       "sha256": "8d58208c1829fbce83c944555964b94017a0aa5df1f9642a49214b57cc43ca18",

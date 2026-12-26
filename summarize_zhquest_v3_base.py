@@ -45,6 +45,8 @@ def model_settings(spec):
 
 
 def percentage_score(value):
+    if value is None:
+        return "—"
     rounded = Decimal(str(value)).scaleb(2).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     return format(rounded if rounded else abs(rounded), ".2f")
 
@@ -89,7 +91,9 @@ def verify_metrics(path, recorded, recomputed):
             raise ValueError(f"{path}: query count mismatch for {row['group']}")
         for key in METRICS:
             value = old.get(key)
-            if not isinstance(value, (int, float)) or not math.isclose(value, row[key], abs_tol=1e-10, rel_tol=0):
+            if row[key] is None and key in old and value is None:
+                continue
+            if row[key] is None or not isinstance(value, (int, float)) or not math.isclose(value, row[key], abs_tol=1e-10, rel_tol=0):
                 raise ValueError(f"{path}: {key} mismatch for {row['group']}")
 
 
@@ -117,7 +121,7 @@ def summarize(output=OUTPUT):
                     or (name == "bm25" and config["bm25"] != original["bm25"])):
                 raise ValueError(f"{path}: Base configuration mismatch")
             ranks = checked_ranks(path.with_name("ranking.parquet"), query_ids, doc_ids, k)
-            _, summary = evaluate(ranks, doc_ids, queries, data.labels.positive, data.metadata)
+            _, summary = evaluate(ranks, doc_ids, queries, data.labels.positive, data.metadata, requested_k=k)
             verify_metrics(path, result["summary"], summary)
             details = result["details"]
             model = details.get("model", {})
@@ -149,10 +153,10 @@ def summarize(output=OUTPUT):
                      "revision": record["revision"], "input_limit": record["input_limit"], **row,
                      **{key: percentage_score(row[key]) for key in METRICS}}
                     for row in record["summary"])
-    headings = ["nDCG@10", "Recall@10", "Recall@100", "Recall@1000", "MRR@10", "MAP@100"]
+    headings = ["nDCG@10", "nDCG@50", "Recall@10", "Recall@50", "MRR@10", "MAP@100", "Recall@100", "Recall@1000"]
     lines = ["# ZhQuest 3.4 Base 统一对比", "",
              f"同一冻结语料（{len(doc_ids):,} 篇）、主查询（{len(query_ids):,} 条）、显式 qrels（{dataset['qrel_count']:,} 条）。",
-             f"从 Top-{k:,} 排名复算六项指标并核对所有分组。未标注项在指标计算中按 0 处理。",
+             f"从 Top-{k:,} 排名复算八项指标并核对所有分组。未标注项在指标计算中按 0 处理。",
              "指标以百分制展示，四舍五入保留两位小数。", "",
              "| 方法 | 输入上限 | " + " | ".join(headings) + " |",
              "|---|---|" + "---:|" * len(headings)]

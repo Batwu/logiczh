@@ -1,6 +1,6 @@
 # ZhQuest 3.4 四表发布规范
 
-[发布目录](data/releases/ZhQuest-3.4/) · [数据卡](data/releases/ZhQuest-3.4/README.md) · [校验清单](data/releases/ZhQuest-3.4/manifest.json) · [构建与验证工具](zhquest_release.py)
+[发布目录](data/releases/C-SCIR/) · [数据卡](data/releases/C-SCIR/README.md) · [校验清单](data/releases/C-SCIR/manifest.json) · [构建与验证工具](zhquest_release.py)
 
 本版对应 `data/raw/MTEB-3.4.zip` 的 Wikidata QID 修订版，SHA-256 为 `b35175b488ac977ce725e87ffddc1d9b95c9547f37d724c0b6e600810e2ef742`。同名旧包使用带领域前缀的文档 ID。构建器锁定新版指纹，避免同名覆盖导致实验不可复现。
 
@@ -51,9 +51,9 @@
 
 以 T、F 表示各查询的显式正例和负例。对每条登记边 A、B，从 T(A) 与 F(B) 的交集、T(B) 与 F(A) 的交集恢复 `(pair_id, corpus_id, true_query_id, false_query_id)`。3.4 的正例对称差比确定翻转多 10,917 条，不能代替上述交集。
 
-按项目 [pMRR 函数](agent_evaluation.py)计算单条 `(rF - rT) / max(rT, rF)`。名次从 1 开始，未进 Top-K 取 K+1。两侧均未命中时得 0，仍计入分母。先在题对内平均，再让每个题对等权参与总平均。报告参与题对、见证数量与至少一侧命中比例。ABSeeker 从数据层获取已验证的题对和见证。
+按项目 [pMRR 函数](zhquest/evaluation/contrast.py)计算单条 `(rF - rT) / max(rT, rF)`。名次从 1 开始，未进 Top-K 取 K+1。两侧均未命中时得 0，仍计入分母。先在题对内平均，再让每个题对等权参与总平均。报告参与题对、见证数量与至少一侧命中比例。ABSeeker 从数据层获取已验证的题对和见证。
 
-主表按实际请求深度计算 nDCG@10/50、Recall@10/50，可附 MRR@10、MAP@100、Recall@100/1000 和 pMRR@50/1000。未请求足够深度的指标标为不可用。按领域、模板、原子或组合、含否定与否做分组。3.4 未提供旧版推断 FALSE 的标注来源，不能由含否定推断。候选变化、执行失败与成本依赖[运行记录](ARCHITECTURE.md)，不属于发布表。
+主表按实际请求深度计算 nDCG@10/50、Recall@10/50，可附 MRR@10、MAP@100、Recall@100/1000 和 pMRR、Coverage@10/50/1000。未请求足够深度的指标标为不可用。按领域、模板、原子或组合、含否定与否和逻辑树深度做分组。3.4 未提供旧版推断 FALSE 的标注来源，不能由含否定推断。候选变化、执行失败与成本依赖[运行记录](ARCHITECTURE.md)，不属于发布表。
 
 ## 4. 构建、打包与验证
 
@@ -61,8 +61,8 @@
 
 ```bash
 python zhquest_release.py
-python zhquest_release.py --build data/raw/MTEB-3.4.zip --output dist/rebuilt/ZhQuest-3.4
-python zhquest_release.py --zip dist/ZhQuest-3.4.zip
+python zhquest_release.py --build data/raw/MTEB-3.4.zip --output dist/rebuilt/C-SCIR
+python zhquest_release.py --zip dist/C-SCIR.zip
 python -m unittest -v test_zhquest_release
 ```
 

@@ -1,10 +1,10 @@
 # ZhQuest v3 统一检索实验
 
-本分支按模型或方法统计 22 项。检索骨干和候选池的不同组合共用同一方法入口。各入口共用 [ZhQuest 3.4 四表发布版](data/releases/ZhQuest-3.4/README.md)，包含 21,514 篇文档和 3,212 条主测试查询。依赖和运行命令见[复现指南](REPRODUCE.md)。
+本分支按模型或方法统计 22 项。检索骨干和候选池的不同组合共用同一方法入口。各入口共用 [ZhQuest 3.4 四表发布版](data/releases/C-SCIR/README.md)，包含 21,514 篇文档和 3,212 条主测试查询。依赖和运行命令见[复现指南](REPRODUCE.md)。
 
 运行 `python run_experiment.py --prepare-only` 可校验四表并冻结全量查询清单。实验直接读取仓库内的发布目录，无需原始 ZIP。构建、打包与 MTEB 验证见[发布规范](DATASET_SCHEMA.md)。3.4 使用独立的结果目录，旧版排名和向量请单独保留。
 
-[三层架构设计](ARCHITECTURE.md)说明 22 项方法如何共享数据和评测、哪些执行流程需要单独保留，以及如何分阶段迁移。当前仍使用下表中的入口。
+[三层架构设计](ARCHITECTURE.md)说明 22 项方法如何共享数据和评测、哪些执行流程需要单独保留，以及如何分阶段迁移。下表中的入口均接入统一评测层。
 
 | 类别 | 模型或方法 | 入口 |
 | --- | --- | --- |
@@ -22,7 +22,7 @@
 
 LogiCoL 直接加载训练导出的 `epoch-N` 目录进行检索。运行示例见[独立评测说明](REPRODUCE.md#logicol)。
 
-ABSeeker 回放使用固定回复，正式推理需要模型服务。对比重排结果时显式传入 `--base-systems bm25 --top-k 50`，四个方法使用相同的候选池。
+ABSeeker 回放使用固定回复，正式推理需要模型服务。重排默认使用 Top-50，指定 `--base-systems bm25` 可共用一份候选池。DCI 最多返回 50 篇。
 
 ## 运行测试
 
@@ -32,3 +32,11 @@ ABSeeker 回放使用固定回复，正式推理需要模型服务。对比重�
 python -m pip install -r requirements-extended.txt
 python -m unittest discover -v
 ```
+
+## 离线复算
+
+```bash
+python -m zhquest.evaluation results --output reports/cscir-all
+```
+
+一次扫描已完成的运行，从保存的排名、逐题状态和必要的候选清单计算所有适用指标，无需加载模型。新目录中包含 `comparison.csv` 和每组实验的独立报告。主指标为 nDCG@10/50、Recall@10/50。请求深度不足时留空，正常短榜按已有结果计分。范围筛选与旧版导入见[复现指南](REPRODUCE.md#offline-evaluation)。

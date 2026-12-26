@@ -84,7 +84,7 @@ def rankings(record):
 
 
 def clipped_pmrr(rel, other, doc):
-    return paired_mrr(rel.get(doc, 51), other.get(doc, 51))
+    return paired_mrr(min(51, rel.get(doc, 51)), min(51, other.get(doc, 51)))
 
 
 def tools_for(read_mode):

@@ -39,7 +39,7 @@ class DatasetTests(unittest.TestCase):
         self.assertEqual(plain.queries, self.data.queries)
         self.assertTrue(all(set(q) == {"id", "text"} for q in plain.queries))
         self.assertTrue(all(set(d) == {"id", "title", "text"} for d in plain.corpus))
-        self.assertTrue(all(set(m) == {"template_id", "domain", "has_not"} for m in plain.metadata.values()))
+        self.assertTrue(all(set(m) == {"template_id", "domain", "has_not", "depth"} for m in plain.metadata.values()))
         for rows in (plain.queries, plain.corpus):
             ids = [item["id"] for item in rows]
             self.assertEqual(ids, sorted(set(ids)))

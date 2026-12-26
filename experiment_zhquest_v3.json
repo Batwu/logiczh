@@ -1,7 +1,7 @@
 {
   "experiment_id": "zhquest-3.4-base-bge512-qwen8192-v1",
-  "data_dir": "data/releases/ZhQuest-3.4",
-  "dataset_sha256": "664d0f6fc4b8142b6d878cbdfe87a4dd7a2b5a3496ea13ac541d85b2e25f2f85",
+  "data_dir": "data/releases/C-SCIR",
+  "dataset_sha256": "aa03e7777438915cabdbd60c7e7e438e67b49726333eb97cbe379ac9a62d238e",
   "output_dir": "results/zhquest-3.4-base-bge512-qwen8192-v1",
   "encoding_version": 2,
   "systems": ["bm25", "bge-small", "bge-large", "qwen3-0.6b", "qwen3-4b", "qwen3-8b"],

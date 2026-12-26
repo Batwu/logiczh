@@ -17,15 +17,16 @@ class UnifiedBaseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             output = root / "report"
-            dataset = {"dataset_sha256": "test-sha", "manifest": {}, "corpus_count": 2,
+            dataset = {"dataset_sha256": "test-sha", "manifest": {}, "corpus_count": 10,
                        "query_count": 1, "qrel_count": 1}
             queries = [{"id": "q"}]
-            corpus = [{"id": "d1"}, {"id": "d2"}]
+            docs = [f"d{i}" for i in range(1, 11)]
+            corpus = [{"id": doc} for doc in docs]
             gold = {"q": {"d1"}}
             metadata = {"q": {"template_id": "Q1", "domain": "book", "has_not": False}}
-            ranks = np.array([[0, 1]], dtype=np.int32)
-            _, summary = evaluate(ranks, ["d1", "d2"], queries, gold, metadata)
-            settings = {"top_k": 2, "document_format": "title\\ntext", "encoding_version": 2,
+            ranks = np.arange(10, dtype=np.int32)[None, :]
+            _, summary = evaluate(ranks, docs, queries, gold, metadata, requested_k=10)
+            settings = {"top_k": 10, "document_format": "title\\ntext", "encoding_version": 2,
                         "models": {"new": {"model_id": "new/model"}}, "bm25": {"k1": 1.2}}
             original = {**settings, "output_dir": "legacy", "systems": ["bm25", "new"], "experiment_id": "legacy"}
             extended = {**settings, "output_dir": "extended", "systems": ["bm25", "new"], "experiment_id": "extended"}
@@ -38,8 +39,8 @@ class UnifiedBaseTests(unittest.TestCase):
                 (source / "dataset.json").write_text(json.dumps(dataset))
                 result = {"system": name, "details": {}, "summary": summary, "source_sha256": "code"}
                 (folder / "metrics.json").write_text(json.dumps(result))
-                export_ranking(folder / "ranking.parquet", ranks, np.array([[1, 0]], dtype=np.float32),
-                               ["d1", "d2"], ["q"])
+                export_ranking(folder / "ranking.parquet", ranks, np.arange(10, 0, -1, dtype=np.float32)[None, :],
+                               docs, ["q"])
 
             save_result(original, "bm25")
             with (patch.object(report, "ROOT", root),

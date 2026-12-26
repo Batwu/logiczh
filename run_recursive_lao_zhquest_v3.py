@@ -15,6 +15,7 @@ import numpy as np
 import pyarrow.parquet as pq
 from scipy import sparse
 
+from zhquest.evaluation.rankings import query_state
 from zhquest.data.dataset import load_dataset
 import run_experiment as base
 from m3_retrieval import sparse_matrix
@@ -177,14 +178,15 @@ def main():
     base.atomic_json(output / 'query_inputs.json', {'atom_text': 'text', 'queries': trees})
     doc_ids = [row['id'] for row in corpus]
     ranks, scores = np.stack(ranks), np.stack(scores).astype(np.float32)
-    per_query, summary = base.evaluate(ranks, doc_ids, selected, data.labels.positive, metadata)
     ranking_path = output / 'ranking.parquet'
     base.export_ranking(ranking_path, ranks, scores, doc_ids, selected_ids)
     np.testing.assert_array_equal(checked_ranks(ranking_path, selected_ids, doc_ids, k), ranks)
     np.testing.assert_array_equal(pq.read_table(ranking_path, columns=['score'])['score'].to_numpy(), scores.ravel())
-    base.write_csv(output / 'per_query.csv', per_query)
-    base.write_csv(output / 'summary.csv', summary)
     base.write_csv(output / 'timings.csv', timings)
+    states = [query_state(row['query_id'], k, elapsed_seconds=row['compile_seconds'] + row['retrieval_seconds'])
+              for row in timings]
+    summary = base.finish_run(output, data, 'setcomp-lsr', selected_ids, k, variant='recursive-lao',
+                              states=states)['summary']
     peak_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     base.atomic_json(output / 'metrics.json', {
         'method': 'recursive-lao', 'document_feature': 'sqrt_product_for_degree_ge_2',

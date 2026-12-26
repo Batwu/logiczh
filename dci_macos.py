@@ -10,11 +10,12 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from dci_ir import DCI_RUNNER_SHA256
 from run_experiment import ROOT, file_sha
 
 SANDBOX = "/usr/bin/sandbox-exec"
+
 OFFICIAL_RUNNER = Path("scripts/bcplus_eval/run_bcplus_eval.py")
-DCI_RUNNER_SHA256 = "afffd65bec54085ec1d0993e75eccb07aad44efbb51de37a977174f6c71042f0"
 SYSTEM_READ = (
     "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/share", "/usr/lib",
     "/System", "/Library/Apple", "/private/etc", "/private/var/db/timezone",

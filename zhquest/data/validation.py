@@ -11,7 +11,7 @@ from zhquest.contracts import Labels, Witness
 from zhquest.io import file_sha as fingerprint
 
 ROOT = Path(__file__).resolve().parents[2]
-RELEASE = ROOT / "data/releases/ZhQuest-3.4"
+RELEASE = ROOT / "data/releases/C-SCIR"
 SOURCE_SHA = "b35175b488ac977ce725e87ffddc1d9b95c9547f37d724c0b6e600810e2ef742"
 COLUMNS = {
     "corpus": ["id", "title", "text"],

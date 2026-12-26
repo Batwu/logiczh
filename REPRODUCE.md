@@ -1,10 +1,30 @@
 # Reproduction on ZhQuest 3.4
 
-All [22 methods](README.md) use the checked-in [ZhQuest 3.4 release](data/releases/ZhQuest-3.4/README.md). Install `requirements.txt` and run `python run_experiment.py --prepare-only` to verify the pinned manifest, the four tables and the full query selection. See the [build and validation guide](DATASET_SCHEMA.md) for the optional raw ZIP and MTEB checks.
+All [22 methods](README.md) use the checked-in [ZhQuest 3.4 release](data/releases/C-SCIR/README.md). Install `requirements.txt` and run `python run_experiment.py --prepare-only` to verify the pinned manifest, the four tables and the full query selection. See the [build and validation guide](DATASET_SCHEMA.md) for the optional raw ZIP and MTEB checks.
 
 The collection has 21,514 documents and 3,212 queries. Only the 49,633 explicit positives count toward recall. The 186,769 explicit negatives are used with the positives to derive 51,262 confirmed transitions across 3,858 pairs. Unjudged documents receive zero gain and cannot establish a transition. Domain, template and presence of NOT are available for grouping.
 
 Use fresh 3.4 result directories and rebuild the Base document representations for the selected systems. The runners sort document and query IDs lexicographically. Each `sample.json` pins the dataset and corpus order fingerprints, seed, selected query IDs, templates, pair selection and annotation mode. Each template has its own deterministic random stream, so supported subsets match across methods.
+
+## Offline evaluation
+
+Run from the repository root with Python and PyArrow. No model weights, inference service, external checkouts or prior metric values are needed for new exports.
+
+```bash
+# Discover completed runs recursively. Choose a new report directory each time.
+python -m zhquest.evaluation results --output reports/cscir-all
+
+# Recompute a single ranking or restrict multiple runs to common templates.
+python -m zhquest.evaluation results/zhquest-3.4-base-bge512-qwen8192-v1/bm25/ranking.parquet --output reports/bm25
+python -m zhquest.evaluation "$BASE_RUN" "$ALPHA_RUN" --templates Q3 Q4 Q8 Q9 --output reports/alpha
+
+# Import an earlier 3.4 export by specifying the individual method directory.
+python -m zhquest.evaluation "$OLD_RUN" --legacy --output reports/prior
+```
+
+Keep `evaluation.json`, `queries.parquet` and `ranking.parquet` together. Rerankers also need the parent directory's `candidates.json`. A root scan includes completed runs with evaluation manifests. Explicit legacy imports require the original frozen sample, settings, per-query CSV and method-specific diagnostics or checkpoints. Only the current release and the previous 3.4 manifest with identical tables are supported. The old 3,222-query dataset is incompatible.
+
+Inspect `comparison.csv` and each run's `report.json`, `per_query.csv`, `summary.csv`, `contrast.csv` and `diagnostics.csv`. Compare identical query sets, pair selections and, for rerankers, candidate fingerprints. Separate replay from live runs. The primary scores are nDCG and Recall at 10 and 50. Supplementary metrics include MRR@10, MAP@100, Recall@100/1000, pMRR and witness coverage at 10/50/1000. An unrequested depth is blank. A valid short list has zero gain for missing positions. A failed query contributes zero and remains in the denominator. See [the protocol](ARCHITECTURE.md) for grouping and costs.
 
 ## Original Base retrieval
 
@@ -129,7 +149,7 @@ python run_dci.py --backend docker
 
 [The DCI configuration](experiment_zhquest_v3_dci.json) uses the official BRIGHT IR entry point, `gpt-5.4-nano`, high reasoning, level3, `read,bash`, and 300 turns. The host runs four queries concurrently with a 90-minute limit per query. The corpus hint describes the Chinese UTF-8 files and asks the model to satisfy all applicable query constraints. Completed runs and runs ending at a budget limit are reused when the same command is rerun. Launcher and agent errors are retried in a new attempt directory.
 
-The evaluator takes at most 20 distinct valid file paths from the final ranked list, maps them to QIDs and applies the shared nDCG@10, Recall@10 and MRR@10 functions. Queries with no valid final ranking contribute zero. Gold labels stay with the host evaluator. Native outputs use `results/zhquest-3.4-dci-macos-v1/` and container outputs use `results/zhquest-3.4-dci-v1/`. The 24-query run uses the suffix `-smoke-2-per-template`.
+The pinned upstream script stays unchanged on disk. The adapter verifies its checksum and sets both IR prompt limits to the configured depth. The evaluator takes at most 50 distinct valid paths by default and maps them to QIDs. Use a fresh directory when changing depth. Queries with no valid final ranking contribute zero. Gold labels stay with the host evaluator. Native outputs use `results/zhquest-3.4-dci-macos-v1/` and container outputs use `results/zhquest-3.4-dci-v1/`. The 24-query run uses the suffix `-smoke-2-per-template`.
 
 ## Extended Chinese Base
 
@@ -168,7 +188,7 @@ Start the full 3,212-query run manually after the smoke run exits. The full run 
 
 ## Unified Base results
 
-Run `python summarize_zhquest_v3_base.py` after Base jobs finish. It reads completed runs from the original and extended ZhQuest 3.4 Base directories and the imported `results/zhquest-3.4-qwen-cuda-4b-b2-8b-b1/` run, when present. It writes `results/zhquest-3.4-base-unified-v1/{RESULTS.md,comparison.csv,audit.json}`. It checks the release fingerprint and manifest, complete canonical query coverage, Top-1,000 rankings, and the six metrics and all groups recomputed from the rankings. The audit records the source and execution settings, including batch size. Pending and benchmark-only systems are listed separately. For duplicate systems, source priority is extended, imported CUDA, then original.
+Run `python summarize_zhquest_v3_base.py` after Base jobs finish. It reads completed runs from the original and extended ZhQuest 3.4 Base directories and the imported `results/zhquest-3.4-qwen-cuda-4b-b2-8b-b1/` run, when present. It writes `results/zhquest-3.4-base-unified-v1/{RESULTS.md,comparison.csv,audit.json}`. It checks the release fingerprint and manifest, complete canonical query coverage, Top-1,000 rankings, and the eight metrics and all groups recomputed from the rankings. The audit records the source and execution settings, including batch size. Pending and benchmark-only systems are listed separately. For duplicate systems, source priority is extended, imported CUDA, then original.
 
 Report scores in comparison tables and experiment analyses on a 100-point scale with two decimal places. Multiply the original metric by 100 and round half up. Omit the percent sign. Compute differences and comparisons from the original precision. The Base comparison Markdown and CSV use this display scale. The audit and per-run metrics retain the original precision for recomputation.
 
@@ -186,7 +206,7 @@ The runner uses the exact positive `text` of each ATOM in `queries.ast_json`. It
   --systems bge-large bge-m3-dense
 ```
 
-Keep the completed Base results, offline model weights and document vector cache available. The runner uses the device, precision, pooling, query prefix and input budget recorded for the Base. BGE-M3 uses its official dense query head and reads the dense arrays from the joint document shards. Other dense models use the existing `documents.npy` and encode only the distinct atomic texts. Plans, metrics and Top-1,000 Parquet rankings are written under `results/zhquest-3.4-itlr-annotated-v1/`, with separate directories for smoke and full evaluation. The six metric definitions match the 3.4 Base evaluator.
+Keep the completed Base results, offline model weights and document vector cache available. The runner uses the device, precision, pooling, query prefix and input budget recorded for the Base. BGE-M3 uses its official dense query head and reads the dense arrays from the joint document shards. Other dense models use the existing `documents.npy` and encode only the distinct atomic texts. Plans, metrics and Top-1,000 Parquet rankings are written under `results/zhquest-3.4-itlr-annotated-v1/`, with separate directories for smoke and full evaluation. The eight metric definitions match the 3.4 Base evaluator.
 
 ## BoolDecomposed with annotated ZhQuest 3.4 decomposition
 
@@ -265,12 +285,12 @@ Results go to `results/zhquest-3.4-logicol-v1/<epoch>-<digest>/<scope>/` by
 default. Use `--output-dir` for a specific run directory. Restart with the same
 settings to resume interrupted encoding. A changed checkpoint or query sample
 requires a separate directory. The evaluator verifies `ranking.parquet` after
-writing it. See `per_query.csv`, `summary.csv` and `metrics.json` for the Base
-metrics plus nDCG@50 and Recall@50. Scores are fractions in [0, 1].
+writing it. See `per_query.csv`, `summary.csv` and `metrics.json` for the eight shared
+retrieval metrics. Scores are fractions in [0, 1].
 
 ## Shared candidate reranking
 
-Install `requirements-extended.txt` to use the logical rerankers. The CLI defaults to the two general rerankers and Top-20. The comparisons below explicitly use BM25 Top-50. Use any completed Base system listed in the configured `systems`. The runner looks for rankings in the extended and original Base output directories. For exported runs on another machine, supply one or more `--base-dir` directories containing `dataset.json` and the per-system result folders.
+Install `requirements-extended.txt` to use the logical rerankers. The CLI defaults to the two general rerankers and Top-50. The comparisons below explicitly use BM25 Top-50. Use any completed Base system listed in the configured `systems`. The runner looks for rankings in the extended and original Base output directories. For exported runs on another machine, supply one or more `--base-dir` directories containing `dataset.json` and the per-system result folders.
 
 ```bash
 # Freeze the same 24-query Top-50 pool for all methods, without loading weights.
@@ -285,7 +305,7 @@ python run_rerank.py --base-systems bm25 --top-k 50 --output-dir results/zhquest
   --device cuda:0 --parser-device cuda:1 --methods nsir orlog
 ```
 
-Each Base and K combination freezes query IDs, corpus IDs, original order, source ranking hash, and dataset fingerprint in `candidates.json`. All selected methods rerank those exact candidates. Ties preserve Base order. `--methods base` scores the unmodified candidate order without inference. Omit `--per-template` for full evaluation and use the same `--top-k` across methods in each comparison. Each method writes per-query checkpoints, original candidate coverage, rankings, and nDCG@10, Recall@10 and MRR@10. The comparison CSV includes all completed methods sharing the frozen pool, including methods run in separate invocations. Use a separate `--output-dir` when changing a method's inference settings. Full Qwen 32B weights require a high-memory device and substantially more disk; `--parser-device` can place the parser separately from the predicate model.
+Each Base and K combination freezes query IDs, corpus IDs, original order, source ranking hash, and dataset fingerprint in `candidates.json`. All selected methods rerank those exact candidates. Ties preserve Base order. `--methods base` scores the unmodified candidate order without inference. Omit `--per-template` for full evaluation and use the same `--top-k` across methods in each comparison. Each method writes per-query checkpoints, original candidate coverage, rankings, and all applicable metrics. Recall at the pool depth must equal candidate recall. The comparison CSV includes all completed methods sharing the frozen pool, including methods run in separate invocations. Use a separate `--output-dir` when changing a method's inference settings. Full Qwen 32B weights require a high-memory device and substantially more disk; `--parser-device` can place the parser separately from the predicate model.
 
 The general-purpose baselines use BGE's pair classifier and the Qwen3 reranker's yes/no scoring template with a Chinese task instruction. Both use an 8,192-token input limit per pair. The logical adapters keep the respective core scoring procedures and use pinned Chinese models and local Chinese prompts. [NS-IR](https://github.com/xgl-git/NS-IR-main) uses Qwen2.5-32B FOL generation, BGE-large-zh token representations, exact transport, connective attention and the sum of LA and CC cosine scores. The adapter aligns connective signs to actual tokenizer offsets and uses explicit CLS vector shapes. [OrLog](https://github.com/informagi/OrLog) uses Qwen2.5-32B query parsing, Qwen2.5-7B binary predicate logits with candidate text, and ProbLog inference. Invalid OrLog parses and empty NS-IR translations fall back to the frozen Base order and are counted. These are Chinese adaptations with model and prompt substitutions.
 

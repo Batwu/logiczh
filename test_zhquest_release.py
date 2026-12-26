@@ -70,7 +70,7 @@ class ReleaseTests(unittest.TestCase):
             with ZipFile(path) as archive:
                 self.assertEqual(len(archive.namelist()), 6)
                 for name in [*release.FILES, "manifest.json"]:
-                    self.assertEqual(archive.read(f"ZhQuest-3.4/{name}"),
+                    self.assertEqual(archive.read(f"C-SCIR/{name}"),
                                      (release.RELEASE / name).read_bytes())
 
 
