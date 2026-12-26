@@ -32,6 +32,8 @@ Average per query, then weight eligible queries equally. The full release has 3,
 
 For each route, `comparison.csv` includes `positive_hit_at_50` (higher is better) and `negative_hit_at_50` (lower is better). The K=50 rows of `contrast.csv` and the `contrast` section in `report.json` break these down by contrast type as `positive_hit` and `negative_hit`. Both use all eligible witnesses as the denominator. A document found on both sides counts in both rates and once in Coverage. Read the rates alongside coverage, returned lengths and failure rates. Existing rankings need no migration.
 
+Each new run and each offline `run-*/per_pair.csv` contains one row per route and selected contrast pair with both endpoints in scope. Use `pair_id` to join the release table and `route` with either query ID to join `per_query.csv`. Full runs have 3,858 rows per route. A selection without pairs produces a header only. Unrequested cutoffs are blank. To reconstruct `contrast.csv`, average per-pair pMRR equally and weight Coverage and both directional hit rates by `transition_count`. The offline command regenerates this file for prior runs without changing their original outputs.
+
 ## Original Base retrieval
 
 Install `requirements.txt` in a Python virtual environment. The original configuration includes BM25, BGE-small, BGE-large and three Qwen3-Embedding sizes.

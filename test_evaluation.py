@@ -57,8 +57,50 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(report["contrast"][4]["negative_hit"], 0)
         output = self.root / "copy"
         self.assertEqual(score_saved(self.run, self.data, output), report)
-        for filename in ("summary.csv", "per_query.csv", "contrast.csv", "diagnostics.csv", "report.json"):
+        for filename in ("summary.csv", "per_query.csv", "per_pair.csv", "contrast.csv", "diagnostics.csv", "report.json"):
             self.assertEqual((output / filename).read_bytes(), (self.run / filename).read_bytes())
+        with (output / "per_pair.csv").open(encoding="utf-8-sig") as stream:
+            failed = next(r for r in csv.DictReader(stream) if r["pair_id"] == "q")
+        self.assertEqual(float(failed["pmrr_at_50"]), 0)
+        self.assertEqual(float(failed["positive_hit_at_50"]), 0)
+
+    def test_pair_rows_reconstruct_both_aggregate_weightings(self):
+        self.export([("a", "1", 1, None), ("b", "4", 1, None), ("b", "1", 2, None)])
+        states = [query_state("a", 1), query_state("b", 2), query_state("c", 0)]
+        report = finish_run(self.run, self.data, "test", self.ids, 1000, states=states)
+        with (self.run / "per_pair.csv").open(encoding="utf-8-sig") as stream:
+            pairs = list(csv.DictReader(stream))
+        self.assertEqual([(r["pair_id"], r["query_a"], r["query_b"], r["contrast_type"],
+                           r["transition_count"], r["route"]) for r in pairs],
+                         [("p", "a", "b", "logic", "2", "default"), ("q", "c", "b", "replace", "1", "default")])
+        for k in (10, 50, 1000):
+            self.assertEqual(float(pairs[0][f"pmrr_at_{k}"]), 0.25)
+            self.assertAlmostEqual(float(pairs[1][f"pmrr_at_{k}"]), -k / (k + 1))
+            overall = next(r for r in report["contrast"] if r["k"] == k and r["contrast_type"] == "overall")
+            self.assertAlmostEqual(overall["pmrr"], sum(float(r[f"pmrr_at_{k}"]) for r in pairs) / 2)
+            fields = ["coverage", "positive_hit", "negative_hit"] if k == 50 else ["coverage"]
+            for field in fields:
+                weighted = sum(float(r[f"{field}_at_{k}"]) * int(r["transition_count"]) for r in pairs)
+                self.assertAlmostEqual(overall[field], weighted / overall["transitions"])
+
+    def test_pair_rows_separate_routes_and_mask_unrequested_depths(self):
+        routes = ("left", "right")
+        states = [query_state(q, int(q == hit), route=route)
+                  for route, hit in zip(routes, ("a", "b")) for q in ("a", "b")]
+        write_table(self.run / "ranking.parquet",
+                    [{"route": route, "query_id": q, "corpus_id": "1", "rank": 1}
+                     for route, q in zip(routes, ("a", "b"))], RANKING_SCHEMA)
+        finish_run(self.run, self.data, "test", ["a", "b"], 20, routes=routes, states=states)
+        with (self.run / "per_pair.csv").open(encoding="utf-8-sig") as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual([(r["route"], r["pair_id"]) for r in rows], [("left", "p"), ("right", "p")])
+        self.assertAlmostEqual(float(rows[0]["pmrr_at_10"]), 5/11)
+        self.assertAlmostEqual(float(rows[1]["pmrr_at_10"]), -5/11)
+        for row in rows:
+            self.assertEqual(float(row["coverage_at_10"]), 0.5)
+            for field in ("pmrr_at_50", "pmrr_at_1000", "coverage_at_50", "coverage_at_1000",
+                          "positive_hit_at_50", "negative_hit_at_50"):
+                self.assertEqual(row[field], "")
 
     def test_depth_masks_and_fixed_gold(self):
         for k in (10, 20, 49, 50, 100, 1000):
@@ -186,6 +228,11 @@ class EvaluationTests(unittest.TestCase):
             group = next(r for r in csv.DictReader(stream) if r["k"] == "50" and r["contrast_type"] == "logic")
         self.assertEqual(group["positive_hit"], row["positive_hit_at_50"])
         self.assertEqual(group["negative_hit"], row["negative_hit_at_50"])
+        with (output / "run-001/per_pair.csv").open(encoding="utf-8-sig") as stream:
+            pair, = csv.DictReader(stream)
+        self.assertEqual(pair["pair_id"], "p")
+        self.assertEqual(pair["positive_hit_at_50"], row["positive_hit_at_50"])
+        self.assertEqual(pair["pmrr_at_1000"], "")
 
     def test_reject_invalid_ranks_scores_states_and_hashes(self):
         states = [query_state("a", 2)]
@@ -249,6 +296,10 @@ class EvaluationTests(unittest.TestCase):
         with (output / "comparison.csv").open(encoding="utf-8-sig") as stream:
             rows = list(csv.DictReader(stream))
         self.assertEqual([r["pair_count"] for r in rows], ["0", "0"])
+        with (output / "run-001/per_pair.csv").open(encoding="utf-8-sig") as stream:
+            reader = csv.DictReader(stream)
+            self.assertIn("transition_count", reader.fieldnames)
+            self.assertEqual(list(reader), [])
         self.assertEqual(rows[0]["positive_hit_at_50"], "")
         self.assertEqual(rows[0]["negative_hit_at_50"], "")
         self.assertEqual(rows[0]["query_count"], "2")

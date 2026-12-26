@@ -39,4 +39,6 @@ python -m unittest discover -v
 python -m zhquest.evaluation results --output reports/cscir-all
 ```
 
-一次扫描已完成的运行，从保存的排名、逐题状态和必要的候选清单计算所有适用指标，无需加载模型。新目录中包含 `comparison.csv` 和每组实验的独立报告。主指标为 nDCG@10/50、Recall@10/50 和 PairAcc@50。诊断表同时报告 Pair Coverage@50。后两项仅使用同一查询下的显式正负文档对，全量共 3,040 道适用查询。请求深度不足时留空，正常短榜按已有结果计分。范围筛选与旧版导入见[复现指南](REPRODUCE.md#offline-evaluation)。
+一次扫描已完成的运行，从保存的排名、逐题状态和必要的候选清单计算所有适用指标，无需加载模型。新目录中包含 `comparison.csv` 和每组实验的独立报告。查看 `per_query.csv` 可定位单条查询，查看 [`per_pair.csv`](ARCHITECTURE.md#逐对照关系明细) 可定位每个对照题对的 pMRR、Coverage 和正负向命中率。
+
+主指标为 nDCG@10/50、Recall@10/50 和 PairAcc@50。诊断表同时报告 Pair Coverage@50。后两项仅使用同一查询下的显式正负文档对，全量共 3,040 道适用查询。请求深度不足时留空，正常短榜按已有结果计分。范围筛选与旧版导入见[复现指南](REPRODUCE.md#offline-evaluation)。

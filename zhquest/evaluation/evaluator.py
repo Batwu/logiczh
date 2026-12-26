@@ -4,7 +4,7 @@ import json
 import pyarrow.parquet as pq
 
 from zhquest.io import atomic_json, digest, file_sha
-from .contrast import contrast_scores
+from .contrast import evaluate_contrasts
 from .diagnostics import diagnostics
 from .grouping import summarize
 from .metrics import metrics_for_ranking, pool_metrics
@@ -80,7 +80,7 @@ def evaluate_files(folder, data, output, manifest, states, templates=None):
               "query_ids_sha256": digest(sorted(ids)),
               "templates": sorted({data.metadata[q]["template_id"] for q in ids}, key=lambda t: int(t[1:])),
               "summary": [], "contrast": [], "diagnostics": []}
-    all_rows = []
+    all_rows, pair_rows = [], []
     for route in manifest["routes"]:
         rows, rankings, failed = [], {}, set()
         for qid in ids:
@@ -101,11 +101,12 @@ def evaluate_files(folder, data, output, manifest, states, templates=None):
                 if not is_failed and k in (10, 50, 100, 1000) and scores[f"recall_at_{k}"] != scores["candidate_recall"]:
                     raise ValueError("Reranking changed candidate recall")
             rows.append({**state, **data.metadata[qid], "gold_count": len(gold), **scores})
-        contrasts = contrast_scores(rankings, data.labels, k, pairs, failed)
+        contrasts, details = evaluate_contrasts(rankings, data.labels, k, pairs, failed)
+        pair_rows.extend({"route": route, **row} for row in details)
         summary = summarize(rows)
         diag = diagnostics(rows, k, None if templates else manifest["elapsed_seconds"])
         for key, group in (("summary", summary), ("diagnostics", [diag]), ("contrast", contrasts)):
             report[key].extend({"route": route, **row} for row in group)
         all_rows.extend(rows)
-    write_report(output, report, all_rows)
+    write_report(output, report, all_rows, pair_rows)
     return report

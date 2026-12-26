@@ -60,7 +60,7 @@ zhquest/
     rankings.py          # 排名与状态读写、合法性检查
     legacy.py            # 只读导入有冻结样本的旧 3.4 结果
     grouping.py          # 查询分组、模板宏平均
-    contrast.py          # 题对 pMRR、见证覆盖率与正负向命中率
+    contrast.py          # 对照题对明细与汇总，计算 pMRR、见证覆盖率与正负向命中率
     metrics.py           # 全库和候选池内的排序指标
     diagnostics.py       # 候选覆盖、逻辑诊断、智能体成本与失败率
     reports.py           # 逐题与汇总报告写入
@@ -183,9 +183,27 @@ logicol/                 # 保留独立训练、导出和训练数据依赖
 
 两侧都命中时，正负向各计一次。两侧均未命中时仍保留该见证。正常短榜按实际结果计算，失败侧按未命中处理，另一侧独立判断。请求深度不足 50 或没有适用见证时，两个命中率均留空。低 Negative Hit 也可能来自短榜或执行失败，应结合 Positive Hit、Coverage、平均返回数和失败率解读。
 
+#### 逐对照关系明细
+
+每个运行在生成排名或离线复算后写出 `per_pair.csv`。每个 `(route, pair_id)` 组合占一行，按运行清单的路径顺序和题对 ID 升序排列。全量每条路径 3,858 行，合计 51,262 条见证。抽样或按模板筛选后仅保留查询两端都在范围内的已选题对。没有适用题对时仅写表头。
+
+| 字段 | 含义 |
+| --- | --- |
+| `pair_id`、`query_a`、`query_b`、`contrast_type` | 沿用发布表的题对 ID、端点顺序和对照类型。正负方向由每篇见证文档的标注确定 |
+| `transition_count` | 该题对全部明确翻转的见证数，包含两侧均未命中的见证 |
+| `pmrr_at_10`、`pmrr_at_50`、`pmrr_at_1000` | 该题对内的见证 pMRR 均值 |
+| `coverage_at_10`、`coverage_at_50`、`coverage_at_1000` | 该题对内至少一侧命中的见证比例 |
+| `positive_hit_at_50`、`negative_hit_at_50` | 该题对内正向、负向查询分别命中的见证比例 |
+| `route` | 排名路径，可与 `per_query.csv` 的路径和查询 ID 联合关联两端的状态和指标 |
+
+请求深度不足的列留空。复核 `contrast.csv` 时，先按路径、对照类型和 K 选取相应明细，整体组取全部类型。pMRR 对各题对直接求均值。Coverage 与两个方向的命中率用 `sum(指标 × transition_count) / sum(transition_count)` 还原。两份报告共用同一批见证计数。单个查询内部的正负文档配对仍记录在 `per_query.csv`。
+
+#### 输出文件
+
 | 输出 | 内容 |
 | --- | --- |
 | `per_query.csv`、`summary.csv` | 逐题状态、分组信息、正例数和指标，以及各分组的查询数、配对分母和含 PairAcc@50 的指标均值 |
+| `per_pair.csv` | 每条路径的逐对照题对指标及见证数 |
 | `contrast.csv` | 按路径、类别和 K 的题对数、见证数、pMRR 和 Coverage。仅 K=50 行计算 `positive_hit` 和 `negative_hit` |
 | `diagnostics.csv` | Pair Coverage@50、配对分母、平均返回数、空榜和不足 10/50 的比例、失败与回退率。按可用记录汇总耗时、调用、访问、token、候选覆盖和集合排除统计。批处理摊销时间与实测单题时间分列 |
 | `report.json` | 评测版本、输入、实际范围摘要及以上汇总。原入口的 `metrics.json` 等文件继续供原流程使用 |

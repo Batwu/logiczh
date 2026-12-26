@@ -20,6 +20,13 @@ def paired_mrr(relevant_rank, nonrelevant_rank):
 
 
 def contrast_scores(rankings, labels, requested_k, pair_ids=None, failed=()):
+    """Return the original grouped view for callers that only need the summary."""
+    summary, _ = evaluate_contrasts(rankings, labels, requested_k, pair_ids, failed)
+    return summary
+
+
+def evaluate_contrasts(rankings, labels, requested_k, pair_ids=None, failed=()):
+    """Compute grouped and per-pair metrics from the same witness counts."""
     selected = set(pair_ids) if pair_ids is not None else None
     pairs = {pid: p for pid, p in labels.pairs.items()
              if p["query_a"] in rankings and p["query_b"] in rankings and (selected is None or pid in selected)}
@@ -36,11 +43,15 @@ def contrast_scores(rankings, labels, requested_k, pair_ids=None, failed=()):
         raise ValueError("Missing confirmed pair witnesses")
     positions = {q: {} if q in failed else {d: i for i, d in enumerate(rankings[q][:1000], 1) if d in docs}
                  for q, docs in needed.items()}
+    details = {}
+    for pid in sorted(pairs):
+        pair = pairs[pid]
+        details[pid] = {"pair_id": pid, "query_a": pair["query_a"], "query_b": pair["query_b"],
+                        "contrast_type": pair["contrast_type"], "transition_count": len(witnesses[pid])}
     output = []
     for k in (10, 50, 1000):
         groups = defaultdict(list)
-        for pid in sorted(pairs):
-            pair = pairs[pid]
+        for pid, row in details.items():
             scores = []
             covered = positive_hits = negative_hits = 0
             for doc, a, b in witnesses[pid]:
@@ -53,7 +64,12 @@ def contrast_scores(rankings, labels, requested_k, pair_ids=None, failed=()):
                 # An execution failure must not earn credit for demoting a document.
                 scores.append(0.0 if a in failed or b in failed else paired_mrr(rt, rf))
             item = _PairStats(fmean(scores), len(scores), covered, positive_hits, negative_hits)
-            for group in ("overall", pair["contrast_type"]):
+            row[f"pmrr_at_{k}"] = item.pmrr if k <= requested_k else None
+            row[f"coverage_at_{k}"] = item.covered / item.transitions if k <= requested_k else None
+            if k == 50:
+                row["positive_hit_at_50"] = item.positive_hits / item.transitions if k <= requested_k else None
+                row["negative_hit_at_50"] = item.negative_hits / item.transitions if k <= requested_k else None
+            for group in ("overall", row["contrast_type"]):
                 groups[group].append(item)
         for group in ("overall", "logic", "replace", "add_remove"):
             items = groups[group]
@@ -65,4 +81,4 @@ def contrast_scores(rankings, labels, requested_k, pair_ids=None, failed=()):
                            "coverage": sum(item.covered for item in items) / total if available else None,
                            "positive_hit": sum(item.positive_hits for item in items) / total if hits_available else None,
                            "negative_hit": sum(item.negative_hits for item in items) / total if hits_available else None})
-    return output
+    return output, list(details.values())
