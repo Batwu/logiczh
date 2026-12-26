@@ -33,8 +33,8 @@
 
 - AND 和 OR 使用 `left`、`right`，NOT 使用 `arg`。保留原顺序和嵌套。逻辑表达式、叶子路径、原子数量、深度、运算符及否定作用域均由树派生。
 - 以稳定的 `atom` 关联正向原子题面。1,347 条来自原子查询表，另 4 条来自仅用于 Q1 的原题。已有 262 条重叠题面逐字一致。共 1,351 个原子，8,227 次引用。否定只由树表达。
-- 不发布属性编号、属性值、紧凑表示或源码中的旧模板。现有 ITLR、BoolDecomposed、Set-Comp LSR、递归 LAO 入口仍服务旧版。迁移时应读取叶子 `text`，不得按词序重建树或从自然语言猜测标准属性值。
-- 旧版 DIFF 与新版 NOT 的映射须按方法验证。布尔等价变换可能改变数值打分。3.4 中 Q2 有 312 条，Q3/Q4/Q8/Q9 共 1,176 条。原子查询是分解输入，不追加至主评测查询。
+- 不发布属性编号、属性值、紧凑表示或源码中的旧模板。ITLR、BoolDecomposed、Set-Comp LSR 和递归 LAO 直接读取叶子 `text`，编码器按各自设置添加查询前缀。
+- ITLR 按原始 NOT 作用域和嵌套打分。[集合转换](zhquest/data/annotations.py)只用于采用 DIFF 的方法。Q9 排除两个条件的并集，Q10 排除交集。3.4 中 Q2 有 312 条，Q3/Q4/Q8/Q9 共 1,176 条。原子查询是分解输入，不追加至主评测查询。
 
 ## 3. 评测与对照
 
@@ -51,7 +51,7 @@
 
 以 T、F 表示各查询的显式正例和负例。对每条登记边 A、B，从 T(A) 与 F(B) 的交集、T(B) 与 F(A) 的交集恢复 `(pair_id, corpus_id, true_query_id, false_query_id)`。3.4 的正例对称差比确定翻转多 10,917 条，不能代替上述交集。
 
-按项目 [pMRR 函数](agent_evaluation.py#L31)计算单条 `(rF - rT) / max(rT, rF)`。名次从 1 开始，未进 Top-K 取 K+1。两侧均未命中时得 0，仍计入分母。先在题对内平均，再让每个题对等权参与总平均。报告参与题对、见证数量与至少一侧命中比例。旧版基于正例推断见证的代码需另行适配。
+按项目 [pMRR 函数](agent_evaluation.py)计算单条 `(rF - rT) / max(rT, rF)`。名次从 1 开始，未进 Top-K 取 K+1。两侧均未命中时得 0，仍计入分母。先在题对内平均，再让每个题对等权参与总平均。报告参与题对、见证数量与至少一侧命中比例。ABSeeker 从数据层获取已验证的题对和见证。
 
 主表按实际请求深度计算 nDCG@10/50、Recall@10/50，可附 MRR@10、MAP@100、Recall@100/1000 和 pMRR@50/1000。未请求足够深度的指标标为不可用。按领域、模板、原子或组合、含否定与否做分组。3.4 未提供旧版推断 FALSE 的标注来源，不能由含否定推断。候选变化、执行失败与成本依赖[运行记录](ARCHITECTURE.md)，不属于发布表。
 
@@ -75,4 +75,4 @@ python -m pip install mteb==2.28.18 datasets==3.6.0 pyarrow==26.0.0
 HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 python zhquest_release.py --mteb
 ```
 
-该检查使用 MTEB 的 `RetrievalDatasetLoader` 加载三表，核对每一行及所有 0/1 判断，另用 Hugging Face Datasets 读取题对配置。用人为构造的已知排序验证全部 3,212 题的 nDCG 和 Recall 在 10、50 的 12,848 个数值。这是格式及计分兼容性检查，不是检索模型的成绩。现有 22 项模型实验仍使用旧版配置。
+该检查使用 MTEB 的 `RetrievalDatasetLoader` 加载三表，核对每一行及所有 0/1 判断，另用 Hugging Face Datasets 读取题对配置。用人为构造的已知排序验证全部 3,212 题的 nDCG 和 Recall 在 10、50 的 12,848 个数值。这是格式及计分兼容性检查，不是检索模型的成绩。各实验入口均使用同一份四表数据，由[数据层](zhquest/data/dataset.py)分离文本、可选标注和评测标签。

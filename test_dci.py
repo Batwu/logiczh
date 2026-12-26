@@ -67,7 +67,7 @@ class DCITests(unittest.TestCase):
                 self.assertEqual(record, run_query(root / "runs", query, root / "corpus", "test-image", config))
                 self.assertEqual(launch.call_count, 1)
             score_run(root, [record], {"Q1", "Q2"}, {query["id"]: {"Q2"}}, {
-                query["id"]: {"template_id": "Q1", "domain": "book", "gold_depends_on_inferred_false": False},
+                query["id"]: {"template_id": "Q1", "domain": "book", "has_not": False},
             }, 20)
             self.assertEqual(pq.read_table(root / "ranking.parquet")["corpus_id"].to_pylist(), ["Q2", "Q1"])
             metrics = json.loads((root / "metrics.json").read_text())

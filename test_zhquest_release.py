@@ -9,6 +9,7 @@ from zipfile import ZipFile
 import pyarrow as pa
 
 import zhquest_release as release
+from zhquest.data.validation import validate_tables
 
 
 class ReleaseTests(unittest.TestCase):
@@ -60,7 +61,7 @@ class ReleaseTests(unittest.TestCase):
         first, second = pairs[:2]
         second.update(query_a=first["query_b"], query_b=first["query_a"])
         with self.assertRaisesRegex(ValueError, "Duplicate edge"):
-            release.validate_tables({**self.tables, "contrast_pairs": pa.Table.from_pylist(pairs)})
+            validate_tables({**self.tables, "contrast_pairs": pa.Table.from_pylist(pairs)})
 
     def test_archive_contains_exactly_six_files(self):
         with tempfile.TemporaryDirectory() as tmp:

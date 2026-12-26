@@ -12,6 +12,7 @@ import pyarrow.parquet as pq
 import torch
 
 import run_logicol_zhquest_v3 as runner
+from zhquest.contracts import Dataset, Labels
 from logicol.objective import encode
 from logicol.train import export
 
@@ -39,8 +40,8 @@ def dataset():
     queries = [{"id": "a", "text": "甲"}, {"id": "b", "text": "乙 导演"}, {"id": "c", "text": "丙"}]
     gold = {"a": {"d1"}, "b": {"d1", "d2"}, "c": {"d3"}}
     meta = {q: {"template_id": "Q1" if q == "a" else "Q2",
-                "gold_depends_on_inferred_false": q == "b"} for q in gold}
-    return docs, queries, gold, meta, {"archive_sha256": "test"}
+                "domain": "film", "has_not": q == "b"} for q in gold}
+    return Dataset(docs, queries, meta, Labels(gold, {}, {}, set()), {"dataset_sha256": "test", "corpus_ids_sha256": "docs"})
 
 
 class LogiCoLRetrievalTests(unittest.TestCase):
@@ -58,7 +59,7 @@ class LogiCoLRetrievalTests(unittest.TestCase):
         with torch.inference_mode():
             return encode(self.model, tokens).numpy()
 
-    @patch.object(runner.base, "prepare_dataset", side_effect=lambda _: dataset())
+    @patch.object(runner, "load_dataset", side_effect=lambda _: dataset())
     def test_training_parity_ranking_and_resume(self, _):
         out = self.path / "full"
         runner.run(self.checkpoint, out, "cpu", batch_size=2)
@@ -87,7 +88,7 @@ class LogiCoLRetrievalTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "new --output-dir"):
             runner.run(self.checkpoint, out, "cpu")
 
-    @patch.object(runner.base, "prepare_dataset", side_effect=lambda _: dataset())
+    @patch.object(runner, "load_dataset", side_effect=lambda _: dataset())
     def test_shards_empty_instruction_and_sample(self, _):
         folder = self.path / "epoch-10"
         export(self.model, self.tokenizer, folder, False, 0, SimpleNamespace(instruction="", max_length=8))
@@ -114,7 +115,8 @@ class LogiCoLRetrievalTests(unittest.TestCase):
                 runner.read_export(self.checkpoint)
 
     def test_cutoffs_and_template_macro(self):
-        _, queries, _, meta, _ = dataset()
+        data = dataset()
+        queries, meta = data.queries, data.metadata
         gold = {"a": {49, 50}, "b": {0}, "c": {50}}
         ranks = np.tile(np.arange(51), (3, 1))
         rows, summary = runner.evaluate(ranks, list(range(51)), queries, gold, meta)
@@ -123,7 +125,7 @@ class LogiCoLRetrievalTests(unittest.TestCase):
         self.assertEqual(rows[0]["recall_at_50"], .5)
         self.assertAlmostEqual(rows[0]["ndcg_at_50"], 1 / math.log2(51) / (1 + 1 / math.log2(3)))
         self.assertEqual(groups["Q2"]["ndcg_at_50"], .5)
-        self.assertEqual(groups["depends_on_inferred_false"]["recall_at_50"], 1)
+        self.assertEqual(groups["with_negation"]["recall_at_50"], 1)
         self.assertAlmostEqual(groups["template_macro_Q1_Q12"]["ndcg_at_50"], (rows[0]["ndcg_at_50"] + .5) / 2)
 
 

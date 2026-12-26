@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Recursive LAO with dynamic high-order document features on ZhQuest v3."""
+"""Recursive LAO with dynamic high-order document features on ZhQuest 3.4."""
 import argparse
 from collections import defaultdict
 from importlib.metadata import version
@@ -15,16 +15,16 @@ import numpy as np
 import pyarrow.parquet as pq
 from scipy import sparse
 
+from zhquest.data.dataset import load_dataset
 import run_experiment as base
-import run_itlr_zhquest_v3 as itlr
 from m3_retrieval import sparse_matrix
-from run_booldecomposed_zhquest_v3 import load_plans
-from zhquest_common import select_queries
-from run_setcomp_lsr_zhquest_v3 import SYSTEM, compact_trees, read_documents, terms
+from zhquest.data.annotations import set_trees
+from zhquest.data.sampling import freeze_sample, select_queries
+from run_setcomp_lsr_zhquest_v3 import SYSTEM, read_documents, terms
 from summarize_zhquest_v3_base import checked_ranks
 
 
-OUTPUT = base.ROOT / 'results/zhquest-v3-recursive-lao-v1'
+OUTPUT = base.ROOT / 'results/zhquest-3.4-recursive-lao-v1'
 LOG = logging.getLogger(__name__)
 
 
@@ -78,7 +78,7 @@ def reference_scores(query, documents):
 def document_index(source, details, corpus, query_count, vocab, dataset):
     doc_ids = [row['id'] for row in corpus]
     signature = details['document_cache_signature']
-    manifest = {'archive_sha256': dataset['archive_sha256'], 'source_signature': signature,
+    manifest = {'dataset_sha256': dataset['dataset_sha256'], 'source_signature': signature,
                 'model': details['model'], 'document_ids': doc_ids, 'shape': [len(doc_ids), vocab]}
     folder = OUTPUT / 'index' / base.digest(manifest)
     path, metadata_path = folder / 'documents.csc.npz', folder / 'manifest.json'
@@ -119,19 +119,20 @@ def main():
     from FlagEmbedding import BGEM3FlagModel
 
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
-    config = base.load_config(itlr.EXTENDED_CONFIG)
-    corpus, queries, gold, metadata, dataset = base.prepare_dataset(config)
-    plan_path = itlr.OUTPUT / 'full/plans.json'
-    plans, _ = load_plans(plan_path, dataset, queries, metadata)
+    config = base.load_config('experiment_zhquest_v3_extended.json')
+    data = load_dataset(config, annotated=True)
+    corpus, queries, metadata, dataset = data.corpus, data.queries, data.metadata, data.summary
     selected = select_queries(queries, metadata, args.per_template, config['seed'])
     selected_ids = [query['id'] for query in selected]
-    selected_set = set(selected_ids)
-    trees = compact_trees([plan for plan in plans if plan['query_id'] in selected_set], metadata)
+    trees = set_trees(selected, data.annotations)
+    smoke = args.per_template is not None
+    output = OUTPUT / (f'smoke-{args.per_template}-per-template' if smoke else 'full')
+    freeze_sample(output, data, selected, config['seed'], args.per_template)
     source = base.ROOT / config['output_dir']
     stored = json.loads((source / 'dataset.json').read_text())
     details = json.loads((source / SYSTEM / 'metrics.json').read_text())['details']
     model_path, lock = base.resolve_model(SYSTEM, config['models'][SYSTEM], offline=True)
-    if (any(stored[key] != dataset[key] for key in ('archive_sha256', 'manifest'))
+    if (stored != dataset
             or details['model'] != lock or details['FlagEmbedding'] != version('FlagEmbedding')
             or details['mode'] != 'sparse' or details['query_count'] != len(queries)
             or details['document_count'] != len(corpus)):
@@ -153,7 +154,6 @@ def main():
              for text, row in zip(texts, rows, strict=True)}
     encoding_seconds = perf_counter() - started
 
-    smoke = args.per_template is not None
     k = config['top_k']
     ranks, scores, timings = [], [], []
     for number, qid in enumerate(selected_ids, start=1):
@@ -174,12 +174,10 @@ def main():
         if smoke or number % 100 == 0:
             LOG.info('Scored %d/%d queries over the full corpus', number, len(selected_ids))
 
-    output = OUTPUT / (f'smoke-{args.per_template}-per-template' if smoke else 'full')
-    output.mkdir(parents=True, exist_ok=True)
-    base.atomic_json(output / 'query_inputs.json', {'atom_text': 'compact', 'queries': trees})
+    base.atomic_json(output / 'query_inputs.json', {'atom_text': 'text', 'queries': trees})
     doc_ids = [row['id'] for row in corpus]
     ranks, scores = np.stack(ranks), np.stack(scores).astype(np.float32)
-    per_query, summary = base.evaluate(ranks, doc_ids, selected, gold, metadata)
+    per_query, summary = base.evaluate(ranks, doc_ids, selected, data.labels.positive, metadata)
     ranking_path = output / 'ranking.parquet'
     base.export_ranking(ranking_path, ranks, scores, doc_ids, selected_ids)
     np.testing.assert_array_equal(checked_ranks(ranking_path, selected_ids, doc_ids, k), ranks)
@@ -190,7 +188,7 @@ def main():
     peak_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     base.atomic_json(output / 'metrics.json', {
         'method': 'recursive-lao', 'document_feature': 'sqrt_product_for_degree_ge_2',
-        'dataset_sha256': dataset['archive_sha256'], 'itlr_plans_sha256': base.file_sha(plan_path),
+        'dataset_sha256': dataset['dataset_sha256'],
         'query_inputs_sha256': base.file_sha(output / 'query_inputs.json'), 'model': lock, 'device': device,
         'document_cache_signature': signature, 'reused_document_vectors': len(doc_ids), 'reused_csc_index': index_reused,
         'query_count': len(selected), 'unique_atom_texts': len(texts), 'top_k': k, 'ranking_rows_verified': ranks.size,

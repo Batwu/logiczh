@@ -6,7 +6,7 @@ import numpy as np
 import pyarrow.parquet as pq
 
 from logic_composition import atom, binary
-from run_booldecomposed_zhquest_v3 import export_and_verify, score_queries
+from run_booldecomposed_zhquest_v3 import evaluate_removals, export_and_verify, score_queries
 
 
 class BoolDecomposedTests(unittest.TestCase):
@@ -17,7 +17,9 @@ class BoolDecomposedTests(unittest.TestCase):
         }
         tree = binary('DIFF', atom('A'), atom('B'))
         ranks, scores, rows = score_queries({'q': tree}, similarities, [{'id': 'q'}],
-                                            list('abcdef'), {'q': {'b', 'c'}}, k=2, smoke=True)
+                                            list('abcdef'), k=2, smoke=True)
+        self.assertEqual(rows[0]['removed_ids'], ['b', 'd'])
+        evaluate_removals(rows, {'q': {'b', 'c'}})
         np.testing.assert_array_equal(ranks[0], [2, 0])
         np.testing.assert_allclose(scores[0], [.6, .5])
         self.assertEqual(rows[0]['removed_by_difference'], 2)

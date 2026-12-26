@@ -1,7 +1,7 @@
 {
   "extends": "experiment_zhquest_v3.json",
-  "experiment_id": "zhquest-v3-base-extended-v1",
-  "output_dir": "results/zhquest-v3-base-extended-v1",
+  "experiment_id": "zhquest-3.4-base-extended-v1",
+  "output_dir": "results/zhquest-3.4-base-extended-v1",
   "systems": ["bge-m3-sparse", "bge-m3-dense", "bge-m3-colbert", "bge-base", "m-e5-large-instruct", "gte-qwen2-1.5b"],
   "models": {
     "bge-m3-sparse": {

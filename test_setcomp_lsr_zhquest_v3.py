@@ -4,7 +4,7 @@ import numpy as np
 from scipy.sparse import csr_matrix
 
 from logic_composition import atom, binary
-from run_setcomp_lsr_zhquest_v3 import compact_trees, compose, cpt_scores, explicit_cpt, supported_queries
+from run_setcomp_lsr_zhquest_v3 import compose, cpt_scores, explicit_cpt, supported_queries
 
 
 class SetCompTests(unittest.TestCase):
@@ -21,22 +21,6 @@ class SetCompTests(unittest.TestCase):
         trees['Q9'] = trees['Q8']
         with self.assertRaisesRegex(ValueError, 'Q9 expected tree shape'):
             supported_queries(queries, metadata, trees)
-
-    def test_compact_leaves_preserve_the_scope_and_qualifiers_are_checked(self):
-        source = binary('DIFF', {'op': 'ATOM', 'atom': 'genre'}, binary('OR',
-            {'op': 'ATOM', 'atom': 'author'}, {'op': 'ATOM', 'atom': 'year'}))
-        definitions = {
-            'A': {'atom_id': 'genre', 'property_id': 'P136', 'value_name': '大众科学', 'scope': {}},
-            'B': {'atom_id': 'author', 'property_id': 'P50', 'value_name': '史蒂芬·霍金', 'scope': {}},
-            'C': {'atom_id': 'year', 'property_id': 'P577', 'value_name': '公历2000年', 'scope': {}},
-        }
-        plans = [{'query_id': 'q', 'ast': source}]
-        metadata = {'q': {'domain': 'book', 'atom_definitions': definitions}}
-        self.assertEqual(compact_trees(plans, metadata)['q'], binary('DIFF', atom('体裁：大众科学'),
-            binary('OR', atom('作者：史蒂芬·霍金'), atom('首次出版或发行时间：公历2000年'))))
-        definitions['C']['scope']['qualifiers'] = {'role': 'example'}
-        with self.assertRaisesRegex(ValueError, 'cannot represent qualifiers'):
-            compact_trees(plans, metadata)
 
     def test_conditional_subtraction_preserves_shared_positive_weight(self):
         vectors = {k: csr_matrix([values], dtype=np.float32)

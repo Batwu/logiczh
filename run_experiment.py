@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import importlib.metadata
 import json
 import logging
@@ -13,10 +12,8 @@ import os
 import platform
 import re
 import sys
-import tempfile
 import time
-import zipfile
-from collections import Counter, defaultdict
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -33,34 +30,16 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from zhquest.data.dataset import load_dataset
+from zhquest.data.sampling import freeze_sample, select_queries
+from zhquest.io import atomic_json, digest, file_sha
+
 LOG = logging.getLogger("experiment")
 METRICS = ("ndcg_at_10", "recall_at_10", "recall_at_100", "recall_at_1000", "mrr_at_10", "map_at_100")
 
 
 def now():
     return datetime.now(timezone.utc).isoformat()
-
-
-def digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-
-
-def file_sha(path):
-    h = hashlib.sha256()
-    with Path(path).open("rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def atomic_json(path, value):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".partial", dir=path.parent)
-    os.close(fd)
-    temp = Path(name)
-    temp.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
-    temp.replace(path)
 
 
 def write_csv(path, rows):
@@ -73,72 +52,6 @@ def write_csv(path, rows):
         writer.writeheader()
         writer.writerows(rows)
     temp.replace(path)
-
-
-def prepare_dataset(config):
-    archive = ROOT / config["dataset_zip"]
-    target = ROOT / config["data_dir"]
-    with zipfile.ZipFile(archive) as z:
-        manifests = [name for name in z.namelist() if re.fullmatch(r"[^/]+/manifest\.json", name)]
-        if len(manifests) != 1:
-            raise ValueError("Expected one dataset manifest under the archive root directory")
-        manifest_path = manifests[0]
-        prefix = manifest_path.removesuffix("manifest.json")
-        manifest = json.loads(z.read(manifest_path))
-        if manifest.get("archive_prefix", prefix) != prefix:
-            raise ValueError("Dataset manifest archive prefix mismatch")
-        validation = json.loads(z.read(prefix + "validation.json"))
-        if not validation.get("passed"):
-            raise ValueError("Dataset's export validation did not pass")
-        # Extract only declared files, after checking their content fingerprints.
-        for relative, expected_sha in manifest["files_sha256"].items():
-            path = target / relative
-            if not path.resolve().is_relative_to(target.resolve()):
-                raise ValueError("Unsafe archive path")
-            if path.is_file() and file_sha(path) == expected_sha:
-                continue
-            content = z.read(prefix + relative)
-            if hashlib.sha256(content).hexdigest() != expected_sha:
-                raise ValueError(f"Archive fingerprint mismatch: {relative}")
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(content)
-        atomic_json(target / "manifest.json", manifest)
-        atomic_json(target / "validation.json", validation)
-
-    corpus = sorted(pq.read_table(target / "corpus/test.parquet").to_pylist(), key=lambda r: r["id"])
-    queries = sorted(pq.read_table(target / "queries/test.parquet").to_pylist(), key=lambda r: r["id"])
-    qrels = pq.read_table(target / "qrels/test.parquet").to_pylist()
-    metadata = {r["query_id"]: r for r in map(json.loads, (target / "metadata/query_metadata.jsonl").read_text().splitlines())}
-    doc_ids = [r["id"] for r in corpus]
-    query_ids = [r["id"] for r in queries]
-    if len(set(doc_ids)) != len(doc_ids) or len(set(query_ids)) != len(query_ids):
-        raise ValueError("Duplicate document or query IDs")
-    if set(query_ids) != set(metadata):
-        raise ValueError("Query metadata coverage mismatch")
-    gold = defaultdict(set)
-    doc_set = set(doc_ids)
-    for r in qrels:
-        if r["query-id"] not in metadata or r["corpus-id"] not in doc_set or r["score"] != 1:
-            raise ValueError("Invalid qrel")
-        gold[r["query-id"]].add(r["corpus-id"])
-    if sum(map(len, gold.values())) != len(qrels):
-        raise ValueError("Duplicate qrels")
-    for q in queries:
-        m = metadata[q["id"]]
-        if q["text"] != m["canonical_query"] or gold[q["id"]] != set(m["gold_qids"]):
-            raise ValueError(f"Metadata/Parquet mismatch: {q['id']}")
-    counts = manifest["counts"]
-    if (len(corpus), len(queries), len(qrels)) != (counts["corpus"], counts["queries"], counts["qrels"]):
-        raise ValueError("Manifest counts mismatch")
-    summary = {
-        "archive_sha256": file_sha(archive), "manifest": manifest,
-        "corpus_count": len(corpus), "query_count": len(queries), "qrel_count": len(qrels),
-        "inferred_false_queries": sum(m["gold_depends_on_inferred_false"] for m in metadata.values()),
-        "zero_gold_without_inferred_false": sum(m["gold_count_without_inferred_false"] == 0 for m in metadata.values()),
-        "input_validation": "All declared SHA-256 hashes and query/Gold metadata matches verified",
-    }
-    LOG.info("Dataset verified: %s documents, %s queries, %s positive qrels", len(corpus), len(queries), len(qrels))
-    return corpus, queries, gold, metadata, summary
 
 
 def top_indices(scores, k):
@@ -461,15 +374,17 @@ def evaluate(ranks, doc_ids, queries, gold, metadata):
     rows = []
     for i, q in enumerate(queries):
         qid, m = q["id"], metadata[q["id"]]
-        row = {"query_id": qid, "template_id": m["template_id"], "gold_count": len(gold[qid]),
-               "gold_depends_on_inferred_false": m["gold_depends_on_inferred_false"]}
+        row = {"query_id": qid, "template_id": m["template_id"], "domain": m["domain"], "gold_count": len(gold[qid]),
+               "has_not": m["has_not"]}
         row.update(metrics_for_ranking([doc_ids[j] for j in ranks[i]], gold[qid]))
         rows.append(row)
     summary = []
     groups = {"overall": rows, "atomic_Q1": [r for r in rows if r["template_id"] == "Q1"],
               "compositional_Q2_Q12": [r for r in rows if r["template_id"] != "Q1"],
-              "depends_on_inferred_false": [r for r in rows if r["gold_depends_on_inferred_false"]],
-              "without_inferred_false_dependency": [r for r in rows if not r["gold_depends_on_inferred_false"]]}
+              "with_negation": [r for r in rows if r["has_not"]],
+              "without_negation": [r for r in rows if not r["has_not"]]}
+    for domain in ("book", "film"):
+        groups[domain] = [r for r in rows if r["domain"] == domain]
     for template in [f"Q{i}" for i in range(1, 13)]:
         groups[template] = [r for r in rows if r["template_id"] == template]
     for group, subset in groups.items():
@@ -513,7 +428,7 @@ def write_comparison(output, config):
             limit = result["details"].get("max_length")
             input_limit = f"{limit:,} tokens" if limit is not None else "全文"
             lines.append(f"| {system} | {input_limit} | {r['query_count']} | {r['ndcg_at_10']:.4f} | {r['recall_at_100']:.4f} | {r['recall_at_1000']:.4f} |")
-        lines += ["", "稠密模型按各自 tokenizer 截断，输入上限包含特殊符号及查询指令。", "", "分模板及标签依赖分组结果见 comparison.csv。运行配置、模型版本、耗时及截断统计见各方法 metrics.json。", ""]
+        lines += ["", "稠密模型按各自 tokenizer 截断，输入上限包含特殊符号及查询指令。", "", "分模板及是否含否定分组结果见 comparison.csv。运行配置、模型版本、耗时及截断统计见各方法 metrics.json。", ""]
         (output / "RESULTS.md").write_text("\n".join(lines))
 
 
@@ -587,23 +502,23 @@ def main():
                 path, lock = resolve_model(system, config["models"][system], args.offline)
                 LOG.info("Model downloaded: %s %s %s", system, lock["revision"], path)
         return
-    corpus, queries, gold, metadata, dataset = prepare_dataset(config)
+    data = load_dataset(config)
+    corpus, metadata, dataset = data.corpus, data.metadata, data.summary
+    queries = select_queries(data.queries, metadata, args.m3_smoke_per_template, config["seed"])
+    freeze_sample(output, data, queries, config["seed"], args.m3_smoke_per_template)
     dataset_path = output / "dataset.json"
-    if dataset_path.is_file() and json.loads(dataset_path.read_text())["archive_sha256"] != dataset["archive_sha256"]:
+    if dataset_path.is_file() and json.loads(dataset_path.read_text()) != dataset:
         raise ValueError("Dataset changed; use a new output directory")
     atomic_json(dataset_path, dataset)
     atomic_json(output / "environment.json", environment())
     if args.prepare_only:
         return
-    if args.m3_smoke_per_template:
-        from zhquest_common import select_queries
-        queries = select_queries(queries, metadata, args.m3_smoke_per_template, config["seed"])
     doc_ids = [r["id"] for r in corpus]
     query_ids = [r["id"] for r in queries]
     # These are the only payloads passed to retrieval code.
     documents = [r["title"] + "\n" + r["text"] for r in corpus]
     query_texts = [r["text"] for r in queries]
-    source_hash = file_sha(Path(__file__))
+    source_hash = digest([file_sha(Path(__file__)), file_sha(ROOT / "zhquest/data/sampling.py")])
     m3_hash = digest([source_hash, file_sha(ROOT / "m3_retrieval.py")]) if m3_systems else None
     m3_results = None
     for system in systems:
@@ -652,7 +567,7 @@ def main():
             raise ValueError("Invalid result dimensions")
         if not np.isfinite(scores).all() or any(len(set(r)) != len(r) for r in ranks):
             raise ValueError("Invalid result scores or duplicate document IDs")
-        per_query, summary = evaluate(ranks, doc_ids, queries, gold, metadata)
+        per_query, summary = evaluate(ranks, doc_ids, queries, data.labels.positive, metadata)
         write_csv(folder / "per_query.csv", per_query)
         write_csv(folder / "summary.csv", summary)
         export_ranking(folder / "ranking.parquet", ranks, scores, doc_ids, query_ids)
@@ -665,7 +580,7 @@ def main():
             LOG.info("%s: verified exported Top-%d ranks and scores", system, config["top_k"])
         result = {"system": system, "completed_at_utc": now(), "source_sha256": implementation_hash,
                   "elapsed_seconds": time.perf_counter() - started, "details": details, "summary": summary,
-                  "limitations": ["Model-generated, incomplete, unaudited Gold", "Unjudged treated as zero for metric computation only", "Queries dependent on inferred FALSE reported separately", "Dense prefix truncation and full-text BM25 differ in input coverage"]}
+                  "limitations": ["Mixed annotations with incomplete relevance judgments", "Unjudged treated as zero for metric computation only", "Dense prefix truncation and full-text BM25 differ in input coverage"]}
         atomic_json(metrics_path, result)
         write_comparison(output, config)
         LOG.info("Completed %s: %s", system, next(r for r in summary if r["group"] == "overall"))

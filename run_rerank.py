@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rerank a single frozen Top-K pool per Base retriever on ZhQuest v3."""
+"""Rerank a single frozen Top-K pool per Base retriever on ZhQuest 3.4."""
 import argparse
 import gc
 import json
@@ -8,50 +8,19 @@ import math
 from pathlib import Path
 
 import numpy as np
-import pyarrow.parquet as pq
 
 from rerank_models import LENGTHS, PointwiseReranker
 from run_experiment import (
     DEFAULT_CONFIG, ROOT, atomic_json, choose_device, digest, evaluate, export_ranking,
-    file_sha, load_config, prepare_dataset, write_csv,
+    file_sha, load_config, write_csv,
 )
-from zhquest_common import select_queries
+from zhquest.data.candidates import load_candidates, ranking_source
+from zhquest.data.dataset import load_dataset
+from zhquest.data.sampling import freeze_sample, select_queries
+from zhquest.io import freeze_json
 
 
 METHODS = (*LENGTHS, "nsir", "orlog")
-
-
-def freeze_json(path, content):
-    if path.is_file() and json.loads(path.read_text()) != content:
-        raise ValueError(f"Settings or inputs changed: {path}. Choose a new output directory.")
-    atomic_json(path, content)
-
-
-def ranking_source(system, directories, dataset_sha):
-    for directory in directories:
-        path = directory / system / "ranking.parquet"
-        if not path.is_file() or not (path.parent / "metrics.json").is_file():
-            continue
-        dataset = json.loads((directory / "dataset.json").read_text())
-        if dataset["archive_sha256"] != dataset_sha:
-            raise ValueError(f"Ranking uses a different dataset archive: {path}")
-        return path
-    raise FileNotFoundError(f"No completed Base ranking for {system} in {', '.join(map(str, directories))}")
-
-
-def load_candidates(path, query_ids, document_ids, top_k):
-    selected = pq.read_table(path, columns=["query_id", "corpus_id", "rank", "score"],
-                             filters=[("query_id", "in", list(query_ids)), ("rank", "<=", top_k)])
-    pools = {qid: [] for qid in query_ids}
-    for row in selected.to_pylist():
-        pools[row["query_id"]].append((row["rank"], row["corpus_id"], row["score"]))
-    for qid, rows in pools.items():
-        rows.sort(key=lambda row: row[0])
-        if ([row[0] for row in rows] != list(range(1, top_k + 1))
-                or len({row[1] for row in rows}) != top_k
-                or any(row[1] not in document_ids or not math.isfinite(row[2]) for row in rows)):
-            raise ValueError(f"Invalid Top-{top_k} pool for {qid} in {path}")
-    return {qid: [[doc, score] for _, doc, score in rows] for qid, rows in pools.items()}
 
 
 def run_method(method, scorer, output, pool, queries, corpus, gold, metadata, config):
@@ -119,7 +88,7 @@ def main():
     parser.add_argument("--parser-device", help="Optional separate device for the Qwen 32B FOL/query parser")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--prepare-only", action="store_true", help="Freeze candidates without model inference")
-    parser.add_argument("--output-dir", type=Path, default=Path("results/zhquest-v3-rerank-v1"))
+    parser.add_argument("--output-dir", type=Path, default=Path("results/zhquest-3.4-rerank-v1"))
     args = parser.parse_args()
     if args.top_k < 10 or args.batch_size < 1 or (args.per_template is not None and args.per_template < 1):
         parser.error("Require top-k >= 10, batch-size >= 1 and positive per-template")
@@ -127,22 +96,24 @@ def main():
     if set(args.base_systems) - set(config["systems"]):
         parser.error("All base-system IDs must appear in the selected Base configuration")
     directories = args.base_dir or [ROOT / config["output_dir"], ROOT / load_config(DEFAULT_CONFIG)["output_dir"]]
-    corpus_rows, queries, gold, metadata, dataset = prepare_dataset(config)
-    corpus = {row["id"]: row for row in corpus_rows}
-    queries = select_queries(queries, metadata, args.per_template, config["seed"])
+    data = load_dataset(config)
+    dataset = data.summary
+    corpus = {row["id"]: row for row in data.corpus}
+    queries = select_queries(data.queries, data.metadata, args.per_template, config["seed"])
     ids = [row["id"] for row in queries]
     outputs = {}
     device = choose_device(args.device)
     parser_device = choose_device(args.parser_device) if args.parser_device else device
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     for system in dict.fromkeys(args.base_systems):
-        source = ranking_source(system, directories, dataset["archive_sha256"])
+        source = ranking_source(system, directories, dataset["dataset_sha256"])
         pool = load_candidates(source, ids, corpus, args.top_k)
         folder = ROOT / args.output_dir / system / f"top-{args.top_k}"
         if args.per_template:
             folder = folder / f"smoke-{args.per_template}-per-template"
         folder.mkdir(parents=True, exist_ok=True)
-        settings = {"base_system": system, "top_k": args.top_k, "archive_sha256": dataset["archive_sha256"],
+        freeze_sample(folder, data, queries, config["seed"], args.per_template)
+        settings = {"base_system": system, "top_k": args.top_k, "dataset_sha256": dataset["dataset_sha256"],
                     "source_ranking_sha256": file_sha(source), "candidate_sha256": digest(pool), "query_ids": ids}
         freeze_json(folder / "candidates.json", {"settings": settings, "candidates": pool})
         outputs[system] = (folder, pool, settings)
@@ -163,7 +134,7 @@ def main():
             scorer = None if method == "base" else PointwiseReranker(method, device, args.offline, args.batch_size)
         runtime = {"device": device, "batch_size": args.batch_size} if scorer is not None else {}
         for folder, pool, settings in outputs.values():
-            run_method(method, scorer, folder / method, pool, queries, corpus, gold, metadata,
+            run_method(method, scorer, folder / method, pool, queries, corpus, data.labels.positive, data.metadata,
                        {**settings, "source_sha256": code, **runtime})
         del scorer
         gc.collect()

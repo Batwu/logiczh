@@ -12,7 +12,7 @@ import torch
 
 from run_experiment import (ROOT, atomic_json, bm25_rank, choose_device, dense_rank, exact_dense_search, metrics_for_ranking,
                             pool_embeddings, tokenize, tokenize_texts, top_indices)
-from zhquest_common import select_queries
+from zhquest.data.sampling import select_queries
 
 
 class RetrievalTests(unittest.TestCase):

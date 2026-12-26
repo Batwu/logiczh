@@ -102,9 +102,8 @@ class AgentSearchTests(unittest.TestCase):
                 atomic_json(folder / "traces" / f"{digest(qid)}.json", {
                     **record, "query_id": qid,
                 })
-            evidence = [{"pair_id": 1, "relevant_query": "a", "nonrelevant_query": "b",
-                         "corpus_id": "Q1", "witness_supported": True}]
-            args = (folder, {"queries": ["a", "b"], "pairs": [1]}, {"a": {"Q1"}, "b": {"Q2"}}, evidence)
+            evidence = [("pair-1", "Q1", "a", "b")]
+            args = (folder, {"queries": ["a", "b"], "pairs": ["pair-1"]}, {"a": {"Q1"}, "b": {"Q2"}}, evidence)
             evaluate(*args)
             expected = (folder / "logic.csv").read_text()
             evaluate(*args)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Evaluate a local LogiCoL training export against the entire ZhQuest v3 corpus."""
+"""Evaluate a local LogiCoL training export against the entire ZhQuest 3.4 corpus."""
 import argparse
 from collections import defaultdict
 import json
@@ -10,12 +10,13 @@ import time
 
 import numpy as np
 
+from zhquest.data.dataset import load_dataset
 import run_experiment as base
 from summarize_zhquest_v3_base import checked_ranks
-from zhquest_common import select_queries
+from zhquest.data.sampling import freeze_sample, select_queries
 
 
-OUTPUT = base.ROOT / "results/zhquest-v3-logicol-v1"
+OUTPUT = base.ROOT / "results/zhquest-3.4-logicol-v1"
 
 
 def read_export(folder):
@@ -87,9 +88,10 @@ def evaluate(ranks, doc_ids, queries, gold, metadata):
         template = row["template_id"]
         groups["overall"].append(row)
         groups[template].append(row)
+        groups[row["domain"]].append(row)
         groups["atomic_Q1" if template == "Q1" else "compositional_Q2_Q12"].append(row)
-        groups["depends_on_inferred_false" if row["gold_depends_on_inferred_false"]
-               else "without_inferred_false_dependency"].append(row)
+        groups["with_negation" if row["has_not"]
+               else "without_negation"].append(row)
     # Average template means, so large templates do not dominate the macro score.
     templates = {row["template_id"] for row in rows}
     groups["template_macro_Q1_Q12"] = [item for item in summary if item["group"] in templates]
@@ -116,22 +118,24 @@ def run(checkpoint, output_dir=None, device="auto", batch_size=4, per_template=N
     config = base.load_config(base.DEFAULT_CONFIG)
     torch.set_num_threads(config["torch_threads"])
     device = base.choose_device(device)
-    corpus, queries, gold, metadata, dataset = base.prepare_dataset(config)
-    queries = select_queries(queries, metadata, per_template, config["seed"])
+    data = load_dataset(config)
+    corpus, dataset = data.corpus, data.summary
+    queries = select_queries(data.queries, data.metadata, per_template, config["seed"])
     doc_ids = [row["id"] for row in corpus]
     query_ids = [row["id"] for row in queries]
     tokenizer, model = load_encoder(checkpoint, device)
     spec = {**retrieval, "dimension": model.config.hidden_size, "batch_size": batch_size}
     sources = {name: base.file_sha(base.ROOT / name) for name in
-               (Path(__file__).name, "run_experiment.py", "zhquest_common.py")}
+               (Path(__file__).name, "run_experiment.py", "zhquest/data/sampling.py")}
     settings = {"checkpoint_sha256": revision, "files_sha256": files, "retrieval": retrieval,
-                "archive_sha256": dataset["archive_sha256"], "scope": scope, "top_k": config["top_k"],
+                "dataset_sha256": dataset["dataset_sha256"], "scope": scope, "top_k": config["top_k"],
                 "query_ids_sha256": base.digest(query_ids), "device": device, "dtype": str(model.dtype),
                 "dimension": spec["dimension"], "source_sha256": sources}
     manifest = output / "config.json"
     if output.exists() and any(output.iterdir()):
         if not manifest.is_file() or json.loads(manifest.read_text()) != settings:
             raise ValueError(f"Different model, dataset or settings. Use a new --output-dir: {output}")
+    freeze_sample(output, data, queries, config["seed"], per_template)
     base.atomic_json(manifest, settings)
     base.atomic_json(output / "dataset.json", dataset)
     logging.info("Retrieving for %d queries against %d documents on %s", len(queries), len(corpus), device)
@@ -145,7 +149,7 @@ def run(checkpoint, output_dir=None, device="auto", batch_size=4, per_template=N
     vectors, query_stats = base.encode_texts(prompted, tokenizer, model, spec, config, device,
                                             cache, "queries", signature)
     ranks, scores = base.exact_dense_search(docs, vectors, config["top_k"], config["query_block_size"])
-    rows, summary = evaluate(ranks, doc_ids, queries, gold, metadata)
+    rows, summary = evaluate(ranks, doc_ids, queries, data.labels.positive, data.metadata)
     ranking = output / "ranking.parquet"
     base.export_ranking(ranking, ranks, scores, doc_ids, query_ids)
     np.testing.assert_array_equal(checked_ranks(ranking, query_ids, doc_ids, ranks.shape[1]), ranks)

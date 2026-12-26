@@ -21,8 +21,10 @@ from uuid import uuid4
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from run_experiment import ROOT, atomic_json, digest, file_sha, metrics_for_ranking, prepare_dataset, write_csv
-from zhquest_common import PRIMARY_METRICS, select_queries
+from zhquest.data.dataset import load_dataset
+from run_experiment import ROOT, atomic_json, digest, file_sha, load_config, metrics_for_ranking, write_csv
+from zhquest_common import PRIMARY_METRICS
+from zhquest.data.sampling import freeze_sample, select_queries
 from dci_macos import MacOSRuntime, OFFICIAL_RUNNER, check_macos, run_native, verify_sandbox
 
 RANKING_HEADING = re.compile(r"^\s*(?:#+\s*)?(?:\*\*)?Relevant Documents\b", re.IGNORECASE)
@@ -32,10 +34,10 @@ QID = re.compile(r"Q[1-9][0-9]*")
 CORPUS_FILE = re.compile(rf"(?:\./)?(?:/?corpus/)?({QID.pattern})\.txt")
 
 
-def export_corpus(cache, corpus, archive_sha):
-    target = cache / archive_sha
+def export_corpus(cache, corpus, dataset_sha):
+    target = cache / dataset_sha
     cache.mkdir(parents=True, exist_ok=True)
-    with (cache / f"{archive_sha}.lock").open("a") as lock:
+    with (cache / f"{dataset_sha}.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not target.is_dir():
             with tempfile.TemporaryDirectory(dir=cache) as staging:
@@ -195,7 +197,7 @@ def score_run(output, records, corpus_ids, gold, metadata, limit, corpus_dir=Non
         metrics = metrics_for_ranking(ranking, gold[qid])
         row = {
             "query_id": qid, "template_id": meta["template_id"], "domain": meta["domain"],
-            "gold_depends_on_inferred_false": meta["gold_depends_on_inferred_false"],
+            "has_not": meta["has_not"],
             "status": record["status"], "documents": len(ranking), "turns": record["turn_count"],
             "elapsed_seconds": record["elapsed_seconds"],
             **{metric: metrics[metric] for metric in PRIMARY_METRICS},
@@ -204,7 +206,7 @@ def score_run(output, records, corpus_ids, gold, metadata, limit, corpus_dir=Non
         ranked.extend({"query_id": qid, "corpus_id": doc, "rank": rank}
                       for rank, doc in enumerate(ranking, 1))
         for label in ("overall", row["template_id"], row["domain"],
-                      f"inferred_false={row['gold_depends_on_inferred_false']}"):
+                      f"has_not={row['has_not']}"):
             groups[label].append(row)
     summary = [{"group": label, "query_count": len(rows),
                 **{metric: sum(row[metric] for row in rows) / len(rows) for metric in PRIMARY_METRICS},
@@ -243,19 +245,21 @@ def main():
     api_base_url = openai_base_url()
     if api_base_url and config["provider"] != "openai":
         parser.error("OPENAI_BASE_URL requires the openai provider")
-    base = json.loads((ROOT / config["dataset_config"]).read_text())
-    corpus, canonical, gold, metadata, dataset = prepare_dataset(base)
-    queries = select_queries(canonical, metadata, args.per_template, base["seed"])
-    archive_sha = dataset["archive_sha256"]
-    corpus_dir = export_corpus(ROOT / ".cache" / "dci" / "corpus", corpus, archive_sha)
+    base = load_config(config["dataset_config"])
+    data = load_dataset(base)
+    corpus = data.corpus
+    queries = select_queries(data.queries, data.metadata, args.per_template, base["seed"])
+    dataset_sha = data.summary["dataset_sha256"]
+    corpus_dir = export_corpus(ROOT / ".cache" / "dci" / "corpus", corpus, dataset_sha)
     suffix = f"-smoke-{args.per_template}-per-template" if args.per_template is not None else ""
     implementation = "-macos" if args.backend == "macos" else ""
-    output = (args.output_dir or ROOT / "results" / f"zhquest-v3-dci{implementation}-v1{suffix}").resolve()
+    output = (args.output_dir or ROOT / "results" / f"zhquest-3.4-dci{implementation}-v1{suffix}").resolve()
     output.mkdir(parents=True, exist_ok=True)
     with (output / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        freeze_sample(output, data, queries, base["seed"], args.per_template)
         manifest = {
-            "settings": config, "dataset_archive_sha256": archive_sha, "sample_seed": base["seed"],
+            "settings": config, "dataset_sha256": dataset_sha, "sample_seed": base["seed"],
             "query_ids": [query["id"] for query in queries], "adapter_sha256": file_sha(Path(__file__)),
         }
         if args.backend == "macos":
@@ -266,8 +270,8 @@ def main():
         print(f"Prepared {len(corpus)} files and {len(queries)} selected queries in {output}", flush=True)
         if args.prepare_only:
             return
-        qrels = ROOT / base["data_dir"] / "qrels" / "test.parquet"
-        archive = ROOT / base["dataset_zip"]
+        protected = [ROOT / base["data_dir"] / name / "test.parquet"
+                     for name in ("qrels", "queries", "contrast_pairs")]
         if args.verify_sandbox:
             try:
                 verification_runtime = MacOSRuntime.load(config)
@@ -279,7 +283,7 @@ def main():
                     scratch = Path(verification) / digest(query["id"])
                     scratch.mkdir()
                     doc = corpus_dir / f"{corpus[index % len(corpus)]['id']}.txt"
-                    verify_sandbox(scratch, corpus_dir, doc, qrels, archive, verification_runtime)
+                    verify_sandbox(scratch, corpus_dir, doc, protected, verification_runtime)
             print(f"Verified macOS sandbox for {len(queries)} queries", flush=True)
             return
         require_api_key()
@@ -288,7 +292,7 @@ def main():
             native = MacOSRuntime.load(config)
             with tempfile.TemporaryDirectory(dir=output) as verification:
                 doc = corpus_dir / f"{corpus[0]['id']}.txt"
-                verify_sandbox(Path(verification), corpus_dir, doc, qrels, archive, native)
+                verify_sandbox(Path(verification), corpus_dir, doc, protected, native)
             save_manifest(output / "native.json", native.manifest())
         else:
             image_id = docker_image(config, args.image)
@@ -299,7 +303,7 @@ def main():
                 lambda query: run_query(work, query, corpus_dir, image_id, config, native, api_base_url),
                 queries,
             ))
-        score_run(output, records, {doc["id"] for doc in corpus}, gold, metadata,
+        score_run(output, records, {doc["id"] for doc in corpus}, data.labels.positive, data.metadata,
                   config["max_ranked_documents"], corpus_dir if native else None)
         counts = Counter(row["status"] for row in records)
         print(f"DCI query statuses: {dict(counts)}", flush=True)

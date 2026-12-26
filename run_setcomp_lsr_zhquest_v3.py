@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-shot Set-Comp LSR with BGE-M3 Sparse and frozen ZhQuest v3 annotations."""
+"""Zero-shot Set-Comp LSR with BGE-M3 Sparse and frozen ZhQuest 3.4 annotations."""
 import argparse
 from importlib.metadata import version
 import json
@@ -9,15 +9,15 @@ import numpy as np
 import pyarrow.parquet as pq
 from scipy import sparse
 
+from zhquest.data.dataset import load_dataset
 import run_experiment as base
-import run_itlr_zhquest_v3 as itlr
 from m3_retrieval import sparse_matrix
-from run_booldecomposed_zhquest_v3 import load_plans
-from zhquest_common import select_queries
+from zhquest.data.annotations import set_trees
+from zhquest.data.sampling import freeze_sample, select_queries
 from summarize_zhquest_v3_base import checked_ranks
 
 
-OUTPUT = base.ROOT / 'results/zhquest-v3-setcomp-lsr-v3'
+OUTPUT = base.ROOT / 'results/zhquest-3.4-setcomp-lsr-v3'
 SYSTEM = 'bge-m3-sparse'
 TEMPLATE_SHAPES = {
     'Q2': ('AND', 'ATOM', 'ATOM'),
@@ -27,37 +27,6 @@ TEMPLATE_SHAPES = {
     'Q9': ('DIFF', 'ATOM', ('OR', 'ATOM', 'ATOM')),
 }
 LOG = logging.getLogger(__name__)
-PROPERTY_LABELS = {
-    'P50': '作者', 'P57': '导演', 'P58': '编剧', 'P86': '作曲', 'P98': '编辑或整理者',
-    'P110': '插图创作者', 'P123': '出版者', 'P135': '文艺或文化运动', 'P136': '体裁',
-    'P144': '创作依据', 'P161': '演员', 'P162': '制片人', 'P166': '获奖', 'P179': '所属系列',
-    'P272': '制片公司', 'P344': '摄影', 'P364': '原始语言', 'P407': '使用语言', 'P495': '原产国家',
-    'P571': '形成时间', 'P577': '首次出版或发行时间', 'P655': '译者', 'P674': '登场角色',
-    'P725': '配音演员', 'P750': '发行方', 'P840': '故事发生地点', 'P915': '实际拍摄地', 'P921': '主要主题',
-    'P1040': '剪辑', 'P1411': '获提名奖项', 'P1431': '执行制片人', 'P1433': '刊载于',
-    'P1434': '故事所在虚构世界', 'P1877': '仿作或受其作品强烈启发', 'P2079': '制作技术',
-    'P2360': '目标受众', 'P2408': '故事设定时期或事件', 'P2515': '服装设计', 'P2554': '制作设计',
-    'P4969': '衍生作品', 'P7937': '结构或形式', 'P8411': '故事设定环境',
-}
-
-
-def compact_trees(plans, metadata):
-    """Render only the leaves, keeping the frozen set operations and their scope."""
-    trees = {}
-    for plan in plans:
-        qid = plan['query_id']
-        row = metadata[qid]
-        atoms = {}
-        for atom in row['atom_definitions'].values():
-            prop = atom['property_id']
-            if prop not in PROPERTY_LABELS:
-                raise ValueError(f'No compact label for {prop} in {qid}')
-            if atom['scope'].get('qualifiers'):
-                raise ValueError(f'Compact template cannot represent qualifiers in {qid}')
-            label = '首次上映或发行时间' if prop == 'P577' and row['domain'] == 'film' else PROPERTY_LABELS[prop]
-            atoms[atom['atom_id']] = f"{label}：{atom['value_name']}"
-        trees[qid] = itlr.annotate_tree(plan['ast'], atoms)
-    return trees
 
 
 def tree_shape(tree):
@@ -180,27 +149,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--per-template', type=int,
                         help=f'Sample this many queries per template ({", ".join(TEMPLATE_SHAPES)}) on the full corpus')
-    parser.add_argument('--atom-text', choices=('itlr', 'compact'), default='itlr',
-                        help='Use frozen ITLR text or short Chinese property:value text')
     args = parser.parse_args()
     if args.per_template is not None and args.per_template < 1:
         parser.error('--per-template must be positive')
     from FlagEmbedding import BGEM3FlagModel
 
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
-    config = base.load_config(itlr.EXTENDED_CONFIG)
-    corpus, queries, gold, metadata, dataset = base.prepare_dataset(config)
-    plan_path = itlr.OUTPUT / 'full/plans.json'
-    plans, trees = load_plans(plan_path, dataset, queries, metadata)
+    config = base.load_config('experiment_zhquest_v3_extended.json')
+    data = load_dataset(config, annotated=True)
+    corpus, queries, metadata, dataset = data.corpus, data.queries, data.metadata, data.summary
+    trees = set_trees(queries, data.annotations)
     selected = select_queries(supported_queries(queries, metadata, trees), metadata, args.per_template, config['seed'])
-    if args.atom_text == 'compact':
-        selected_ids = {row['id'] for row in selected}
-        trees = compact_trees([plan for plan in plans if plan['query_id'] in selected_ids], metadata)
+    output = OUTPUT / (f'smoke-{args.per_template}-per-template' if args.per_template else 'full')
+    freeze_sample(output, data, selected, config['seed'], args.per_template)
     source = base.ROOT / config['output_dir']
     stored = json.loads((source / 'dataset.json').read_text())
     details = json.loads((source / SYSTEM / 'metrics.json').read_text())['details']
     path, lock = base.resolve_model(SYSTEM, config['models'][SYSTEM], offline=True)
-    if (any(stored[key] != dataset[key] for key in ('archive_sha256', 'manifest'))
+    if (stored != dataset
             or details['model'] != lock or details['FlagEmbedding'] != version('FlagEmbedding')):
         raise ValueError('Incompatible Base dataset or model')
     device = base.choose_device(details['device'])
@@ -212,14 +178,11 @@ def main():
                                   return_dense=False, return_sparse=True, return_colbert_vecs=False)
     rows = sparse_matrix(encoded['lexical_weights'], vocab)
     vectors = dict(zip(texts, (rows[i] for i in range(rows.shape[0])), strict=True))
-    output_root = OUTPUT / args.atom_text
-    output = output_root / (f'smoke-{args.per_template}-per-template' if args.per_template else 'full')
     selected_trees = {row['id']: trees[row['id']] for row in selected}
-    output.mkdir(parents=True, exist_ok=True)
-    base.atomic_json(output / 'query_inputs.json', {'atom_text': args.atom_text, 'queries': selected_trees})
-    audit = {'source_base': SYSTEM, 'device': device, 'model': lock, 'archive_sha256': dataset['archive_sha256'],
-             'itlr_plans_sha256': base.file_sha(plan_path), 'document_cache_signature': signature,
-             'atom_text': args.atom_text, 'query_inputs_sha256': base.file_sha(output / 'query_inputs.json'),
+    base.atomic_json(output / 'query_inputs.json', {'atom_text': 'text', 'queries': selected_trees})
+    audit = {'source_base': SYSTEM, 'device': device, 'model': lock, 'dataset_sha256': dataset['dataset_sha256'],
+             'document_cache_signature': signature,
+             'atom_text': 'text', 'query_inputs_sha256': base.file_sha(output / 'query_inputs.json'),
              'reused_document_vectors': docs.shape[0], 'unique_atom_texts': len(texts), 'top_k': config['top_k']}
     union_and_difference = [q for q in selected if trees[q['id']]['op'] in ('OR', 'DIFF')]
     intersections = [q for q in selected if trees[q['id']]['op'] == 'AND']
@@ -227,6 +190,7 @@ def main():
     doc_ids = [row['id'] for row in corpus]
     docs_transposed = docs.T.tocsr()
     for name in ('alpha', 'beta'):
+        freeze_sample(output / name, data, union_and_difference, config['seed'], args.per_template)
         root_vectors = sparse.vstack([compose(trees[q['id']], vectors, name) for q in union_and_difference])
 
         def scored():
@@ -241,9 +205,11 @@ def main():
                         expected = docs[:, a.indices].toarray().astype(np.float64) @ a.data
                     yield query, scores_batch[i], expected
 
-        rank_and_export(output, name, scored(), doc_ids, gold, metadata, config['top_k'], smoke, audit)
+        rank_and_export(output, name, scored(), doc_ids, data.labels.positive, metadata, config['top_k'], smoke, audit)
     sqrt_docs = docs.sqrt().tocsc()
     for name, code_variant in (('cpt-paper-q2', False), ('cpt-code-q2', True)):
+        freeze_sample(output / name, data, intersections, config['seed'], args.per_template)
+
         def scored_cpt():
             for query in intersections:
                 tree = trees[query['id']]
@@ -252,7 +218,7 @@ def main():
                 expected = explicit_cpt(left, right, sqrt_docs, code_variant) if smoke else None
                 yield query, values, expected
 
-        rank_and_export(output, name, scored_cpt(), doc_ids, gold, metadata, config['top_k'], smoke, audit)
+        rank_and_export(output, name, scored_cpt(), doc_ids, data.labels.positive, metadata, config['top_k'], smoke, audit)
 
 
 def terms(tree):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Audit completed ZhQuest v3 Base rankings and publish one comparison."""
+"""Audit completed ZhQuest 3.4 Base rankings and publish one comparison."""
 
 import json
 import math
@@ -9,16 +9,17 @@ from pathlib import Path
 import numpy as np
 import pyarrow.parquet as pq
 
+from zhquest.data.dataset import load_dataset
 from run_experiment import (
     DEFAULT_CONFIG, METRICS, ROOT, atomic_json, digest, evaluate,
-    load_config, prepare_dataset, write_csv,
+    load_config, write_csv,
 )
 
 
 EXTENDED_CONFIG = "experiment_zhquest_v3_extended.json"
-OUTPUT = ROOT / "results/zhquest-v3-base-unified-v1"
-IMPORTED_QWEN = "results/zhquest-v3-qwen-cuda-4b-b2-8b-b1"
-DATASET_FIELDS = ("archive_sha256", "corpus_count", "query_count", "qrel_count")
+OUTPUT = ROOT / "results/zhquest-3.4-base-unified-v1"
+IMPORTED_QWEN = "results/zhquest-3.4-qwen-cuda-4b-b2-8b-b1"
+DATASET_FIELDS = ("dataset_sha256", "corpus_count", "query_count", "qrel_count")
 
 
 def read_json(path):
@@ -94,7 +95,8 @@ def verify_metrics(path, recorded, recomputed):
 
 def summarize(output=OUTPUT):
     original, extended = map(load_config, (DEFAULT_CONFIG, EXTENDED_CONFIG))
-    corpus, queries, gold, metadata, dataset = prepare_dataset(original)
+    data = load_dataset(original)
+    corpus, queries, dataset = data.corpus, data.queries, data.summary
     doc_ids = [row["id"] for row in corpus]
     query_ids = [row["id"] for row in queries]
     k = original["top_k"]
@@ -115,7 +117,7 @@ def summarize(output=OUTPUT):
                     or (name == "bm25" and config["bm25"] != original["bm25"])):
                 raise ValueError(f"{path}: Base configuration mismatch")
             ranks = checked_ranks(path.with_name("ranking.parquet"), query_ids, doc_ids, k)
-            _, summary = evaluate(ranks, doc_ids, queries, gold, metadata)
+            _, summary = evaluate(ranks, doc_ids, queries, data.labels.positive, data.metadata)
             verify_metrics(path, result["summary"], summary)
             details = result["details"]
             model = details.get("model", {})
@@ -148,8 +150,8 @@ def summarize(output=OUTPUT):
                      **{key: percentage_score(row[key]) for key in METRICS}}
                     for row in record["summary"])
     headings = ["nDCG@10", "Recall@10", "Recall@100", "Recall@1000", "MRR@10", "MAP@100"]
-    lines = ["# ZhQuest v3 Base 统一对比", "",
-             f"同一冻结语料（{len(doc_ids):,} 篇）、主查询（{len(query_ids):,} 条）、候选 qrels（{dataset['qrel_count']:,} 条）。",
+    lines = ["# ZhQuest 3.4 Base 统一对比", "",
+             f"同一冻结语料（{len(doc_ids):,} 篇）、主查询（{len(query_ids):,} 条）、显式 qrels（{dataset['qrel_count']:,} 条）。",
              f"从 Top-{k:,} 排名复算六项指标并核对所有分组。未标注项在指标计算中按 0 处理。",
              "指标以百分制展示，四舍五入保留两位小数。", "",
              "| 方法 | 输入上限 | " + " | ".join(headings) + " |",

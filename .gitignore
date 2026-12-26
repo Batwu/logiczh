@@ -67,3 +67,7 @@
 
 !/logicol/
 /logicol/__pycache__/
+
+!/zhquest/
+/zhquest/**/__pycache__/
+!/test_zhquest_data.py

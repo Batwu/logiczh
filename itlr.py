@@ -10,7 +10,9 @@ import re
 
 def from_canonical(tree):
     if tree['op'] == 'ATOM':
-        return dict(tree)
+        return dict(op='ATOM', text=tree['text'])
+    if tree['op'] == 'NOT':
+        return dict(op='NOT', child=from_canonical(tree['arg']))
     left, right = from_canonical(tree['left']), from_canonical(tree['right'])
     if tree['op'] == 'DIFF':
         return dict(op='AND', left=left, right=dict(op='NOT', child=right))

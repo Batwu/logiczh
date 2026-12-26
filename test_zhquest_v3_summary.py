@@ -8,6 +8,7 @@ from unittest.mock import patch
 import numpy as np
 
 import summarize_zhquest_v3_base as report
+from zhquest.contracts import Dataset, Labels
 from run_experiment import evaluate, export_ranking
 
 
@@ -16,12 +17,12 @@ class UnifiedBaseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             output = root / "report"
-            dataset = {"archive_sha256": "test-sha", "manifest": {}, "corpus_count": 2,
+            dataset = {"dataset_sha256": "test-sha", "manifest": {}, "corpus_count": 2,
                        "query_count": 1, "qrel_count": 1}
             queries = [{"id": "q"}]
             corpus = [{"id": "d1"}, {"id": "d2"}]
             gold = {"q": {"d1"}}
-            metadata = {"q": {"template_id": "Q1", "gold_depends_on_inferred_false": False}}
+            metadata = {"q": {"template_id": "Q1", "domain": "book", "has_not": False}}
             ranks = np.array([[0, 1]], dtype=np.int32)
             _, summary = evaluate(ranks, ["d1", "d2"], queries, gold, metadata)
             settings = {"top_k": 2, "document_format": "title\\ntext", "encoding_version": 2,
@@ -43,7 +44,8 @@ class UnifiedBaseTests(unittest.TestCase):
             save_result(original, "bm25")
             with (patch.object(report, "ROOT", root),
                   patch.object(report, "load_config", side_effect=lambda name: original if name == report.DEFAULT_CONFIG else extended),
-                  patch.object(report, "prepare_dataset", return_value=(corpus, queries, gold, metadata, dataset))):
+                  patch.object(report, "load_dataset", return_value=Dataset(
+                      corpus, queries, metadata, Labels(gold, {}, {}, set()), dataset))):
                 report.summarize(output)
                 self.assertEqual(report.read_json(output / "audit.json")["pending"], ["new"])
                 imported = {**original, "output_dir": report.IMPORTED_QWEN,
@@ -65,8 +67,8 @@ class UnifiedBaseTests(unittest.TestCase):
                 self.assertEqual(report.percentage_score(0.27565), "27.57")
                 self.assertEqual(report.percentage_score(-0.000001), "0.00")
                 bad = root / "extended" / "dataset.json"
-                bad.write_text(json.dumps({**dataset, "archive_sha256": "different"}))
-                with self.assertRaisesRegex(ValueError, "dataset archive_sha256 mismatch"):
+                bad.write_text(json.dumps({**dataset, "dataset_sha256": "different"}))
+                with self.assertRaisesRegex(ValueError, "dataset dataset_sha256 mismatch"):
                     report.summarize(output)
                 self.assertEqual(report.read_json(output / "audit.json"), audit)
 

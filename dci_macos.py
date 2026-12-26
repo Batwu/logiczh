@@ -127,12 +127,12 @@ def run_native(command, *, cwd, env, timeout, stdout, stderr):
             raise
 
 
-def verify_sandbox(scratch, corpus_dir, probe_doc, qrels_path, dataset_archive, runtime=None):
+def verify_sandbox(scratch, corpus_dir, probe_doc, private_files, runtime=None):
     """Verify real file access from Bash and its children without invoking a model."""
     link = scratch / "qrel-link"
-    link.symlink_to(qrels_path)
-    protected = [qrels_path, dataset_archive, link]
-    for path in (qrels_path, dataset_archive):
+    link.symlink_to(private_files[0])
+    protected = [*private_files, link]
+    for path in private_files:
         volume_alias = Path("/System/Volumes/Data") / path.resolve().relative_to("/")
         if volume_alias.is_file():
             protected.append(volume_alias)

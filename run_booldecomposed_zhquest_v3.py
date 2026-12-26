@@ -1,48 +1,26 @@
 #!/usr/bin/env python3
-"""BoolDecomposed with frozen ITLR annotations and ZhQuest v3 Base embeddings."""
+"""BoolDecomposed with annotated set operations and ZhQuest 3.4 Base embeddings."""
 import argparse
-import json
 import logging
-from pathlib import Path
 import time
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-import itlr
 import logic_composition as logic
 import run_experiment as base
 import run_itlr_zhquest_v3 as itlr_runner
-from zhquest_common import select_queries
+from zhquest.data.annotations import set_trees
+from zhquest.data.dataset import load_dataset
+from zhquest.data.sampling import freeze_sample, select_queries
 
 
-OUTPUT = base.ROOT / 'results/zhquest-v3-booldecomposed-annotated-v1'
+OUTPUT = base.ROOT / 'results/zhquest-3.4-booldecomposed-annotated-v1'
 SYSTEMS = ('bge-large', 'bge-m3-dense')
-ITLR_FULL = itlr_runner.OUTPUT / 'full'
 LOG = logging.getLogger(__name__)
 SCHEMA = pa.schema([('query_id', pa.string()), ('corpus_id', pa.string()),
                     ('rank', pa.int32()), ('score', pa.float32())])
-
-
-def load_plans(path, dataset, queries, metadata):
-    data = json.loads(path.read_text())
-    plans = data['plans']
-    ids = [query['id'] for query in queries]
-    if (data['archive_sha256'] != dataset['archive_sha256'] or data['document_count'] != dataset['corpus_count']
-            or data['query_count'] != len(ids) or [item['query_id'] for item in plans] != ids):
-        raise ValueError(f'{path}: incompatible dataset or query coverage')
-    trees = {}
-    for query, item in zip(queries, plans, strict=True):
-        annotations = metadata[query['id']]
-        if (item['query_text'] != query['text'] or item['template'] != annotations['template_id']
-                or item['ast'] != annotations['ast'] or set(item['atoms']) != set(annotations['atom_ids'])):
-            raise ValueError(f"{path}: annotations changed for {query['id']}")
-        tree = itlr_runner.annotate_tree(item['ast'], item['atoms'])
-        if itlr.from_canonical(tree) != item['tree']:
-            raise ValueError(f"{path}: ITLR logic tree changed for {query['id']}")
-        trees[query['id']] = tree
-    return plans, trees
 
 
 def build_masks(similarities, atom_k):
@@ -115,29 +93,7 @@ def export_and_verify(path, query_ids, doc_ids, ranks, scores):
     return count
 
 
-def atom_vectors(system, path, config, details, output, texts, all_texts, doc_signature):
-    itlr_folder = ITLR_FULL / system
-    itlr_metrics = json.loads((itlr_folder / 'metrics.json').read_text())
-    if (itlr_metrics['document_encoding_signature'] != doc_signature or itlr_metrics['base_details'] != details
-            or itlr_metrics['unique_atom_texts'] != len(all_texts)):
-        raise ValueError(f'{system}: Base vectors or atom scope differ from ITLR')
-    signature = base.digest({'base_encoding': doc_signature, 'atom_input': all_texts,
-        'query_prefix': config['models'][system].get('query_prefix'),
-        'source': base.file_sha(Path(itlr_runner.__file__))})
-    cache = itlr_folder / 'atom_embeddings.npy'
-    if cache.is_file():
-        state = json.loads(cache.with_suffix('.state.json').read_text())
-        vectors = np.load(cache, mmap_mode='r', allow_pickle=False)
-        if (state['signature'] != signature or state['completed'] != len(all_texts)
-                or vectors.shape[0] != len(all_texts) or vectors.dtype != np.float32):
-            raise ValueError(f'{cache}: incompatible ITLR atom cache')
-        positions = {text: i for i, text in enumerate(all_texts)}
-        return vectors[[positions[text] for text in texts]], 'reused_itlr_atom_cache'
-    vectors = itlr_runner.encode_atoms(system, texts, path, config, details, output, signature)
-    return vectors, 'encoded_itlr_atom_texts'
-
-
-def score_queries(trees, similarities, selected, doc_ids, gold, k, smoke):
+def score_queries(trees, similarities, selected, doc_ids, k, smoke):
     atom_k = min(2 * k, len(doc_ids))
     masks = build_masks(similarities, atom_k)
     if smoke:
@@ -159,30 +115,34 @@ def score_queries(trees, similarities, selected, doc_ids, gold, k, smoke):
         ranks.append(order)
         top_scores.append(scores[order])
         row = {'query_id': qid, 'eligible_candidates': int(eligible.sum()), 'returned_count': len(order),
-               'removed_by_difference': 0, 'gold_removed_by_difference': 0, 'difference_changes_order': False}
+               'removed_by_difference': 0, 'removed_ids': [], 'difference_changes_order': False}
         if tree['op'] == 'DIFF':
             before, left_scores = logic.compose(tree['left'], similarities, masks)
             removed = np.flatnonzero(before & ~eligible)
             row.update(removed_by_difference=len(removed),
-                       gold_removed_by_difference=sum(doc_ids[i] in gold[qid] for i in removed),
+                       removed_ids=[doc_ids[i] for i in removed],
                        difference_changes_order=not np.array_equal(rank_candidates(eligible, left_scores, k), order))
         diagnostics.append(row)
     return ranks, top_scores, diagnostics
 
 
-def run(system, plans, trees, corpus, queries, selected, gold, metadata, dataset, output, smoke):
+def evaluate_removals(diagnostics, gold):
+    for row in diagnostics:
+        row['gold_removed_by_difference'] = sum(doc in gold[row['query_id']] for doc in row.pop('removed_ids'))
+
+
+def run(system, trees, corpus, queries, selected, gold, metadata, dataset, output, smoke):
     folder = output / system
     folder.mkdir(parents=True, exist_ok=True)
-    source = base.ROOT / json.loads((ITLR_FULL / system / 'metrics.json').read_text())['source_base']
-    spec = json.loads((source / 'config.json').read_text())['models'][system]
+    source = itlr_runner.find_base(system)
+    spec = base.load_config(itlr_runner.EXTENDED_CONFIG)['models'][system]
     path, lock = base.resolve_model(system, spec, offline=True)
     config, details, documents, doc_signature = itlr_runner.open_base(system, corpus, queries, dataset, source, lock)
-    all_texts = sorted({text for item in plans for text in item['atoms'].values()})
     doc_ids = [row['id'] for row in corpus]
     query_ids = [row['id'] for row in selected]
     texts = sorted({text for qid in query_ids for text in logic.leaves(trees[qid])})
     started = time.perf_counter()
-    vectors, atom_source = atom_vectors(system, path, config, details, folder, texts, all_texts, doc_signature)
+    vectors, atom_source = itlr_runner.atom_vectors(system, texts, path, config, details, doc_signature)
     if vectors.shape != (len(texts), documents.shape[1]) or not np.isfinite(vectors).all():
         raise ValueError(f'{system}: invalid atom vectors')
     LOG.info('%s: %d document vectors reused from %s, %d atom texts (%s)',
@@ -192,7 +152,8 @@ def run(system, plans, trees, corpus, queries, selected, gold, metadata, dataset
         rows = all_scores[start:start + 64]
         rows[:] = vectors[start:start + len(rows)] @ documents.T
     k = config['top_k']
-    ranks, scores, diagnostics = score_queries(trees, dict(zip(texts, all_scores)), selected, doc_ids, gold, k, smoke)
+    ranks, scores, diagnostics = score_queries(trees, dict(zip(texts, all_scores)), selected, doc_ids, k, smoke)
+    evaluate_removals(diagnostics, gold)
     per_query, summary = base.evaluate(ranks, doc_ids, selected, gold, metadata)
     base.write_csv(folder / 'per_query.csv', per_query)
     base.write_csv(folder / 'summary.csv', summary)
@@ -200,7 +161,7 @@ def run(system, plans, trees, corpus, queries, selected, gold, metadata, dataset
     verified_rows = export_and_verify(folder / 'ranking.parquet', query_ids, doc_ids, ranks, scores)
     base.atomic_json(folder / 'metrics.json', {'system': system, 'method': 'BoolDecomposed annotated decomposition',
         'source_base': str(source.relative_to(base.ROOT)), 'base_device': details['device'],
-        'document_encoding_signature': doc_signature, 'archive_sha256': dataset['archive_sha256'],
+        'document_encoding_signature': doc_signature, 'dataset_sha256': dataset['dataset_sha256'],
         'reused_document_vectors': len(documents), 'atom_source': atom_source, 'unique_atom_texts': len(texts),
         'query_count': len(selected), 'top_k': k, 'atom_depth': min(2 * k, len(doc_ids)),
         'difference_policy': 'hard difference then subtract the unmasked dense score of the excluded expression',
@@ -219,18 +180,15 @@ def main():
         parser.error('--per-template must be positive')
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     config = base.load_config(base.DEFAULT_CONFIG)
-    corpus, queries, gold, metadata, dataset = base.prepare_dataset(config)
-    plan_path = ITLR_FULL / 'plans.json'
-    plans, trees = load_plans(plan_path, dataset, queries, metadata)
-    selected = select_queries(queries, metadata, args.per_template, config['seed'])
+    data = load_dataset(config, annotated=True)
+    selected = select_queries(data.queries, data.metadata, args.per_template, config['seed'])
+    trees = set_trees(selected, data.annotations)
     output = OUTPUT / (f'smoke-{args.per_template}-per-template' if args.per_template else 'full')
-    output.mkdir(parents=True, exist_ok=True)
-    base.atomic_json(output / 'inputs.json', {'itlr_plans': str(plan_path.relative_to(base.ROOT)),
-        'itlr_plans_sha256': base.file_sha(plan_path), 'archive_sha256': dataset['archive_sha256'],
-        'document_count': len(corpus), 'query_ids': [row['id'] for row in selected]})
+    freeze_sample(output, data, selected, config['seed'], args.per_template)
+    base.atomic_json(output / 'query_inputs.json', {'atom_text': 'text', 'queries': trees})
     for system in dict.fromkeys(args.systems):
-        run(system, plans, trees, corpus, queries, selected, gold, metadata, dataset, output,
-            args.per_template is not None)
+        run(system, trees, data.corpus, data.queries, selected, data.labels.positive,
+            data.metadata, data.summary, output, args.per_template is not None)
 
 
 if __name__ == '__main__':

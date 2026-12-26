@@ -1,8 +1,8 @@
 {
-  "experiment_id": "zhquest-v3-base-bge512-qwen8192-v1",
-  "dataset_zip": "zhquest-v3-mteb-test-unreviewed-20261129.zip",
-  "data_dir": "data/zhquest-v3-mteb-test-unreviewed-20261129",
-  "output_dir": "results/zhquest-v3-base-bge512-qwen8192-v1",
+  "experiment_id": "zhquest-3.4-base-bge512-qwen8192-v1",
+  "data_dir": "data/releases/ZhQuest-3.4",
+  "dataset_sha256": "664d0f6fc4b8142b6d878cbdfe87a4dd7a2b5a3496ea13ac541d85b2e25f2f85",
+  "output_dir": "results/zhquest-3.4-base-bge512-qwen8192-v1",
   "encoding_version": 2,
   "systems": ["bm25", "bge-small", "bge-large", "qwen3-0.6b", "qwen3-4b", "qwen3-8b"],
   "document_format": "title\\ntext",

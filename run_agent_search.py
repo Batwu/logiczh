@@ -5,7 +5,6 @@ import fcntl
 import json
 from math import log2
 import multiprocessing
-import random
 import re
 import time
 from collections import defaultdict
@@ -19,9 +18,9 @@ from tokenizers import Tokenizer
 
 import agent_search as protocol
 import agent_search_native as native_protocol
-from agent_evaluation import logic_evidence
-from run_experiment import ROOT, atomic_json, digest, file_sha, load_config, prepare_dataset, write_csv
-from zhquest_common import select_queries
+from zhquest.data.dataset import load_dataset
+from run_experiment import ROOT, atomic_json, digest, file_sha, load_config, write_csv
+from zhquest.data.sampling import freeze_sample, select_pairs, select_queries
 from agent_retrieval import BM25, ZhQuestRetriever
 
 DEFAULT = ROOT / "experiment_zhquest_v3_agent_search.json"
@@ -331,14 +330,14 @@ def evaluate(folder, manifest, gold, evidence):
         summaries.append(summary)
         scores = defaultdict(list)
         coverage = []
-        for item in evidence:
-            rel = rankings_by_query.get(item["relevant_query"])
-            other = rankings_by_query.get(item["nonrelevant_query"])
-            if (rel is None or other is None or not item["witness_supported"]
-                    or pair_ids and item["pair_id"] not in pair_ids):
+        for pid, doc, positive, negative in evidence:
+            if pair_ids and pid not in pair_ids:
                 continue
-            doc = item["corpus_id"]
-            scores[item["pair_id"]].append(protocol.clipped_pmrr(rel, other, doc))
+            rel = rankings_by_query.get(positive)
+            other = rankings_by_query.get(negative)
+            if rel is None or other is None:
+                continue
+            scores[pid].append(protocol.clipped_pmrr(rel, other, doc))
             coverage.append(doc in rel or doc in other)
         logic.append({"route": route, "pair_count": len(scores), "transitions": len(coverage),
                       "pmrr_at_50_x100": 100 * sum(sum(v) / len(v) for v in scores.values()) / len(scores)
@@ -456,7 +455,7 @@ def main():
     cfg = json.loads(args.config.read_text())
     implementation = [file_sha(Path(__file__)), file_sha(Path(protocol.__file__)),
                       file_sha(Path(native_protocol.__file__)), file_sha(ROOT / "agent_retrieval.py"),
-                      file_sha(ROOT / "agent_evaluation.py"), file_sha(ROOT / "zhquest_common.py")]
+                      file_sha(ROOT / "agent_evaluation.py"), file_sha(ROOT / "zhquest/data/sampling.py")]
     native = None
     if args.mode in {"run", "replay"}:
         if not args.upstream:
@@ -469,19 +468,19 @@ def main():
         if args.reading == "summary" and not all([args.summary_model, args.summary_revision, args.summary_endpoint]):
             parser.error("summary run requires --summary-model, --summary-revision and --summary-endpoint")
     base = load_config(cfg["dataset_config"])
-    corpus, queries, gold, metadata, dataset = prepare_dataset(base)
-    pair_path = ROOT / base["data_dir"] / "metadata/operator_pairs.jsonl"
-    pairs = [json.loads(line) for line in pair_path.read_text().splitlines()]
-    _, evidence = logic_evidence(metadata, pairs, gold)
+    data = load_dataset(base)
+    corpus, queries, dataset = data.corpus, data.queries, data.summary
+    pair_sha = dataset["manifest"]["files"]["contrast_pairs/test.parquet"]["sha256"]
+    evidence = sorted(data.labels.witnesses)
     args.output.mkdir(parents=True, exist_ok=True)
     with (args.output / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         manifest_path = args.output / "manifest.json"
         if args.mode == "evaluate":
             manifest = json.loads(manifest_path.read_text())
-            if manifest["dataset"] != dataset or manifest["pair_sha256"] != file_sha(pair_path):
+            if manifest["dataset"] != dataset or manifest["pair_sha256"] != pair_sha:
                 raise ValueError("Evaluation dataset differs from the recorded manifest")
-            evaluate(args.output, manifest, gold, evidence)
+            evaluate(args.output, manifest, data.labels.positive, evidence)
             return
         if args.system not in cfg["systems"]:
             parser.error(f"unknown retriever: {args.system}")
@@ -492,12 +491,11 @@ def main():
             if len(selected) != 1 or args.sample != "smoke":
                 parser.error("--query-id requires a canonical ID and cannot be combined with --sample logic/full")
         elif args.sample == "logic":
-            eligible = sorted({e["pair_id"] for e in evidence if e["witness_supported"] and not e["direction_control"]})
-            chosen_pairs = sorted(random.Random(base["seed"]).sample(eligible, 12))
-            ids = {pairs[i][key] for i in chosen_pairs for key in ("query_a", "query_b")}
-            selected = [q for q in queries if q["id"] in ids]
+            selected, chosen_pairs = select_pairs(queries, data.labels.pairs, 12, base["seed"])
         else:
-            selected = select_queries(queries, metadata, 2 if args.sample == "smoke" else None, base["seed"])
+            selected = select_queries(queries, data.metadata, 2 if args.sample == "smoke" else None, base["seed"])
+        freeze_sample(args.output, data, selected, base["seed"],
+                      2 if args.sample == "smoke" and not args.query_id else None, chosen_pairs)
         preview_path = args.preview_tokenizer or ROOT / cfg["preview_tokenizer"]
         preview = Tokenizer.from_file(str(preview_path))
         runtime = Runtime(args) if args.mode == "run" else None
@@ -516,7 +514,7 @@ def main():
         else:
             retriever_info = BM25.metadata(base["bm25"])
         manifest = {"config": cfg, "dataset": dataset, "queries": [q["id"] for q in selected],
-                    "pairs": chosen_pairs, "pair_sha256": file_sha(pair_path),
+                    "pairs": chosen_pairs, "pair_sha256": pair_sha,
                     "agent": args.agent, "model": model, "revision": args.model_revision,
                     "system": args.system, "workers": args.workers,
                     "mode": args.mode, "loop": "native", "retriever": retriever_info, "reading": args.reading,
@@ -550,7 +548,7 @@ def main():
             "wall_seconds": elapsed,
             "queries_per_hour": 3600 * len(todo) / elapsed if todo and elapsed else None,
         })
-        evaluate(args.output, manifest, gold, evidence)
+        evaluate(args.output, manifest, data.labels.positive, evidence)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""ITLR with annotated decomposition and frozen ZhQuest v3 Base documents."""
+"""ITLR with annotated decomposition and frozen ZhQuest 3.4 Base documents."""
 import argparse
+import fcntl
 from importlib.metadata import version
 import json
 import logging
@@ -11,113 +12,44 @@ import numpy as np
 import pyarrow.parquet as pq
 
 import itlr
+from zhquest.data.annotations import atoms
+from zhquest.data.dataset import load_dataset
 import run_experiment as base
-from zhquest_common import select_queries
+from zhquest.data.sampling import freeze_sample, select_queries
 from summarize_zhquest_v3_base import checked_ranks
 
 
 EXTENDED_CONFIG = 'experiment_zhquest_v3_extended.json'
-OUTPUT = base.ROOT / 'results/zhquest-v3-itlr-annotated-v1'
-TARGETS = {'book': '书面作品', 'film': '电影'}
-TEMPLATES = {
-    'P50': '作者是「{value}」的{target}',
-    'P57': '由「{value}」执导的{target}',
-    'P58': '由「{value}」编剧的{target}',
-    'P86': '电影音乐由「{value}」作曲的{target}',
-    'P98': '由「{value}」编辑或整理的{target}',
-    'P110': '插图由「{value}」创作的{target}',
-    'P123': '由「{value}」出版的{target}',
-    'P135': '与「{value}」这一文艺或文化运动相关的{target}',
-    'P136': '体裁属于「{value}」的{target}',
-    'P144': '以「{value}」为创作依据的{target}',
-    'P161': '由「{value}」出演角色的{target}',
-    'P162': '制片人为「{value}」的{target}',
-    'P166': '获得「{value}」奖项或荣誉的{target}',
-    'P179': '属于「{value}」系列的{target}',
-    'P272': '由「{value}」制作的{target}',
-    'P344': '由「{value}」负责电影摄影的{target}',
-    'P364': '原始语言是「{value}」的{target}',
-    'P407': '使用「{value}」的{target}',
-    'P495': '原产国家为「{value}」的{target}',
-    'P571': '于「{value}」开始形成的{target}',
-    'P577': '于「{value}」首次出版或发行的{target}',
-    'P655': '由「{value}」翻译的{target}',
-    'P674': '有角色「{value}」登场的{target}',
-    'P725': '由「{value}」担任角色配音的{target}',
-    'P750': '由「{value}」发行的{target}',
-    'P840': '故事设定在「{value}」的{target}',
-    'P915': '实际拍摄地点包括「{value}」的{target}',
-    'P921': '主要主题为「{value}」的{target}',
-    'P1040': '由「{value}」剪辑的{target}',
-    'P1411': '获得「{value}」提名的{target}',
-    'P1431': '由「{value}」担任执行制片人的{target}',
-    'P1433': '刊载于「{value}」的{target}',
-    'P1434': '故事发生在虚构世界「{value}」的{target}',
-    'P1877': '对「{value}」的作品有仿作，或受其作品强烈启发的{target}',
-    'P2079': '采用「{value}」制作技术或方法的{target}',
-    'P2360': '目标受众为「{value}」的{target}',
-    'P2408': '故事发生在「{value}」这一时期或呈现该事件的{target}',
-    'P2515': '由「{value}」担任服装设计的{target}',
-    'P2554': '由「{value}」担任制作设计的{target}',
-    'P4969': '衍生出了「{value}」的{target}',
-    'P7937': '采用「{value}」这一结构或形式的{target}',
-    'P8411': '故事设定环境为「{value}」的{target}',
-}
-DOMAIN_TEMPLATES = {('film', 'P577'): '于「{value}」首次上映或发行的{target}'}
+OUTPUT = base.ROOT / 'results/zhquest-3.4-itlr-annotated-v1'
 
 
-def render_atom(domain, atom):
-    scope = atom['scope']
-    if scope['kind'] not in {'wikidata_statement', 'trial_corpus_evidence', 'reviewed_page_text'} or scope.get('qualifiers'):
-        raise ValueError(f"Unsupported atom scope for {atom['atom_id']}: {scope}")
-    property_id = atom['property_id']
-    value = atom['value_name']
-    if not value.strip():
-        raise ValueError(f"Empty atom value for {atom['atom_id']}")
-    template = DOMAIN_TEMPLATES.get((domain, property_id), TEMPLATES[property_id])
-    return '查找' + template.format(value=value, target=TARGETS[domain]) + '。'
-
-
-def annotate_tree(node, atom_texts):
-    op = node['op']
-    if op == 'ATOM':
-        return {'op': op, 'text': atom_texts[node['atom']]}
-    if op not in {'AND', 'OR', 'DIFF'}:
-        raise ValueError(f'Unexpected exported AST operator: {op}')
-    return {'op': op, 'left': annotate_tree(node['left'], atom_texts),
-            'right': annotate_tree(node['right'], atom_texts)}
-
-
-def make_plans(queries, metadata):
-    atom_texts = {}
+def make_plans(queries, annotations):
     plans = []
     for query in queries:
-        row = metadata[query['id']]
-        atoms = {}
-        for slot, atom_id in row['bindings'].items():
-            definition = row['atom_definitions'][slot]
-            if definition['atom_id'] != atom_id:
-                raise ValueError(f"Inconsistent atom binding for {query['id']}")
-            text = render_atom(row['domain'], definition)
-            if atom_texts.setdefault(atom_id, text) != text:
-                raise ValueError(f'Inconsistent text for {atom_id}')
-            atoms[atom_id] = text
-        # Use the exported DIFF tree. NNF rewrites can change the numerical score.
-        original = row['ast']
-        tree = itlr.from_canonical(annotate_tree(original, atoms))
+        qid = query['id']
+        original = annotations[qid]
+        tree = itlr.from_canonical(original)
         formula = itlr.formula(tree)
-        if itlr.parse_formula(formula) != tree or set(atoms.values()) != set(itlr.terms(tree)):
-            raise ValueError(f"Inconsistent ITLR plan for {query['id']}")
-        plans.append({'query_id': query['id'], 'query_text': query['text'], 'template': row['template_id'],
-                      'atoms': atoms, 'ast': original, 'tree': tree, 'formula': formula})
-    return plans, atom_texts
+        if itlr.parse_formula(formula) != tree:
+            raise ValueError(f"Inconsistent ITLR plan for {qid}")
+        plans.append({'query_id': qid, 'query_text': query['text'], 'atoms': dict(atoms(original)),
+                      'ast': original, 'tree': tree, 'formula': formula})
+    return plans
+
+
+def find_base(system):
+    for name in (EXTENDED_CONFIG, base.DEFAULT_CONFIG):
+        source = base.ROOT / base.load_config(name)['output_dir']
+        if (source / system / 'metrics.json').is_file():
+            return source
+    raise FileNotFoundError(f'{system}: no completed ZhQuest 3.4 Base result')
 
 
 def open_base(system, corpus, queries, dataset, path, lock):
     source = Path(path)
     config = json.loads((source / 'config.json').read_text())
     recorded_dataset = json.loads((source / 'dataset.json').read_text())
-    if any(recorded_dataset[k] != dataset[k] for k in ('archive_sha256', 'manifest')):
+    if recorded_dataset != dataset:
         raise ValueError(f'{source}: incompatible Base dataset')
     folder = source / system
     result = json.loads((folder / 'metrics.json').read_text())
@@ -170,6 +102,42 @@ def open_m3_documents(source, details, documents_hash, document_count, query_cou
     return docs, signature
 
 
+def atom_vectors(system, texts, path, config, details, doc_signature):
+    """Share atom encodings without requiring another method's plans or rankings."""
+    spec = config['models'][system]
+    signature = base.digest({'base_encoding': doc_signature, 'atom_input': texts,
+        'system': system, 'query_prefix': spec.get('query_prefix'),
+        'source': [base.file_sha(Path(__file__)), base.file_sha(Path(base.__file__))]})
+    folder = base.ROOT / '.cache' / 'zhquest-3.4-atoms' / signature
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / '.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return cached_atoms(system, texts, path, config, details, folder, signature)
+
+
+def cached_atoms(system, texts, path, config, details, folder, signature):
+    spec = config['models'][system]
+    cache = folder / 'atom_embeddings.npy'
+    state_path = folder / 'atom_embeddings.state.json'
+    if state_path.is_file():
+        state = json.loads(state_path.read_text())
+        if state['signature'] != signature:
+            raise ValueError(f'Incompatible atom cache: {folder}')
+        if state['completed'] == len(texts):
+            vectors = np.load(cache, mmap_mode='r', allow_pickle=False)
+            dimension = 1024 if spec.get('m3_mode') == 'dense' else spec['dimension']
+            if vectors.dtype != np.float32 or vectors.shape != (len(texts), dimension):
+                raise ValueError(f'Invalid atom vectors: {cache}')
+            return vectors, 'reused'
+    vectors = encode_atoms(system, texts, path, config, details, folder, signature)
+    if spec.get('m3_mode') == 'dense':
+        if vectors.shape != (len(texts), 1024) or not np.isfinite(vectors).all():
+            raise ValueError('Invalid BGE-M3 atom vectors')
+        np.save(cache, vectors, allow_pickle=False)
+        base.atomic_json(state_path, {'signature': signature, 'completed': len(texts)})
+    return vectors, 'encoded'
+
+
 def encode_atoms(system, texts, path, config, details, folder, signature):
     import torch
 
@@ -199,14 +167,14 @@ def encode_atoms(system, texts, path, config, details, folder, signature):
 
 
 def reference_scores(node, similarities):
-    """Independently evaluate the source AST, including its original DIFF scope."""
+    """Independently evaluate the source AST, including original NOT scopes."""
     op = node['op']
     if op == 'ATOM':
         return similarities[node['atom']]
+    if op == 'NOT':
+        return 1.0 - reference_scores(node['arg'], similarities)
     left = reference_scores(node['left'], similarities)
     right = reference_scores(node['right'], similarities)
-    if op == 'DIFF':
-        return left * (1.0 - right)
     return left * right if op == 'AND' else left + right
 
 
@@ -216,13 +184,11 @@ def run(system, plan, atom_texts, corpus, queries, selected, gold, metadata, dat
     path, lock = base.resolve_model(system, spec, offline=True)
     config, details, documents, encoding_signature = open_base(system, corpus, queries, dataset, source, lock)
     texts = sorted(set(atom_texts.values()))
-    signature = base.digest({'base_encoding': encoding_signature, 'atom_input': texts,
-        'query_prefix': config['models'][system].get('query_prefix'), 'source': base.file_sha(Path(__file__))})
     log = logging.getLogger(__name__)
-    log.info('%s: reusing %d Base documents from %s and encoding %d distinct atom texts',
+    log.info('%s: reusing %d Base documents from %s with %d distinct atom texts',
              system, len(documents), source, len(texts))
     started = time.perf_counter()
-    vectors = encode_atoms(system, texts, path, config, details, folder, signature)
+    vectors, atom_source = atom_vectors(system, texts, path, config, details, encoding_signature)
     if vectors.shape != (len(texts), documents.shape[1]) or not np.isfinite(vectors).all():
         raise ValueError(f'{system}: invalid atom vectors')
     k = config['top_k']
@@ -253,8 +219,8 @@ def run(system, plan, atom_texts, corpus, queries, selected, gold, metadata, dat
     base.export_ranking(ranking, ranks, scores, doc_ids, query_ids)
     np.testing.assert_array_equal(checked_ranks(ranking, query_ids, doc_ids, k), ranks)
     np.testing.assert_array_equal(pq.read_table(ranking, columns=['score'])['score'].to_numpy(), scores.ravel())
-    base.atomic_json(folder / 'metrics.json', {'system': system, 'method': 'ITLR annotated decomposition',
-        'source_base': str(Path(source).relative_to(base.ROOT)), 'base_details': details, 'archive_sha256': dataset['archive_sha256'],
+    base.atomic_json(folder / 'metrics.json', {'system': system, 'method': 'ITLR annotated decomposition', 'atom_source': atom_source,
+        'source_base': str(Path(source).relative_to(base.ROOT)), 'base_details': details, 'dataset_sha256': dataset['dataset_sha256'],
         'document_encoding_signature': encoding_signature, 'document_count': len(corpus),
         'reused_document_vectors': len(documents), 'query_count': len(selected), 'unique_atom_texts': len(texts),
         'full_corpus_reference_checked': smoke, 'ranking_rows_verified': ranks.size,
@@ -271,28 +237,21 @@ def main():
         parser.error('--per-template must be positive')
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     original, extended = map(base.load_config, (base.DEFAULT_CONFIG, EXTENDED_CONFIG))
-    corpus, queries, gold, metadata, dataset = base.prepare_dataset(original)
-    selected = select_queries(queries, metadata, args.per_template, original['seed'])
-    # Validate the templates against the entire frozen dataset even in a smoke run.
-    plans, atoms = make_plans(queries, metadata)
-    selected_ids = {row['id'] for row in selected}
-    plan = [item for item in plans if item['query_id'] in selected_ids]
+    data = load_dataset(original, annotated=True)
+    selected = select_queries(data.queries, data.metadata, args.per_template, original['seed'])
+    plan = make_plans(selected, data.annotations)
     atom_texts = {atom: text for item in plan for atom, text in item['atoms'].items()}
-    output = OUTPUT / f'smoke-{args.per_template}-per-template' if args.per_template else OUTPUT / 'full'
-    output.mkdir(parents=True, exist_ok=True)
-    base.atomic_json(output / 'plans.json', {'input': 'annotation-provided AST and atoms',
-        'document_count': len(corpus), 'query_count': len(plan), 'dataset_atoms_validated': len(atoms),
-        'archive_sha256': dataset['archive_sha256'], 'plans': plan})
+    output = OUTPUT / (f'smoke-{args.per_template}-per-template' if args.per_template else 'full')
+    freeze_sample(output, data, selected, original['seed'], args.per_template)
+    base.atomic_json(output / 'plans.json', {'input': 'queries.ast_json', 'atom_text': 'text',
+        'document_count': len(data.corpus), 'query_count': len(plan),
+        'dataset_sha256': data.summary['dataset_sha256'], 'plans': plan})
     for system in dict.fromkeys(args.systems):
         spec = extended['models'].get(system, {})
         if not (spec.get('pooling') or spec.get('m3_mode') == 'dense'):
             parser.error(f'{system}: ITLR requires a dense Base encoder and document vectors')
-        sources = [base.ROOT / cfg['output_dir'] for cfg in (extended, original)]
-        source = next((root for root in sources if (root / system / 'metrics.json').is_file()), None)
-        if source is None:
-            parser.error(f'{system}: no completed v3 Base result')
-        run(system, plan, atom_texts, corpus, queries, selected, gold, metadata, dataset, source, spec,
-            output, args.per_template is not None)
+        run(system, plan, atom_texts, data.corpus, data.queries, selected, data.labels.positive,
+            data.metadata, data.summary, find_base(system), spec, output, args.per_template is not None)
 
 
 if __name__ == '__main__':
