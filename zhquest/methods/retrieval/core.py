@@ -48,7 +48,7 @@ def retrieve(backend: Retriever, documents, queries, k):
             raise ValueError("Invalid result dimensions")
         for row, values in zip(ranks, scores):
             if (row.ndim != 1 or values.shape != row.shape or len(row) > width
-                    or (system != "bm25" and len(row) != width)):
+                    or (system not in ("bm25", "bge-m3-sparse") and len(row) != width)):
                 raise ValueError("Invalid result dimensions")
             if (row.dtype.kind not in "ui" or (row.size and (row.min() < 0 or row.max() >= len(documents)))
                     or not np.isfinite(values).all() or len(set(row)) != len(row)):

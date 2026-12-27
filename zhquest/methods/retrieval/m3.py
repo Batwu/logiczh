@@ -193,7 +193,11 @@ class M3Retriever:
         path = self.checkpoint / "state.json"
         saved = json.loads(path.read_text())["signature"] if path.is_file() else None
         query_hash = digest(queries)
-        for key in m3_signatures(self.documents_hash, self.details, modes):
+        keys = list(m3_signatures(self.documents_hash, self.details, modes))
+        if saved is None:
+            # A fresh query run can reuse compatible document shards without a score checkpoint.
+            keys = [next((key for key in keys if (self.cache_root / key / "000000.npz").is_file()), keys[0])]
+        for key in keys:
             signature = digest({"document_signature": key, "queries": query_hash,
                                 "check_reference": self.check_reference})
             if saved is None or saved == signature:
@@ -291,7 +295,13 @@ class M3Retriever:
         for mode, matrix in matrices.items():
             started = time.perf_counter()
             ranks, scores = rank_rows(matrix, *matrix.shape, k)
+            if mode == "sparse":
+                # Scores are descending. Trim only the returned lists, never the cached matrices.
+                lengths = np.count_nonzero(scores > 0, axis=1)
+                ranks = [row[:n] for row, n in zip(ranks, lengths)]
+                scores = [row[:n] for row, n in zip(scores, lengths)]
             results[modes[mode]] = Ranking(ranks, scores, {
+                **({"positive_only": True} if mode == "sparse" else {}),
                 **details, "mode": mode, "joint_modes": sorted(modes), "document_encoding_seconds": state["encoding_seconds"],
                 "query_encoding_seconds": state["query_encoding_seconds"], "search_seconds": state["scoring_by_mode"][mode],
                 "top_k_seconds": time.perf_counter() - started, "reference_checks": state["reference_checks"],

@@ -51,7 +51,7 @@ def checked_ranks(path, query_ids, doc_ids, k, *, positive_only=False):
         counts = {row["query_id"]: row["returned_count"] for row in states}
         if (len(states) != len(queries) or counts.keys() != queries.keys()
                 or any(row["requested_k"] != k or not 0 <= row["returned_count"] <= k for row in states)):
-            raise ValueError(f"{path}: invalid BM25 result counts")
+            raise ValueError(f"{path}: invalid sparse result counts")
     seen = {qid for qid, count in counts.items() if count == 0}
     ranks = [[] for _ in query_ids] if positive_only else np.empty((len(query_ids), k), dtype=np.int32)
     parquet = pq.ParquetFile(path)
@@ -127,8 +127,9 @@ def summarize(output=OUTPUT):
                     or model_settings(config["models"].get(name)) != model_settings(extended["models"].get(name))
                     or (name == "bm25" and config["bm25"] != original["bm25"])):
                 raise ValueError(f"{path}: Base configuration mismatch")
+            positive_only = name == "bge-m3-sparse" or (name == "bm25" and result["details"].get("positive_only", False))
             ranks = checked_ranks(path.with_name("ranking.parquet"), query_ids, doc_ids, k,
-                                  positive_only=name == "bm25" and result["details"].get("positive_only", False))
+                                  positive_only=positive_only)
             _, summary = evaluate(ranks, doc_ids, queries, data.labels.positive, data.metadata, requested_k=k,
                                   negatives=data.labels.negative)
             verify_metrics(path, result["summary"], summary)

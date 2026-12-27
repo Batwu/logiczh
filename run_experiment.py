@@ -35,7 +35,7 @@ def is_complete(folder):
     complete = all((folder / name).is_file() for name in (
         "metrics.json", "evaluation.json", "ranking.parquet", "queries.parquet",
     ))
-    if complete and folder.name == "bm25":
+    if complete and folder.name in ("bm25", "bge-m3-sparse"):
         return json.loads((folder / "metrics.json").read_text())["details"].get("positive_only", False)
     return complete
 
@@ -163,16 +163,19 @@ def main(argv=None):
             atomic_json(folder / "benchmark.json", {"system": system, "details": details, "created_at_utc": now()})
             continue
         states = export_ranking(folder / "ranking.parquet", ranks, scores, doc_ids, query_ids)
-        if args.m3_smoke_per_template:
-            from summarize_zhquest_v3_base import checked_ranks
-            exported = folder / "ranking.parquet"
-            np.testing.assert_array_equal(checked_ranks(exported, query_ids, doc_ids, config["top_k"]), ranks)
-            saved_scores = pq.read_table(exported, columns=["score"])["score"].to_numpy()
-            np.testing.assert_array_equal(saved_scores.reshape(scores.shape), scores)
-            LOG.info("%s: verified exported Top-%d ranks and scores", system, config["top_k"])
         elapsed = time.perf_counter() - started
         summary = finish_run(folder, data, system, query_ids, config["top_k"],
                              states=states, elapsed_seconds=elapsed)["summary"]
+        if args.m3_smoke_per_template:
+            from summarize_zhquest_v3_base import checked_ranks
+            exported = folder / "ranking.parquet"
+            saved_ranks = checked_ranks(exported, query_ids, doc_ids, config["top_k"],
+                                        positive_only=system == "bge-m3-sparse")
+            for actual, expected in zip(saved_ranks, ranks, strict=True):
+                np.testing.assert_array_equal(actual, expected)
+            saved_scores = pq.read_table(exported, columns=["score"])["score"].to_numpy()
+            np.testing.assert_array_equal(saved_scores, np.concatenate(scores))
+            LOG.info("%s: verified exported Top-%d ranks and scores", system, config["top_k"])
         result = {"system": system, "completed_at_utc": now(),
                   "elapsed_seconds": elapsed, "details": details, "summary": summary,
                   "limitations": ["Mixed annotations with incomplete relevance judgments", "Unjudged treated as zero for metric computation only", "Dense prefix truncation and full-text BM25 differ in input coverage"]}
