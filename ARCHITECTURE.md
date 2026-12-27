@@ -204,7 +204,8 @@ DCI 保留官方 RPC 事件处理，跳过 `events.jsonl` 的序列化和追加�
 
 - [两个中文模板与解析](zhquest/methods/rerank/nsir_fol.py)依据[论文附录 B](https://aclanthology.org/2025.findings-acl.92.pdf#page=14)和[作者的 query2fol、doc2fol](https://github.com/xgl-git/NS-IR-main/blob/5490b8487c2c093aab99533c295b203ac9a9fbb7/utils.py#L138-L187)。查询和文档各有两个中文示例，使用电影和图书语境，保留八条语法规则与原示例的逻辑结构。修正附录颠倒的量词，∀ 表示全称，∃ 表示存在。文档示例按作者解析器使用 `Premises:`。两个模板分别插入完整查询、标题加换行加正文，不输入人工 AST 或标注。
 - 仅调用 [DeepSeek Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion/)，模型为 `deepseek-v4-pro`。温度按论文 §6.3 设为 0.5，关闭[会忽略温度的思考模式](https://api-docs.deepseek.com/guides/thinking_mode/)。沿用 system 和 user 消息，其他采样参数及最大输出长度使用服务默认值。每次请求只转换一个对象，不在本地截断生成输入。
-- 保留 `Predicates:` 和带解释的原始回复。查询取 `Conclusion:`，文档取 `Premises:`，按行去掉 ` ::: ` 之后的解释，保持原序、空格连接。只把提取出的公式送入 FOL 编码。API 错误、输出截断、结构不完整时停止并保留已完成记录。正常结束但回复为空时沿用整题回退。
+- 输出仍须按顺序包含 `Predicates:` 和对应的公式段标题，查询用 `Conclusion:`，文档用 `Premises:`。谓词定义可以为空。公式可单独出现或跨行书写，每行取首个 `:::` 左侧的内容，无分隔符时取整行。分隔符两侧的空格、制表符和右侧解释均可省略。去掉首尾空白，跳过空片段，按原序用单个空格连接，只有合并后的公式进入 FOL 编码。提取器不校验逻辑语法。
+- API 错误、输出截断、缺少必要标题或提取后没有非空公式时停止，不缓存该次翻译。已完成记录保留。模型正常结束但整条回复为空时仍按原规则整题回退。
 - 每次成功后立即将原文、请求配置、返回模型、回复、谓词、逐行公式和合并 FOL 写到 `results/nsir-fol/{query,document}/<请求摘要>.json`。逐题记录的 `trace.query_fol` 和 `trace.document_fol[文档ID]` 是相对该目录的路径。相同请求跨设备、候选池和结果目录复用。离线模式只读，缺失时报告路径。不同提示或模型使用不同记录，切换实验设置时另选排名输出目录。
 - 持久化的 FOL 保留原符号。仅在 BGE 编码时把 `¬ ∧ ∨ ⊕ ∃` 映射成非、且、或、异或、存在，保留 `→ ↔ ∀`。按字符偏移定位完整符号的首个 token，否定权重为 −1，其他七项为 +1。原文和公式各自最多 512 token。沿用作者代码的 0.2 位置惩罚、对角 LA、含量词且未缩放的 CC。保留本地的 CLS 维度和掩码修正。
 - Qwen3-Embedding 三种规模的分词器都能还原八个符号，但空格会影响切分。样例 `∀x (电影(x) ∧ ¬科幻(x)) → ∃y (故事(y) ∨ 题材(y)) ↔ 甲 ⊕ 乙` 中带前导空格的 ∃、∨、⊕ 各跨两个 token。其[官方句向量](https://huggingface.co/Qwen/Qwen3-Embedding-4B)取最后有效位置，缺少 BGE 的 CLS。主实验保留 BGE 以贴合作者的表示方法。

@@ -116,18 +116,18 @@ SETTINGS = {"endpoint": ENDPOINT, **PARAMETERS, "prompt_sha256": digest([SYSTEM,
 
 
 def parse_fol(reply, section):
-    """Keep the authors' section and line order, excluding predicate definitions and glosses."""
+    """Join formula lines in order, allowing empty definitions and optional glosses."""
     _, header, body = reply.partition("Predicates:")
     predicates, marker, lines = body.partition(section)
-    if not header or not marker or not predicates.strip() or not lines.strip():
+    if not header or not marker:
         raise ValueError(f"NS-IR expected Predicates: followed by {section}")
     formulas = []
-    for line in lines.strip().splitlines():
-        if line.strip():
-            formula, sep, explanation = line.partition(":::")
-            if not sep or not formula.strip() or not explanation.strip():
-                raise ValueError(f"NS-IR expected a formula and explanation in {section}")
-            formulas.append(formula.strip())
+    for line in lines.splitlines():
+        formula = line.partition(":::")[0].strip()
+        if formula:
+            formulas.append(formula)
+    if not formulas:
+        raise ValueError(f"NS-IR expected a nonempty formula in {section}")
     return {"predicates": predicates.strip(), "formulas": formulas, "fol": " ".join(formulas)}
 
 
