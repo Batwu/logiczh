@@ -116,9 +116,8 @@ def relations(group):
 
 
 def describe(rows, corpus, pool):
-    legacy_keys = {(tuple(sorted(q["queries"])), tuple(q["operators"])) for q in rows}
     return dict(queries=len(rows), documents=len(corpus), positives=sum(len(q["documents"]) for q in rows),
-                restored=len(rows)-len(legacy_keys), groups=len(pool),
+                groups=len(pool),
                 logical=sum(g.logical for g in pool), sizes=dict(Counter(len(g.rows) for g in pool)),
                 slots=sum(len(g.rows) for g in pool),
                 covered=len({q["query_id"] for g in pool for q in g.rows}))

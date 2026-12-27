@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import random
 import re
+import shutil
 import time
 
 import torch
@@ -51,10 +52,8 @@ def arguments(argv=None):
     p.add_argument("--lr", type=float, default=5e-6)
     p.add_argument("--warmup", type=int, default=25)
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--flip-false-negative-full", "--flip_false_negative_full",
-                   action="store_true", help="Also promote known positives within each rank's batch")
-    p.add_argument("--no-flip-false-negative-full", "--no_flip_false_negative_full",
-                   dest="flip_false_negative_full", action="store_false", help="Use only sampled and subset positives (default)")
+    p.add_argument("--flip-false-negative-full", action=argparse.BooleanOptionalAction, default=False,
+                   help="Also promote known positives within each rank's batch")
     p.add_argument("--temperature", type=float, default=.1)
     p.add_argument("--alpha", type=float, default=.5)
     p.add_argument("--subset-weight", type=float, default=.2)
@@ -119,6 +118,7 @@ def export(model, tokenizer, target, zero, rank, args):
         model.save_pretrained(target, safe_serialization=True)
     if rank == 0:
         tokenizer.save_pretrained(target)
+        shutil.copyfile(target.parent / "run.json", target / "run.json")
         (target/"retrieval.json").write_text(json.dumps(dict(
             instruction=args.instruction, pooling="last_token", normalize=True,
             max_length=args.max_length, document_format="title\ntext",

@@ -1,36 +1,6 @@
 # Adapted from yanzhen4/LogiCoL @ c14edb2f772a7bddbbf0d8de493c705ed2675d80
 import torch
 
-def neg_inf(dtype):
-    return torch.finfo(dtype).min
-
-def small_val(dtype):
-    return torch.finfo(dtype).tiny
-
-def logsumexp(x, keep_mask=None, add_one=True, dim=1):
-    if keep_mask is not None:
-        x = x.masked_fill(~keep_mask, neg_inf(x.dtype))
-    if add_one:
-        zeros = torch.zeros(x.size(dim - 1), dtype=x.dtype, device=x.device).unsqueeze(
-            dim
-        )
-        x = torch.cat([x, zeros], dim=dim)
-
-    output = torch.logsumexp(x, dim=dim, keepdim=True)
-
-    if keep_mask is not None:
-        output = output.masked_fill(~torch.any(keep_mask, dim=dim, keepdim=True), 0)
-    return output
-
-def normalize_similarity(similarity_matrix):
-    """
-    Normalize a similarity matrix such that the most similar element per row is 1
-    and the least similar element per row is 0 using min-max normalization.
-    """
-    min_values = similarity_matrix.min(dim=1, keepdim=True)[0]
-    max_values = similarity_matrix.max(dim=1, keepdim=True)[0]
-    normalized_matrix = (similarity_matrix - min_values) / (max_values - min_values + 1e-8)  # Avoid division by zero
-    return normalized_matrix
 
 def supercon_loss(doc_embeds, pos_mask, neg_mask, temperature = 0.1):
     """
@@ -52,14 +22,15 @@ def supercon_loss(doc_embeds, pos_mask, neg_mask, temperature = 0.1):
 
     mat = mat - mat_max.detach()
 
-    denominator = logsumexp(
-        mat, keep_mask=(pos_mask + neg_mask).bool(), add_one=False, dim=1
-    )
+    keep = (pos_mask + neg_mask).bool()
+    masked = mat.masked_fill(~keep, torch.finfo(mat.dtype).min)
+    denominator = torch.logsumexp(masked, dim=1, keepdim=True)
+    denominator = denominator.masked_fill(~keep.any(dim=1, keepdim=True), 0)
 
     log_prob = mat - denominator
 
     mean_log_prob_pos = (pos_mask * log_prob).sum(dim=1) / (
-        pos_mask.sum(dim=1) + small_val(mat.dtype)
+        pos_mask.sum(dim=1) + torch.finfo(mat.dtype).tiny
     )
 
     valid_mean_log_prob_pos = -mean_log_prob_pos
@@ -73,7 +44,8 @@ def supercon_loss(doc_embeds, pos_mask, neg_mask, temperature = 0.1):
 
     return loss
 
-def exclusion_loss(embeddings, query_indices, document_indices, exclusion_relation_mask, scale=0.5, normalization=0, margin=0.2):
+
+def exclusion_loss(embeddings, query_indices, document_indices, exclusion_relation_mask, scale=0.5, margin=0.2):
     """
     Exclusion loss: penalizes exclusion-related queries that attend to similar documents.
     Encourages high KL divergence between their document similarity distributions.
@@ -92,12 +64,8 @@ def exclusion_loss(embeddings, query_indices, document_indices, exclusion_relati
     sim_q1_d = torch.mm(q1_embeddings, document_embeddings.T)
     sim_q2_d = torch.mm(q2_embeddings, document_embeddings.T)
 
-    if normalization == 1:
-        sim_q1_d = normalize_similarity(sim_q1_d)
-        sim_q2_d = normalize_similarity(sim_q2_d)
-    else:
-        sim_q1_d = torch.softmax(sim_q1_d, dim=1)
-        sim_q2_d = torch.softmax(sim_q2_d, dim=1)
+    sim_q1_d = torch.softmax(sim_q1_d, dim=1)
+    sim_q2_d = torch.softmax(sim_q2_d, dim=1)
 
     sim_q1_d = torch.clamp(sim_q1_d, min=1e-8)
     sim_q2_d = torch.clamp(sim_q2_d, min=1e-8)
@@ -114,7 +82,8 @@ def exclusion_loss(embeddings, query_indices, document_indices, exclusion_relati
 
     return constraints.sum() * scale / non_zero_mask_count
 
-def subset_loss_asymmetric(embeddings, query_indices, document_indices, subset_relation_mask, scale = 0.5, normalization = 0, margin = 0):
+
+def subset_loss_asymmetric(embeddings, query_indices, document_indices, subset_relation_mask, scale=0.5, margin=0):
     """
     Subset loss
     """
@@ -133,12 +102,8 @@ def subset_loss_asymmetric(embeddings, query_indices, document_indices, subset_r
     sim_q1_d = torch.mm(q1_embeddings, document_embeddings.T)
     sim_q2_d = torch.mm(q2_embeddings, document_embeddings.T)
 
-    if normalization == 1:
-        sim_q1_d = normalize_similarity(sim_q1_d)
-        sim_q2_d = normalize_similarity(sim_q2_d)
-    else:
-        sim_q1_d = (sim_q1_d + 1) / 2
-        sim_q2_d = (sim_q2_d + 1) / 2
+    sim_q1_d = (sim_q1_d + 1) / 2
+    sim_q2_d = (sim_q2_d + 1) / 2
 
     sim_q1_d = torch.clamp(sim_q1_d, min=1e-8)
     sim_q2_d = torch.clamp(sim_q2_d, min=1e-8)

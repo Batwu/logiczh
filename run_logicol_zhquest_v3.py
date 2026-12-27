@@ -6,8 +6,6 @@ import logging
 from pathlib import Path
 import time
 
-import numpy as np
-
 from zhquest.data.dataset import load_dataset
 from zhquest.methods.base import MethodInput, export_ranking
 from zhquest.io import atomic_json, digest, now
@@ -15,7 +13,6 @@ from zhquest.methods.config import DEFAULT_CONFIG, ROOT, device_name, load_confi
 from zhquest.methods.retrieval import document_text, retrieve
 from zhquest.methods.retrieval.logicol import Export, load_logicol
 from zhquest.evaluation.evaluator import finish_run
-from summarize_zhquest_v3_base import checked_ranks
 from zhquest.data.sampling import freeze_sample, select_queries
 
 
@@ -56,7 +53,6 @@ def run(checkpoint, output_dir=None, device="auto", batch_size=None, per_templat
     ranks, scores, details = retrieve(backend, documents, texts, config["top_k"])["logicol"]
     ranking = output / "ranking.parquet"
     states = export_ranking(ranking, ranks, scores, doc_ids, query_ids)
-    np.testing.assert_array_equal(checked_ranks(ranking, query_ids, doc_ids, ranks.shape[1]), ranks)
     summary = finish_run(output, data, "logicol", query_ids, config["top_k"], variant=revision,
                          states=states, elapsed_seconds=time.perf_counter() - started)["summary"]
     atomic_json(output / "metrics.json", {

@@ -1,0 +1,37 @@
+{
+  "queries": 990,
+  "documents": {
+    "zhwiki": 4685,
+    "quest_en_mt": 9965
+  },
+  "unique_pairs": 55945,
+  "labels_by_source": {
+    "quest_en_mt": 38521,
+    "zhwiki": 17424
+  },
+  "original_pairs": 55956,
+  "merged_native_pairs": 11,
+  "recovered_queries": 124,
+  "queries_with_mt": 948,
+  "missing_source_links": 0,
+  "template_counts": {
+    "single": 422,
+    "NOT": 231,
+    "AND": 125,
+    "AND AND": 30,
+    "OR": 127,
+    "AND NOT": 23,
+    "OR OR": 32
+  },
+  "review_pages": 4604,
+  "sentence_postprocessing": {
+    "suspicious": 2213,
+    "latin": 6117,
+    "unsupported_name_removed": 2614,
+    "numeric": 1741,
+    "taxonomy": 2607,
+    "media": 531,
+    "conservation_fixed": 190,
+    "non_chinese": 131
+  }
+}

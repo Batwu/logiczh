@@ -33,7 +33,7 @@ DS_BUILD_OPS=0 pip install -r logicol/requirements.txt
 python -m logicol.train --check-data
 ```
 
-从仓库运行时，请先将 `train_zh_natural.jsonl`、`corpus.jsonl` 和 `qrels.jsonl` 放入 `data/logicol/hybrid/`。使用训练包时，这些文件已包含在包内。
+仓库和独立训练包都包含[中文训练集及复现说明](../data/logicol/hybrid/README.md)。自检应显示 990 条查询、14,650 篇文档和 55,945 对正例。训练无需 C-SCIR 评测数据。首次运行需能下载锁定的基座模型和分词器，离线运行可用 `--model` 指定对应的本地快照。
 
 ## 4B 双卡
 
@@ -68,7 +68,7 @@ CUDA_VISIBLE_DEVICES=0,1 SIZE=0.6B GPUS=2 bash logicol/launch.sh --output output
 
 默认关闭完整正例纠正，保留上游的子集正例传播。每条查询抽取一篇文档，查询与文档的正例掩码为 `I + subset.T`。例如，组内 A AND B 的采样正例也作为 A 的正例。
 
-使用 `--flip-false-negative-full` 或 `--flip_false_negative_full` 可额外开启 Flip。开启后，若本卡当前微批次中其他位置的文档也属于该查询的 `documents`，这些位置会从负例改为正例。纠正范围可以跨组，但不跨卡或跨微批次。重复文档保留各自的位置。子集与互斥约束矩阵保持不变。
+使用 `--flip-false-negative-full` 可额外开启 Flip，`--no-flip-false-negative-full` 显式关闭。开启后，若本卡当前微批次中其他位置的文档也属于该查询的 `documents`，这些位置会从负例改为正例。纠正范围可以跨组，但不跨卡或跨微批次。重复文档保留各自的位置。子集与互斥约束矩阵保持不变。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 SIZE=0.6B bash logicol/launch.sh \
@@ -85,7 +85,9 @@ bash logicol/launch.sh --save-state --output outputs/run-a
 bash logicol/launch.sh --resume outputs/run-a/state/epoch-5 --output outputs/run-b --save-state
 ```
 
-恢复仅支持相同卡数、模型、分片策略、训练参数和数据，--epochs 表示总轮数。恢复时须保持 Flip 开关和混合精度一致。FP16 的 `--save-state` 会同时保存梯度缩放器状态。恢复旧版断点时需按原 `run.json` 还原指令、长度、每卡组数和 Flip 开关等设置。旧版 v2 默认训练需通过 `--instruction` 传入原指令 B，并显式添加 `--flip-false-negative-full`。旧断点若缺少 Hub 版本记录，会提示并沿用当前锁定版本，无法从断点核验旧版分词器。只加载可信的本地状态。保存优化器状态非常占空间，按 4B 模型每个保存点额外预留约 65 GB 或更多。正式评测使用 `epoch-10` 导出的模型权重。`retrieval.json`  记录训练时的查询前缀、截断长度和池化设置。导出目录是基础编码器格式，请勿交给自动回退到均值池化的加载器。
+恢复仅支持相同卡数、模型、分片策略、训练参数和数据，--epochs 表示总轮数。恢复时须保持 Flip 开关和混合精度一致。FP16 的 `--save-state` 会同时保存梯度缩放器状态。恢复旧版断点时需按原 `run.json` 还原指令、长度、每卡组数和 Flip 开关等设置。旧版 v2 默认训练需通过 `--instruction` 传入原指令 B，并显式添加 `--flip-false-negative-full`。旧断点若缺少 Hub 版本记录，会提示并沿用当前锁定版本，无法从断点核验旧版分词器。只加载可信的本地状态。保存优化器状态非常占空间，按 4B 模型每个保存点额外预留约 65 GB 或更多。正式评测使用 `epoch-10` 导出的模型权重。`retrieval.json` 记录训练时的查询前缀、截断长度和池化设置。导出目录是基础编码器格式，请勿交给自动回退到均值池化的加载器。
+
+每次导出都将训练根目录的 `run.json` 原样复制到 `epoch-N/`，便于在另一台机器上核对基座版本、Flip、损失权重、采样设置与训练数据 SHA256。旧权重目录仍可直接评测。
 
 ## 在 C-SCIR（ZhQuest 3.4）上评测
 
@@ -104,4 +106,4 @@ python run_logicol_zhquest_v3.py --checkpoint outputs/logicol-v3/4B/epoch-10 --d
 - 使用 data/logicol/hybrid/train_zh_natural.jsonl 的 nl_query 和 documents，按 corpus.jsonl 的 idx 取标题和正文。qrels.jsonl 仅用于一致性验证。每组对比使用原代码的子集正例传播，互斥使用 strict 模式。逻辑关系基于有序原子与算符，保留上游关系判断规则。温度 0.1 沿用上游实际函数默认值。损失为 SupCon + 0.2 × subset + 0.1 × exclusion，后两者内部 scale 为 0.5，margin 分别为 0.2、0.1。只在组内建立逻辑关系，跨卡共享对比文档。用 --subset-weight 0 --exclusion-weight 0 可做保留子集正例传播的消融。
 - 按默认分组（α=0.5，seed=42）统计，82 个逻辑组有 690 条有向子集关系，其中 570 条的标注正例未完全体现包含关系。未标注的文档不能直接视为显式负例。295 对互斥查询中有 3 对共享正例，涉及 6 篇文档。回查原始 QUEST + Variants 可见相同重叠。保留所有标注与逻辑约束，不据此补标、删样本或屏蔽关系。
 - 温度可通过 `--temperature` 覆盖。文档不加指令。评测时固定使用与同规模 Qwen3-Embedding 一致的指令 B 和 8192 token 上限。训练原值和推理参数分别记录在 `training_retrieval` 与 `retrieval`。
-- 用 `python -m logicol.pack` 生成 `dist/logicol-zh-train-v3.zip`。包内包含训练代码、配置、版本锁和训练必需数据。完整语料构建记录在原工程 data/logicol/ 下。
+- 在仓库根目录执行 `python -m logicol.pack` 生成 `dist/logicol-zh-train-v3.zip`。包内包含训练代码、配置、版本锁、训练数据和 `SHA256SUMS`。请解压至空目录后从安装与自检步骤开始。

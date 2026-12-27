@@ -139,7 +139,9 @@ BGE-M3 ColBERT 在 CPU、CUDA、MPS 和 NPU 上使用相同的分块策略。以
 
 每条查询抽取一篇正例。默认正例掩码为 `I + subset.T`，保留组内子集传播。完整正例纠正（Flip）默认关闭，显式传入 `--flip-false-negative-full` 时额外识别本卡同一微批次中的已标注正例。保留原始标注和逻辑关系，标注重叠见[训练说明](logicol/README.md#适配说明与实验口径)。
 
-新训练写入 `outputs/logicol-v3/<size>/`，保留第 5、10 轮导出，正式评测预先固定第 10 轮。评测将导出的 `retrieval.json` 记录为 `training_retrieval`，实际推理设置记录为 `retrieval`。C-SCIR 推理始终与基座共用指令 B。基础检索、基础结果汇总、LogiCoL 和重排仍写入各自的 `v2` 结果目录。更改推理指令后需重新检索或重排。
+[独立训练数据](data/logicol/hybrid/README.md)随仓库和训练包提供。新训练写入 `outputs/logicol-v3/<size>/`，第 5、10 轮导出目录均保留原始 `run.json`，包含训练参数、分组统计和数据指纹。正式评测预先固定第 10 轮。评测将导出的 `retrieval.json` 记录为 `training_retrieval`，实际推理设置记录为 `retrieval`。C-SCIR 推理始终与基座共用指令 B。
+
+基础检索默认写入 `results/zhquest-3.4-base-v3/`，基础结果汇总写入 `results/zhquest-3.4-base-unified-v2/`，LogiCoL 评测写入 `results/zhquest-3.4-logicol-v2/`，重排写入 `results/zhquest-3.4-rerank-v2/`。LogiCoL 将排名交给统一评测层读取、校验和计分。更改推理指令后需重新检索或重排。
 
 ### 组合逻辑检索
 

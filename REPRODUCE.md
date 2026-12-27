@@ -287,7 +287,11 @@ The runner builds a persistent first-order CSC index from the existing BGE-M3 Sp
 
 ## LogiCoL
 
-Prepare the training environment and data using the [training and export guide](logicol/README.md).
+Follow the [training and export guide](logicol/README.md) to prepare the environment.
+The repository includes the [Chinese training split](data/logicol/hybrid/README.md).
+To move training to another machine, run `python -m logicol.pack` and transfer
+`dist/logicol-zh-train-v3.zip`. Extract it into an empty directory and verify
+the files there with `sha256sum -c SHA256SUMS`. The model weights are separate.
 For the default 4B run on two GPUs, use the following commands.
 
 ```bash
@@ -295,8 +299,9 @@ python -m logicol.train --check-data
 CUDA_VISIBLE_DEVICES=0,1 bash logicol/launch.sh
 ```
 
-Both sizes train on the original positive labels from the Chinese Wikipedia
-training set. The training query template is `Instruct: {C}\nQuery:{query}`.
+Both sizes use the original positive labels from the selected QUEST+Variants
+queries with Chinese Wikipedia articles and translated English articles.
+The training query template is `Instruct: {C}\nQuery:{query}`.
 Instruction C reads as follows.
 
 > Given a Chinese search query, retrieve Wikipedia articles about entities that satisfy all logical conditions expressed in the query.
@@ -309,9 +314,10 @@ Use epoch 10 for the main comparison, fixed before evaluating on C-SCIR.
 For 0.6B, train with `CUDA_VISIBLE_DEVICES=0 SIZE=0.6B bash logicol/launch.sh`
 and substitute `0.6B` in the checkpoint paths below.
 
-Transfer the entire `epoch-10` directory,
-including the tokenizer, `config.json`, `retrieval.json` and all safetensors
-files. A sharded export also needs its index. Optimizer checkpoints under
+Transfer the entire `epoch-10` directory, including the tokenizer, `config.json`,
+`retrieval.json` and all safetensors files. Each new export also includes a
+copy of the training run's `run.json` with arguments, sampler settings and the
+data fingerprint. A sharded export also needs its index. Optimizer checkpoints under
 `state/` cannot be used for inference.
 
 Run from the experiment repository with `requirements.txt`, the checked-in ZhQuest

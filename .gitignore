@@ -9,6 +9,15 @@
 !/zhquest_release.py
 !/data/
 /data/*
+!/data/logicol/
+/data/logicol/*
+!/data/logicol/hybrid/
+/data/logicol/hybrid/*
+!/data/logicol/hybrid/README.md
+!/data/logicol/hybrid/stats.json
+!/data/logicol/hybrid/train_zh_natural.jsonl
+!/data/logicol/hybrid/corpus.jsonl
+!/data/logicol/hybrid/qrels.jsonl
 !/data/releases/
 /data/releases/*
 !/data/releases/C-SCIR/
