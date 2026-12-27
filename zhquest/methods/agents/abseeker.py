@@ -131,6 +131,7 @@ def run(args, parser):
                     "agent": args.agent, "model": model, "revision": args.model_revision,
                     "system": args.system, "workers": args.workers,
                     "mode": args.mode, "loop": "native", "retriever": retriever_info, "reading": args.reading,
+                    "submission_version": 2,
                     "preview_tokenizer_sha256": file_sha(preview_path),
                     "endpoint": args.endpoint, "summary_endpoint": args.summary_endpoint,
                     "summary_model": args.summary_model, "summary_revision": args.summary_revision,

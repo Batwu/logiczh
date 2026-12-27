@@ -183,7 +183,7 @@ def ranking_prompt(episode, query, trajectory, suffix):
     return prefix + suffix, True
 
 
-def structured_rank_response(endpoint, model, key, episode, prompt):
+def structured_rank_response(endpoint, model, key, episode, prompt, trace):
     items = {"type": "string"}
     if episode.visible:
         items["enum"] = sorted(episode.visible)
@@ -206,13 +206,19 @@ def structured_rank_response(endpoint, model, key, episode, prompt):
             if response.is_redirect:
                 return None, "inference_error"
             response.raise_for_status()
-            text = response.json()["choices"][0]["text"]
+            choice = response.json()["choices"][0]
+            text = choice["text"]
+            trace["structured_finish_reason"] = choice.get("finish_reason")
     except requests.Timeout:
         return None, "timeout"
     except (requests.RequestException, KeyError, IndexError, TypeError, ValueError):
         return None, "inference_error"
     if isinstance(text, str):
         episode.tokens += len(episode.engine.encode(text))
+    if trace["structured_finish_reason"] == "length":
+        return text, "output_truncated"
+    if trace["structured_finish_reason"] in ("error", "content_filter", "aborted"):
+        return text, "inference_error"
     if not isinstance(text, str):
         return None, "invalid_submission"
     return text, None
@@ -225,6 +231,7 @@ class DeadlineResponse:
         self.remaining = remaining
         self.report_error = report_error
         self.http_context_error = False
+        self.finish_reason = None
 
     def __getattr__(self, name):
         return getattr(self.response, name)
@@ -259,7 +266,8 @@ class DeadlineResponse:
                     return
                 if isinstance(line, bytes) and line.startswith(b"data:"):
                     last_data = now
-                if isinstance(line, bytes) and line.startswith(b"data:") and b'"error"' in line:
+                if isinstance(line, bytes) and line.startswith(b"data:") and (
+                        b'"error"' in line or b'"finish_reason"' in line):
                     try:
                         event = json.loads(line[5:])
                     except ValueError:
@@ -268,6 +276,9 @@ class DeadlineResponse:
                         if self.report_error(json.dumps(event["error"]), "sse"):
                             yield b'data: {"error":{"message":"maximum context length exceeded"}}'
                             return
+                    elif isinstance(event, dict) and event.get("choices"):
+                        choice = event["choices"][0] or {}
+                        self.finish_reason = choice.get("finish_reason") or self.finish_reason
                 yield line
         except requests.RequestException as exc:
             timed_out = isinstance(exc, requests.Timeout) or "timed out" in str(exc).lower()
@@ -308,6 +319,7 @@ class NativeLoop:
 
         original_stream = native["get_stream_response"]
         last_completion = ""
+        last_response = None
         last_error = None
         context_overflows = []
         last_prompt = ""
@@ -316,7 +328,8 @@ class NativeLoop:
             session.trust_env = False
 
             def post(_url, *, json, stream, timeout):
-                nonlocal last_error, request_number
+                nonlocal last_error, request_number, last_response
+                last_response = None
                 remaining = episode.remaining()
                 if remaining <= 0:
                     raise NativeDeadline("Native episode wall-time limit reached")
@@ -359,8 +372,9 @@ class NativeLoop:
                 except requests.RequestException:
                     last_error = "inference_error"
                     raise
-                return DeadlineResponse(response, episode.remaining, report_error,
-                                        self.stream_timeouts.get("max_idle_seconds"))
+                last_response = DeadlineResponse(response, episode.remaining, report_error,
+                                                 self.stream_timeouts.get("max_idle_seconds"))
+                return last_response
 
             def capture(url, payload, **kwargs):
                 nonlocal last_completion, prompt_tokens, peak_prompt_tokens, last_prompt
@@ -394,12 +408,15 @@ class NativeLoop:
         # Use the actual final model turn. Some upstream convenience wrappers
         # strip the answer tags or synthesize a context-limit answer.
         final = last_completion.split("</think>", 1)[-1]
+        finish = last_response.finish_reason if last_response is not None else None
         stop = native_stop
         if episode.remaining() <= 0:
             stop = "timeout"
         if stop != "timeout":
             if last_error:
                 stop = last_error
+            elif finish in ("error", "content_filter", "aborted"):
+                stop = "inference_error"
             elif "</answer>" in final:
                 stop = "answer"
             elif ((result.get("tool_calls") or 0) >= self.budgets["tool_count_max"]
@@ -414,13 +431,16 @@ class NativeLoop:
         ranking, status, invalid, duplicates = [], "no_submission", 0, 0
         if stop == "answer" or (stop == "no_final_answer_after_tools_disabled" and final.strip()):
             ranking, status, invalid, duplicates = protocol.submit(final, episode.visible)
+        # Preserve the original retry policy even if the provider reports truncation.
+        trigger = "invalid_submission" if stop == "answer" and status == "invalid_submission" else stop
+        retry = status in {"invalid_submission", "no_submission"} and (
+            trigger == "invalid_submission" or trigger in RECOVERABLE_STOPS)
+        if finish == "length" and stop not in ("timeout", "stream_timeout", "inference_error"):
+            status = "output_truncated"
         original_status = status
         structured = {"structured_submission_attempted": False}
         trajectory = result.get("full_traj") or last_prompt
-        trigger = "invalid_submission" if stop == "answer" and status == "invalid_submission" else stop
-        if (allow_structured_submission and trajectory
-                and status in {"invalid_submission", "no_submission"}
-                and (trigger == "invalid_submission" or trigger in RECOVERABLE_STOPS)):
+        if allow_structured_submission and trajectory and retry:
             started = time.monotonic()
             suffix = native["template"].render(messages=[{
                 "role": "user",
@@ -436,16 +456,19 @@ class NativeLoop:
                 episode.input_tokens += count
                 peak_prompt_tokens = max(peak_prompt_tokens, count)
                 structured.update(structured_submission_attempted=True, structured_prompt_tokens=count)
-                text, structured_status = structured_rank_response(endpoint, model, key, episode, prompt)
+                text, structured_status = structured_rank_response(endpoint, model, key, episode, prompt, structured)
                 if structured_status is None:
                     ranking, status, invalid, duplicates = protocol.submit(f"<answer>{text}</answer>", episode.visible)
                     structured_status = status
+                elif structured_status == "output_truncated":
+                    ranking, _, invalid, duplicates = protocol.submit(f"<answer>{text}</answer>", episode.visible)
+                    status = structured_status
             structured.update(structured_submission=text, structured_submission_status=structured_status,
                               structured_submission_seconds=time.monotonic() - started)
         return {
             "searches": episode.searches, "reads": episode.reads, "actions": episode.actions,
             "ranking": ranking, "raw_submission": final, "status": status,
-            "original_submission_status": original_status, **structured,
+            "original_submission_status": original_status, "original_finish_reason": finish, **structured,
             "exploration_stop": stop, "invalid_ids": invalid, "duplicate_ids": duplicates,
             "native_stop": native_stop, "exploration_failed": stop != "answer",
             "context_overflows": context_overflows,

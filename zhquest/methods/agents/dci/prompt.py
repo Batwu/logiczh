@@ -24,6 +24,7 @@ def build_ir_prompt(query: str, corpus_hint: str, limit: int) -> str:
         "- Read each candidate document carefully before including it. Including an irrelevant document hurts precision.\n"
         "- A document is relevant only if it directly addresses the question or provides essential supporting evidence for the answer. Do NOT include tangential or loosely related documents.\n\n"
         "RANKING INSTRUCTIONS:\n"
+        "- If no documents qualify, put [] alone under the Relevant Documents heading instead of a numbered list.\n"
         "- Rank the final list by relevance: the most directly useful document for answering the question goes first. Ranking quality affects NDCG score.\n\n"
         f"Your response MUST follow this exact format:\n"
         f"Relevant Documents (ranked by relevance, most relevant first; maximum {limit}):\n"

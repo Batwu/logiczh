@@ -51,6 +51,18 @@ def ranking_ids(paths, corpus_ids, limit):
     return list(ranking)
 
 
+def parse_submission(text, corpus_ids, limit):
+    # An empty array must be the entire ranking block, before any explanation.
+    block = text.replace("\\n", "\n").replace("\r\n", "\n")
+    if re.search(r"Relevant Documents(?:[ \t]*\([^\n]*\))?[ \t]*:[ \t]*\n?"
+                 r"[ \t]*\[\s*\][ \t]*(?=\n\s*\n|\nExplanation:|\s*\Z)", block):
+        return [], "explicit_empty"
+    paths = parse_retrieved_docs(text)
+    if not paths:
+        return [], "invalid_format" if text.strip() else "no_submission"
+    ids = ranking_ids((normalize_retrieved_path(p, Path("/corpus")) for p in paths), corpus_ids, limit)
+    return ids, "ranked" if ids else "invalid_documents"
+
+
 def parse_ranking(text, corpus_ids, limit):
-    paths = (normalize_retrieved_path(p, Path("/corpus")) for p in parse_retrieved_docs(text))
-    return ranking_ids(paths, corpus_ids, limit)
+    return parse_submission(text, corpus_ids, limit)[0]

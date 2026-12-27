@@ -18,7 +18,7 @@ def compare(folders, output):
     for folder in folders:
         manifest = json.loads((folder / "manifest.json").read_text())
         key = [manifest[k] for k in ("dataset", "queries", "pairs", "pair_sha256", "mode", "config")]
-        key.extend(manifest.get(k) for k in ("loop", "reading", "preview_tokenizer_sha256"))
+        key.extend(manifest.get(k) for k in ("loop", "reading", "preview_tokenizer_sha256", "submission_version"))
         if manifest.get("reading") == "summary":
             key.extend(manifest.get(k) for k in ("summary_model", "summary_revision"))
         if protocol_key is None:
@@ -70,9 +70,7 @@ def route_results(store, query_ids, gold):
         submission_failed = record["status"] not in VALID_SUBMISSIONS
         original_status = record.get("original_submission_status", record["status"])
         structured_status = record.get("structured_submission_status")
-        exploration_failed = record.get("exploration_failed", stop in {
-            "exploration_error", "native_error", "timeout", "context_token_limit",
-        })
+        exploration_failed = record.get("exploration_failed", stop != "answer")
         overflows = record.get("context_overflows")
         for route, ranking in results.items():
             failed = submission_failed if route == "agent_ranking" else exploration_failed
@@ -92,6 +90,9 @@ def route_results(store, query_ids, gold):
                         "total_tokens", 0) for e in record["reads"]),
                     "seconds": record["seconds"],
                     "exploration_stop": stop, "submission_status": record["status"],
+                    "invalid_ids": record.get("invalid_ids"),
+                    "original_finish_reason": record.get("original_finish_reason"),
+                    "structured_finish_reason": record.get("structured_finish_reason"),
                     "original_submission_status": original_status,
                     "structured_submission_status": structured_status,
                     "structured_submission_trigger": record.get("structured_submission_trigger"),

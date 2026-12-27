@@ -10,10 +10,11 @@ import tempfile
 import time
 from urllib.parse import urlsplit
 
-from .parser import parse_ranking
+from .parser import parse_submission
 from .prompt import build_ir_prompt
 from .recorder import RunRecorder
 from .rpc import PiRpcClient, build_pi_command
+from zhquest.evaluation.rankings import normalize_failure
 from zhquest.io import atomic_json, digest, freeze_json
 from ...base import QueryResult
 from ...cache import cache_dir, directory_lock
@@ -23,7 +24,8 @@ from ..core import AgentRun, TraceStore, publish
 
 
 QID = re.compile(r"Q[1-9][0-9]*")
-TERMINAL = ("completed", "turn_limit", "timeout", "api_rejected")
+TERMINAL = ("completed", "turn_limit", "timeout", "api_rejected", "output_truncated",
+            "invalid_format", "invalid_documents", "no_submission")
 
 
 def export_corpus(cache, corpus, dataset_sha):
@@ -61,11 +63,17 @@ def verify_sandbox(container, doc):
                    check=True, timeout=90)
 
 
+def last_assistant(messages):
+    return next((m for m in reversed(messages) if m.get("role") == "assistant"), {})
+
+
 def agent_status(messages):
     # Only the final assistant message is decisive after a recoverable API error.
-    last = next((m for m in reversed(messages) if m.get("role") == "assistant"), {})
+    last = last_assistant(messages)
     reason = last.get("stopReason")
     error = last.get("errorMessage") or ""
+    if reason == "length":
+        return "output_truncated", "Final assistant message reached the output token limit"
     if reason in ("error", "aborted", "content_filter"):
         refused = reason == "content_filter" or any(
             text in error.lower() for text in ("content_filter", "content exists risk"))
@@ -100,11 +108,20 @@ def launch(work, query, corpus_ids, container, config, api_base_url):
     client = PiRpcClient(build_pi_command(container, config), api_base_url, recorder)
     start = time.monotonic()
     ranking = []
+    result_reason = None
     try:
         text = client.run(prompt, config["max_turns"], config["timeout_seconds"])
         status, error = agent_status(recorder.messages)
-        if status == "completed" and not client.turn_limit:
-            ranking = parse_ranking(text, corpus_ids, config["max_ranked_documents"])
+        if status in ("completed", "output_truncated") and not client.turn_limit:
+            # Earlier search turns may contain provisional lists. Only score the final submission.
+            content = last_assistant(recorder.messages).get("content")
+            if isinstance(content, list):
+                text = "".join(part["text"] for part in content if part.get("type") == "text")
+            ranking, parsed = parse_submission(text, corpus_ids, config["max_ranked_documents"])
+            if status == "completed":
+                result_reason = parsed
+                if parsed not in ("ranked", "explicit_empty"):
+                    status, error = parsed, f"Invalid DCI submission ({parsed})"
     except TimeoutError as exc:
         status, error = "timeout", str(exc)
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
@@ -112,6 +129,9 @@ def launch(work, query, corpus_ids, container, config, api_base_url):
         error = str(exc)
     if client.turn_limit:
         status, error = "turn_limit", f"Reached max_turns={config['max_turns']}"
+    finish = last_assistant(recorder.messages).get("stopReason")
+    if status != "completed":
+        result_reason = normalize_failure(status, finish_reason=finish)
     elapsed = time.monotonic() - start
     atomic_json(folder / "conversation.json", recorder.transcript(status))
     log = folder / "error.log"
@@ -124,7 +144,8 @@ def launch(work, query, corpus_ids, container, config, api_base_url):
         log.write_text((error + "\n" + detail).strip(), encoding="utf-8")
     else:
         log.unlink(missing_ok=True)
-    return dict(query_id=query_id, status=status, elapsed_seconds=elapsed, ranking=ranking,
+    return dict(query_id=query_id, status=status, result_reason=result_reason, finish_reason=finish,
+                elapsed_seconds=elapsed, ranking=ranking,
                 turn_count=recorder.turns, tool_metrics=recorder.tool_metrics(),
                 agent_usage=dict(recorder.usage), error=error)
 
@@ -155,12 +176,17 @@ def retrieve(work, queries, corpus_ids, container, config, api_base_url=None):
 def query_results(records):
     for record in records:
         qid = record["query_id"]
-        ranking = record["ranking"] if record["status"] == "completed" else []
+        ranking = record["ranking"] if record["status"] == "completed" else record.get("ranking", [])
+        reason = record.get("result_reason")
+        if record["status"] == "completed" and not ranking and not reason:
+            reason = "unknown"
         usage = record.get("agent_usage") or {}
         yield QueryResult(
             qid, ranking, status="completed" if record["status"] == "completed" else "failed",
+            result_reason=reason,
             elapsed_seconds=record["elapsed_seconds"],
             diagnostics={"execution_status": record["status"], "turns": record["turn_count"],
+                         "finish_reason": record.get("finish_reason"),
                          "tool_calls": (record.get("tool_metrics") or {}).get("call_count"),
                          "input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens")},
         )
@@ -181,7 +207,7 @@ def run(args, config, api_base_url):
     dataset_sha = data.summary["dataset_sha256"]
     corpus_dir = export_corpus(cache_dir("dci") / "corpus", corpus, dataset_sha)
     suffix = f"-smoke-{args.per_template}-per-template" if args.per_template is not None else ""
-    output = (args.output_dir or ROOT / "results" / f"zhquest-3.4-dci-read-grep-off-v2{suffix}").resolve()
+    output = (args.output_dir or ROOT / "results" / f"zhquest-3.4-dci-read-grep-off-v3{suffix}").resolve()
     with directory_lock(output, blocking=False):
         queries, _ = host.select(output, per_template=args.per_template)
         if args.prepare_only:
@@ -208,7 +234,7 @@ def run(args, config, api_base_url):
             image_id = subprocess.check_output(
                 ["docker", "inspect", "--format", "{{.Image}}", container], text=True).strip()
             freeze_json(output / "config.json", {
-                "backend": "pi-rpc-v2", "image": image_id, "settings": config,
+                "backend": "pi-rpc-v2", "submission_version": 3, "image": image_id, "settings": config,
                 "dataset_sha256": dataset_sha, "sample_seed": base["seed"],
                 "query_ids": [query["id"] for query in queries], "openai_base_url": api_base_url,
             })
