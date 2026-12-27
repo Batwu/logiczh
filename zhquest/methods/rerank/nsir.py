@@ -1,16 +1,10 @@
 """NS-IR with Chinese FOL generation, alignment and connective constraints."""
 import functools
 
-from ..cache import cached_generation
 from ..retrieval.core import document_text
-from .models import LoadedModel, load_parser
+from .models import LoadedModel
+from .nsir_fol import SETTINGS, translate
 
-
-NSIR_FOL = """将给定中文文本转换为一阶逻辑。保留原文明确表达的事实、条件和否定作用域。
-用具有中文语义的谓词名，使用 ¬、∧、∨、→、↔、∀、∃ 作为连接符或量词。只输出逻辑式。
-示例：不是科幻片的法国电影
-输出：法国电影(x) ∧ ¬科幻片(x)
-文本："""
 
 NSIR_OPERATOR_TEXT = {"¬": "非", "∧": "且", "∨": "或", "⊕": "异或",
                       "→": "→", "↔": "↔", "∀": "∀", "∃": "存在"}
@@ -59,11 +53,10 @@ def nsir_vectors(text_vectors, fol_vectors, connective_weights):
 
 
 class NSIR:
-    def __init__(self, device, offline, cache, parser_device):
-        self.parser = load_parser(parser_device, offline)
+    def __init__(self, device, offline):
+        self.offline = offline
         self.encoder = LoadedModel("bge-large", "encoder", device, offline)
-        self.cache = cache
-        self.info = {"parser": self.parser.lock, "parser_device": parser_device,
+        self.info = {"parser": SETTINGS,
                      "encoder": self.encoder.lock, "max_length": 512,
                      "scoring": "LA cosine plus CC cosine, each shifted to [0,1]", "transport": "EMD"}
 
@@ -71,9 +64,9 @@ class NSIR:
     def represent(self, text, role):
         import torch
 
-        fol = cached_generation(self.cache, self.parser, NSIR_FOL + f"\n类型：{role}\n" + text)
+        fol, ref = translate(text, role, self.offline)
         if not fol:
-            return None
+            return None, None
         encoder_fol, operators = nsir_encoder_fol(fol)
         tok = self.encoder.tokenizer
         batch = tok([text, encoder_fol], truncation=True, max_length=512, padding=True, return_offsets_mapping=True,
@@ -89,20 +82,22 @@ class NSIR:
             hidden = self.encoder.model(**batch).last_hidden_state
             text_vectors, fol_vectors = (row[mask.bool()] for row, mask in zip(hidden, batch.attention_mask))
             weights = torch.tensor(connective, dtype=torch.float32, device=self.encoder.device)
-            return nsir_vectors(text_vectors, fol_vectors, weights).cpu()
+            return nsir_vectors(text_vectors, fol_vectors, weights).cpu(), ref
 
     def score(self, query, documents):
-        q = self.represent(query, "检索查询")
+        q, query_ref = self.represent(query, "query")
         if q is None:
             return None, {"fallback": "empty_query_fol"}
+        trace = {"query_fol": query_ref, "document_fol": {}}
         scores = []
         for doc in documents:
-            d = self.represent(document_text(doc), "候选文档")
+            d, ref = self.represent(document_text(doc), "document")
             if d is None:
-                return None, {"fallback": "empty_document_fol", "document": doc["id"]}
+                return None, {**trace, "fallback": "empty_document_fol", "document": doc["id"]}
+            trace["document_fol"][doc["id"]] = ref
             scores.append(float(((q * d).sum(dim=1) + 1).sum() / 2))
-        return scores, {}
+        return scores, trace
 
     def close(self):
-        # The method-level LRU holds references to the encoder and parser through self.
+        # The method-level LRU holds references to the encoder through self.
         self.represent.cache_clear()

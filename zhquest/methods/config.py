@@ -114,8 +114,8 @@ class MethodConfig:
         device_name(self.device)
         if self.parser_device is not None:
             device_name(self.parser_device)
-            if self.name not in ("orlog", "nsir"):
-                raise ValueError("Only logic rerankers have a parser device")
+            if self.name != "orlog":
+                raise ValueError("Only OrLog has a local parser device")
         if self.backbone is not None and self.backbone not in spec.backbones:
             raise ValueError(f"Unsupported backbone for {self.name}: {self.backbone}")
         for key in ("top_k", "batch_size", "per_template"):

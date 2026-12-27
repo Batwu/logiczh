@@ -223,7 +223,8 @@ class RerankerWeights:
         configure_environment()
         from transformers import AutoModel, AutoModelForCausalLM, AutoModelForSequenceClassification, AutoTokenizer
 
-        path, self.lock = resolve_model(key, {"model_id": MODEL_IDS[key], "extra_files": ["vocab.json"]}, offline)
+        extra_files = ["pytorch_model.bin"] if key == "bge-large" else ["vocab.json"]
+        path, self.lock = resolve_model(key, {"model_id": MODEL_IDS[key], "extra_files": extra_files}, offline)
         cls = {"causal": AutoModelForCausalLM, "classifier": AutoModelForSequenceClassification,
                "encoder": AutoModel}[kind]
         self.device = device

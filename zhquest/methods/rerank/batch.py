@@ -51,11 +51,11 @@ def prepare_pools(args, config, data):
 
 
 def load_scorer(method, device, parser_device, offline, batch_size):
-    if method in ("nsir", "orlog"):
+    if method == "nsir":
+        from .nsir import NSIR
+        return NSIR(device, offline)
+    if method == "orlog":
         cache = cache_dir("zhquest-rerank-generation", parser_device.replace(":", "-"))
-        if method == "nsir":
-            from .nsir import NSIR
-            return NSIR(device, offline, cache, parser_device)
         from .orlog import OrLog
         return OrLog(device, offline, batch_size, cache, parser_device)
     return PointwiseReranker(method, device, offline, batch_size)

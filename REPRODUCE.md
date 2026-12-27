@@ -370,9 +370,13 @@ python run_rerank.py --base-systems bm25 --top-k 50 --output-dir results/zhquest
 python run_rerank.py --base-systems bm25 --top-k 50 --output-dir results/zhquest-3.4-unified-rerank --per-template 2 --device cuda \
   --methods bge-reranker-v2-m3 qwen3-reranker-4b
 
-# Add the logical methods using exactly the same candidates.
+# NS-IR sends uncached texts to DeepSeek. Set DEEPSEEK_API_KEY in your environment first.
 python run_rerank.py --base-systems bm25 --top-k 50 --output-dir results/zhquest-3.4-unified-rerank --per-template 2 \
-  --device cuda:0 --parser-device cuda:1 --methods nsir orlog
+  --device cuda:0 --methods nsir
+
+# Only OrLog needs a separate local parser.
+python run_rerank.py --base-systems bm25 --top-k 50 --output-dir results/zhquest-3.4-unified-rerank --per-template 2 \
+  --device cuda:0 --parser-device cuda:1 --methods orlog
 ```
 
 For BGE and Qwen3, `--batch-size` sets the initial number of query–document pairs per forward pass (default 2). Within each Base pool, the runner tokenizes pending pairs, sorts them by decreasing input length after truncation, and pads each batch to its longest sequence. A batch can span queries. On an out-of-memory error the runner halves the batch size and retries the same pairs, stopping if a single pair still fails. The runner restores scores to their original candidate slots before sorting each query. Batch composition can slightly affect floating-point scores. NS-IR and OrLog keep their per-query scheduling.
@@ -383,6 +387,19 @@ To resume an interrupted run, repeat the same command. A complete `per_query/NNN
 python -m zhquest.evaluation results/zhquest-3.4-unified-rerank --output reports/rerank
 ```
 
-Each Base and K combination freezes query IDs, corpus IDs, original order, source ranking hash, and dataset fingerprint in `candidates.json`. All selected methods rerank those exact candidates. Ties preserve Base order. `--methods base` scores the unmodified candidate order without inference. Omit `--per-template` for full evaluation and use the same `--top-k` across methods in each comparison. Each method writes per-query checkpoints, original candidate coverage, rankings, and all applicable metrics. Recall at the pool depth must equal candidate recall. The comparison CSV includes all completed methods sharing the frozen pool, including methods run in separate invocations. Use a separate `--output-dir` when changing a method's inference settings. Full Qwen 32B weights require a high-memory device and substantially more disk; `--parser-device` can place the parser separately from the predicate model.
+Each Base and K combination freezes query IDs, corpus IDs, original order, source ranking hash, and dataset fingerprint in `candidates.json`. All selected methods rerank those exact candidates. Ties preserve Base order. `--methods base` scores the unmodified candidate order without inference. Omit `--per-template` for full evaluation and use the same `--top-k` across methods in each comparison. Each method writes per-query checkpoints, original candidate coverage, rankings, and all applicable metrics. Recall at the pool depth must equal candidate recall. The comparison CSV includes all completed methods sharing the frozen pool, including methods run in separate invocations. Use a separate `--output-dir` when changing a method's inference settings. OrLog's Qwen 32B weights require a high-memory device and substantially more disk; `--parser-device` can place the parser separately from the predicate model.
 
-The general-purpose baselines use BGE's unprefixed query-document classifier and the Qwen3 reranker's yes/no scoring template with English instruction B. Both use an 8,192-token input limit per pair. The logical adapters keep the respective core scoring procedures and use pinned Chinese models and local Chinese prompts. [NS-IR](https://github.com/xgl-git/NS-IR-main) uses Qwen2.5-32B FOL generation, BGE-large-zh token representations, exact transport, connective attention and the sum of LA and CC cosine scores. The adapter aligns connective signs to actual tokenizer offsets and uses explicit CLS vector shapes. [OrLog](https://github.com/informagi/OrLog) uses Qwen2.5-32B query parsing, Qwen2.5-7B binary predicate logits with candidate text, and ProbLog inference. Invalid OrLog parses and empty NS-IR translations fall back to the frozen Base order and are counted. These are Chinese adaptations with model and prompt substitutions.
+The general-purpose baselines use BGE's unprefixed query-document classifier and the Qwen3 reranker's yes/no scoring template with English instruction B. Both use an 8,192-token input limit per pair. The logical adapters keep the respective core scoring procedures and use pinned Chinese models and local Chinese prompts. [NS-IR](https://github.com/xgl-git/NS-IR-main) uses DeepSeek V4 Pro for FOL generation, BGE-large-zh token representations, exact transport, connective attention and the sum of LA and CC cosine scores. The adapter aligns connective signs to actual tokenizer offsets and uses explicit CLS vector shapes. [OrLog](https://github.com/informagi/OrLog) uses Qwen2.5-32B query parsing, Qwen2.5-7B binary predicate logits with candidate text, and ProbLog inference. Invalid OrLog parses and empty NS-IR translations fall back to the frozen Base order and are counted. These are Chinese adaptations with model and prompt substitutions.
+
+### NS-IR translation reuse
+
+Use `DEEPSEEK_API_KEY` in the process environment. The existing DCI key `OPENAI_API_KEY` also works when `OPENAI_BASE_URL=https://api.deepseek.com`. The endpoint is fixed. Each cache miss sends the full query or candidate title and text to DeepSeek and may incur a charge. The only generator is `deepseek-v4-pro` with thinking disabled and temperature 0.5. The [two Chinese prompts](zhquest/methods/rerank/nsir_fol.py) follow Appendix B with adapted examples, standard quantifiers and the document heading expected by the public parser.
+
+Keep `results/nsir-fol/` alongside your experiment backup, even if you changed `--output-dir`. Each query or document record contains source text, raw output, predicates, formulas and the joined FOL. Checkpoints reference these records via `trace.query_fol` and `trace.document_fol`. Repeated requests reuse the matching files across Base pools. Failed requests, non-stop completions and malformed sections interrupt the run without caching a translation. Repeat the command to resume. Use a new ranking output directory for experiments that used the previous local parser.
+
+To rescore from saved translations and local BGE weights, use a fresh output directory with `--offline`. Missing translations stop the run before any API call.
+
+```bash
+python run_rerank.py --base-systems bm25 --methods nsir --per-template 2 --top-k 50 \
+  --output-dir results/nsir-replay --offline
+```

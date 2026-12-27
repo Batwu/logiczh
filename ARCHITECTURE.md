@@ -186,10 +186,19 @@ DCI 保留官方 RPC 事件处理，跳过 `events.jsonl` 的序列化和追加�
 | --- | --- | --- |
 | BGE-Reranker-v2-m3 | 无指令的查询与“标题 + 换行 + 正文”文本对，最多 8,192 token | 直接使用分类器输出的 logit |
 | Qwen3-Reranker-4B | 指令 B、原系统提示和回答模板，文档拼接同上，总长最多 8,192 token | 在末位 `no`、`yes` 两个 logits 上做 softmax，取 `yes` 概率 |
-| NS-IR | Qwen2.5-32B-Instruct 分别生成查询和候选的一阶逻辑式，BGE-large-zh-v1.5 编码原文和逻辑式，最多 512 token | 沿用精确最优传输和连接词约束，LA、CC 两项余弦各映射至 [0, 1] 后相加。任一逻辑式为空则整题回退 |
+| NS-IR | DeepSeek V4 Pro API 分别生成查询和候选的一阶逻辑式，BGE-large-zh-v1.5 编码原文和逻辑式，最多 512 token | 沿用精确最优传输和连接词约束，LA、CC 两项余弦各映射至 [0, 1] 后相加。任一逻辑式为空则整题回退 |
 | OrLog | 保留 Parametric+。Qwen2.5-32B-Instruct 解析查询，Qwen2.5-7B-Instruct 按文档、谓词顺序判断事实，正文按标题和提示剩余空间截断，总长最多 2,048 token | 取 `False`、`True` 二分类中的 `True` 概率，按原布尔式用 ProbLog 推理。解析无效则整题回退，解析输出和可用的谓词概率写入 `trace` |
 
-两种逻辑方法共用[解析模型加载和生成代码](zhquest/methods/rerank/models.py)，保留各自中文提示词，输入上限 2,048 token，贪心生成最多 512 个新 token。`parser_device` 可与打分设备分开。模型版本、精度及填充方向由[公共资源层](zhquest/methods/resources.py)管理。见[重排复现命令](REPRODUCE.md#shared-candidate-reranking)。
+#### NS-IR 的逻辑式与编码
+
+- [两个中文模板与解析](zhquest/methods/rerank/nsir_fol.py)依据[论文附录 B](https://aclanthology.org/2025.findings-acl.92.pdf#page=14)和[作者的 query2fol、doc2fol](https://github.com/xgl-git/NS-IR-main/blob/5490b8487c2c093aab99533c295b203ac9a9fbb7/utils.py#L138-L187)。查询和文档各有两个中文示例，使用电影和图书语境，保留八条语法规则与原示例的逻辑结构。修正附录颠倒的量词，∀ 表示全称，∃ 表示存在。文档示例按作者解析器使用 `Premises:`。两个模板分别插入完整查询、标题加换行加正文，不输入人工 AST 或标注。
+- 仅调用 [DeepSeek Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion/)，模型为 `deepseek-v4-pro`。温度按论文 §6.3 设为 0.5，关闭[会忽略温度的思考模式](https://api-docs.deepseek.com/guides/thinking_mode/)。沿用 system 和 user 消息，其他采样参数及最大输出长度使用服务默认值。每次请求只转换一个对象，不在本地截断生成输入。
+- 保留 `Predicates:` 和带解释的原始回复。查询取 `Conclusion:`，文档取 `Premises:`，按行去掉 ` ::: ` 之后的解释，保持原序、空格连接。只把提取出的公式送入 FOL 编码。API 错误、输出截断、结构不完整时停止并保留已完成记录。正常结束但回复为空时沿用整题回退。
+- 每次成功后立即将原文、请求配置、返回模型、回复、谓词、逐行公式和合并 FOL 写到 `results/nsir-fol/{query,document}/<请求摘要>.json`。逐题记录的 `trace.query_fol` 和 `trace.document_fol[文档ID]` 是相对该目录的路径。相同请求跨设备、候选池和结果目录复用。离线模式只读，缺失时报告路径。不同提示或模型使用不同记录，切换实验设置时另选排名输出目录。
+- 持久化的 FOL 保留原符号。仅在 BGE 编码时把 `¬ ∧ ∨ ⊕ ∃` 映射成非、且、或、异或、存在，保留 `→ ↔ ∀`。按字符偏移定位完整符号的首个 token，否定权重为 −1，其他七项为 +1。原文和公式各自最多 512 token。沿用作者代码的 0.2 位置惩罚、对角 LA、含量词且未缩放的 CC。保留本地的 CLS 维度和掩码修正。
+- Qwen3-Embedding 三种规模的分词器都能还原八个符号，但空格会影响切分。样例 `∀x (电影(x) ∧ ¬科幻(x)) → ∃y (故事(y) ∨ 题材(y)) ↔ 甲 ⊕ 乙` 中带前导空格的 ∃、∨、⊕ 各跨两个 token。其[官方句向量](https://huggingface.co/Qwen/Qwen3-Embedding-4B)取最后有效位置，缺少 BGE 的 CLS。主实验保留 BGE 以贴合作者的表示方法。
+
+仅 OrLog 使用[本地解析模型](zhquest/methods/rerank/models.py)，输入上限 2,048 token，贪心生成最多 512 个新 token。`parser_device` 只影响 OrLog。模型版本、精度及填充方向由[公共资源层](zhquest/methods/resources.py)管理。见[重排复现命令](REPRODUCE.md#shared-candidate-reranking)。
 
 ### 公共接口与配置
 
@@ -208,7 +217,7 @@ with create_method("bm25", device="cpu", offline=True) as method:
 | `config`、`offline`、`device`、`batch_size` | Base 自动选择原始或扩展配置。保留 JSON 继承、权重版本锁、模型专用前缀和长度。运行时批大小覆盖不改原配置。BM25 使用 CPU |
 | `checkpoint` | LogiCoL 读取本地锁定基座配置与分词器，校验训练导出及权重加载报告 |
 | `backbone` | BoolDecomposed 和 ITLR 共用九个可选密集基座，命令行和 Python 接口均默认使用 Qwen3-Embedding-4B（`qwen3-4b`）。Set-Comp LSR 固定使用 BGE-M3 Sparse。组合方法沿用 Base 设备、精度和输入设置 |
-| `backbone`、`base_dir`、`top_k`、`parser_device` | 重排默认 BM25 Top-50，候选来源限 12 个 Base 系统。逻辑重排可单独配置解析模型设备。保留原顺序的 `base` 对照单独输出 |
+| `backbone`、`base_dir`、`top_k`、`parser_device` | 重排默认 BM25 Top-50，候选来源限 12 个 Base 系统。仅 OrLog 可单独配置解析模型设备。保留原顺序的 `base` 对照单独输出 |
 | `mode`、`output` | 智能体须显式选模式。ABSeeker 指定目录并选 `replay`、`run` 或 `evaluate`，正式推理需服务和分词器。DCI 选 `prepare`、`verify` 或 `run`，保留原生隔离和 1–50 篇限制。离线模式禁止调用在线智能体 |
 
 实验脚本支持多系统联合编码、多候选池、断点和完整服务参数。重排的 `base`、ABSeeker 的三路排名和辅助解析模型均不另占方法编号。
