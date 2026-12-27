@@ -170,7 +170,7 @@ Q7、Q10、Q11 将一阶侧的每个 `(i,)` 映射到 `(i,i)`，保留完整权�
 | 模型和协议 | `deepseek-v4-flash`（通过 Pi 的 Chat Completions 接口调用，实际版本依 [DeepSeek 官方路由](https://api-docs.deepseek.com/updates/) 而定），默认关闭思考，level3 上下文，`read,grep`。保留 [IR 提示适配](zhquest/methods/agents/dci/prompt.py)及[源码来源](zhquest/methods/agents/dci/upstream/README.md) | `PolarSeeker/ABSeeker-4B-RL`，保留[上游循环](agent_search_native.py)、对话模板、流式请求、上下文限制和结构化提交恢复 |
 | 工具输入 | 一个容器仅挂载只读的 `QID.txt` 语料。模型请求与两个工具共用容器 | BM25 每个子查询检索 100 篇，展示前 5 篇。预览和摘要上限各 512 token，允许全文或摘要阅读 |
 | 并发和默认预算 | 宿主默认最多同时运行 10 条查询，空闲线程接取下一题。每题独立的 Pi 进程和内存会话。每题最多 300 轮、1800 秒（30 分钟），先到者为准 | 默认单进程，BM25 可用 `spawn` 多进程，每题 1800 秒。生成和工具次数沿用上游默认值或显式参数 |
-| 恢复条件 | 复用 `completed`、`turn_limit`、`timeout`、`api_rejected`。重试 `launcher_error` 和 `agent_error` | 已保存的轨迹可直接复用。`evaluate` 读取原轨迹生成排名，不发起推理。`replay` 使用固定回复并单独标识 |
+| 恢复条件 | 仅重试 `launcher_error` 和 `agent_error`。完成、超时、轮数耗尽、API 拒绝和输出失败记录直接复用 | 已保存的轨迹可直接复用。`evaluate` 读取原轨迹生成排名，不发起推理。`replay` 使用固定回复并单独标识 |
 | 输出路径 | `default` 从相关文档段解析合法文件路径，按首次出现去重，默认最多 50 篇 | 一次探索生成 `rrf_visible`、`rrf_backend`、`agent_ranking` 三路 Top-50。RRF 按去重子查询累加 `1/(60+rank)`，同分先按 QID 后缀再按完整 ID。最终提交只接受已见文档 |
 
 #### DCI 的 Docker 权限边界
@@ -185,13 +185,15 @@ Q7、Q10、Q11 将一阶侧的每个 `(i,)` 映射到 `(i,i)`，保留完整权�
 4. 每次 DeepSeek 请求均显式发送 `{"thinking":{"type":"disabled"}}`。保留 Pi 的并行工具调用和系统提示词。[L3](zhquest/methods/agents/dci/pi/src/context.ts)将单次成功工具结果的文本截到 20,000 字符。累计工具结果超过 240,000 字符时，按上游算法保留最近 12 轮附近的内容并将更早的工具结果替换为 `[cleared]`，不调用模型生成循环内摘要。此操作只影响推理上下文。
 5. [Python RPC](zhquest/methods/agents/dci/rpc.py)逐行读取事件，拼接所有轮次的文本增量。Pi 写入遇到背压时等待 `drain`。传输保留消息、工具调用和结束状态，省略逐 Token 的完整消息副本、重复工具输出和整段请求上下文。宿主使用[官方解析规则](zhquest/methods/agents/dci/parser.py)转换排名，然后交给统一评测层。
 
-默认结果目录为 `results/zhquest-3.4-dci-read-grep-off-v2/`。每题在 `runs/<摘要>/` 保存 `result.json` 作为唯一的续跑记录，包含排名、状态、耗时和用量。`conversation.json` 保存原始查询、系统和用户提示、完整消息、工具参数和耗时。通过 `toolCallId` 关联工具结果。失败时保存可用对话和 `error.log`。不写逐事件文件或高频快照，宿主被强制终止时当前未结束的题目需重跑。重试覆盖该题上次失败记录。旧实验保留在原目录，禁止混用不同工具和参数的记录。[复现步骤](REPRODUCE.md#dci-agent-lite)。
+默认结果目录为 `results/zhquest-3.4-dci-read-grep-off-v3/`。每题在 `runs/<摘要>/` 保存 `result.json` 作为唯一的续跑记录，包含排名、状态、耗时和用量。`conversation.json` 保存原始查询、系统和用户提示、完整消息、工具参数和耗时。通过 `toolCallId` 关联工具结果。失败时保存可用对话和 `error.log`。不写逐事件文件或高频快照，宿主被强制终止时当前未结束的题目需重跑。重试覆盖该题上次失败记录。旧实验保留在原目录，禁止混用不同工具和参数的记录。[复现步骤](REPRODUCE.md#dci-agent-lite)。
 
-API 拒绝记为 `api_rejected`。超时、轮数耗尽、启动和智能体异常均按执行失败计零分，正常空榜沿用统一协议。
+DCI 提交协议 v3 使用最后一条助手消息的文本，避免将搜索过程中的临时列表当成最终提交。正常编号列表沿用官方解析函数。无匹配时要求在 `Relevant Documents` 标题下单独写 `[]`。只要有合法文档，就保留过滤、去重后的排名。仅有无效路径、缺少排名段、无输出和最终 `stopReason=length` 均记为失败。即使截断前已经生成合法文档，也只保留作诊断。API 拒绝记为 `api_rejected`。超时、轮数耗尽、启动和智能体异常都按失败计分。
 
 #### ABSeeker 输出
 
-两路 RRF 按探索状态判断失败，最终排名按提交状态判断。合法空提交不会触发补交。三路共享同一份模型调用、工具调用和耗时记录，统计成本时只计一次。
+ABSeeker 提交协议 v2 保存最后一次流式生成的 `original_finish_reason`、补交的 `structured_finish_reason` 和各自的解析状态。沿用既有补交条件和次数。显式 `ranked_doc_ids: []` 为正常空提交，不触发补交。最终采用的输出若因 `length` 截断，即使能解析出列表也计失败。最终提交格式错误、包含未见 ID 或没有提交时同样失败。
+
+`agent_ranking` 按最终提交独立判断。补交成功可正常计分。两路 RRF 只看探索是否成功。例如，探索超时后补交成功，两路 RRF 仍失败。探索正常结束但提交格式错误且未修复，两路 RRF 仍可计分。三路共享同一份模型调用、工具调用和耗时记录，统计成本时只计一次。
 
 运行及历史轨迹复算见[复现指南](REPRODUCE.md#agent-retrieval)。
 
@@ -306,11 +308,27 @@ with create_method("bm25", device="cpu", offline=True) as method:
 | 评测输入 | 约束 |
 | --- | --- |
 | `evaluation.json` | 格式版本、方法、变体、模式、数据指纹、查询 ID、路径、指定题对、是否使用标注分解、请求深度、排名与状态文件摘要、可选候选指纹及运行耗时 |
-| `queries.parquet` | 每个 `(route, query_id)` 一行，含 `status`、`requested_k`、`returned_count`、`fallback` 和可选耗时、失败原因或方法诊断。空榜也必须有状态 |
+| `queries.parquet` | 每个 `(route, query_id)` 一行，含 `status`、`result_reason`、`requested_k`、`returned_count`、`fallback` 和可选耗时、失败原因或方法诊断。空榜也必须有状态 |
 | `ranking.parquet` | `query_id, corpus_id, rank, score, route`。单路使用 `default`，无分数时留空。名次从 1 连续递增，文档唯一且属于语料，行数与状态相符 |
 | 上级目录的 `candidates.json` | 重排必须保留。记录候选来源、冻结 ID、原顺序与分数、数据与候选指纹。基线对照使用方法标识 `base` |
 
 按已保存的 `rank` 读取。Base 同分按语料顺序，重排同分按候选原顺序，[RRF](zhquest/methods/agents/protocol.py) 同分按去掉领域前缀的 QID 再按完整 ID。评测层不重新排序。重复文档、名次跳号、非法 ID、非有限分数、缺少状态或摘要不符都中止复算。
+
+### 统一执行状态与空榜原因
+
+22 个方法逐查询、逐路径保存 `status` 和 `result_reason`，并保留各自的原始执行信息。评测层根据状态、原始返回数 N 和请求深度 K 生成 `per_query.csv` 中的 `result_type` 和 `effective_count`。失败优先于榜长判断。缺失查询或损坏文件按不完整运行处理。
+
+| status | result_type | 条件及参与计分的篇数 | result_reason |
+| --- | --- | --- | --- |
+| completed | full | N = K，使用全部 K 篇 | ranked |
+| completed | short | 0 < N < K，使用全部 N 篇，不补齐 | ranked |
+| completed | empty | N = 0，按正常空榜处理 | no_match 检索无命中，empty_set 集合组合为空，explicit_empty 智能体显式提交空列表 |
+| failed | failed | 即使有原始排名也按 0 篇计分，适用的 PairAcc 同样计零 | invalid_format 格式错误，invalid_documents 非法文档，no_submission 缺失输出，output_truncated 输出截断，timeout 超时，budget_exceeded 预算耗尽，api_error 接口异常，execution_error 其他执行异常 |
+
+- 旧状态文件缺少 `result_reason` 时按已有记录还原。证据不足时标为 `unknown`，沿用原始状态计分。无法仅凭旧排名识别历史截断。合法回退由 `fallback` 单独标识。
+- 每条路径以范围内全部查询为分母。`full_rate`、`valid_short_rate`、`valid_empty_rate`、`failure_rate` 四者之和为 1。报告中正常短榜率@50 为成功且返回 1–49 篇的比例。对应 `valid_short_at_10_rate`、`valid_short_at_50_rate` 仅在请求深度足够时可用。
+- `mean_returned`、`empty_rate`、`under_10_rate` 和 `under_50_rate` 保留原始口径，包含失败时保存的排名。`mean_effective_returned` 按实际计分篇数求均值。各空榜、失败原因及未知原因按 `<原因>_count` 统计。`invalid_output_rate` 汇总格式错误、非法文档和缺失输出，`truncation_rate` 单列输出截断。这些失败子类已经计入失败率。
+- NS-IR 的空 FOL、格式错误、截断分别对应缺失输出、格式错误和输出截断。OrLog 合法回退保留原候选顺序。固定候选池不足 K 篇时重排输入校验失败，不能作为正常短榜参评。
 
 ### 截断、失败与候选
 
@@ -320,7 +338,7 @@ with create_method("bm25", device="cpu", offline=True) as method:
 - 仅当 `requested_k >= K` 时计算对应指标。更深指标在 JSON 为 `null`，CSV 留空。允许返回 50 篇但只找到 7 篇时，@10 与 @50 均按已有 7 篇计算，空缺无增益。正常空榜的 nDCG、Recall、MRR 和 AP 得 0，PairAcc@50 按下节的并列规则计分。请求 Top-20 的运行不可补算 @50。
 - 失败查询以零分进入固定查询分母，保留原始返回数和失败原因。一路全部失败时 `run_failed=true`。合法回退按实际顺序计分，回退率单列。按全部查询、领域、Q1–Q12、原子与组合、是否含否定、树深度（原子为 0）分组。模板宏平均对实际覆盖的模板均值等权。
 - 四种重排默认使用 Top-50，来源由 `--base-systems` 指定。检查候选指纹、完整集合和回退顺序。成功重排的 Recall@50 必须与原候选召回相等。主表始终用全部正例。诊断另用池内正例计算 pool nDCG@10/50，池内无正例时留空并统计数量。
-- DCI 默认最多 50 篇。[适配器](zhquest/methods/agents/dci/prompt.py)保留官方 IR 模板，调整工具说明、语料布局、两处数量上限及三个文件名示例。宿主使用上游 `parse_retrieved_docs` 和 `normalize_retrieved_path` 提取并规范化文件名。宿主只把 `.txt` 文件名转换为语料中存在的 QID，保留首次出现的顺序，去重后取到指定深度。此处仅转换字符串，不打开模型返回的路径。ABSeeker 的两路 RRF 按探索状态判断失败，最终排名按提交状态判断。回放标为 `replay`，三条路径共享一次探索成本。
+- DCI 默认最多 50 篇。[适配器](zhquest/methods/agents/dci/prompt.py)保留官方 IR 模板，调整工具说明、语料布局、两处数量上限、三个文件名示例和显式空榜约定。宿主使用上游 `parse_retrieved_docs` 和 `normalize_retrieved_path` 提取并规范化文件名。宿主只把 `.txt` 文件名转换为语料中存在的 QID，保留首次出现的顺序，去重后取到指定深度。此处仅转换字符串，不打开模型返回的路径。ABSeeker 的两路 RRF 按探索状态判断失败，最终排名按提交状态判断。回放标为 `replay`，三条路径共享一次探索成本。
 
 ### 同一查询的正负文档配对
 
@@ -373,7 +391,7 @@ with create_method("bm25", device="cpu", offline=True) as method:
 | `per_query.csv`、`summary.csv` | 逐题状态、分组信息、正例数和指标，以及各分组的查询数、配对分母和含 PairAcc@50 的指标均值 |
 | `per_pair.csv` | 每条路径的逐对照题对指标及见证数 |
 | `contrast.csv` | 按路径、类别和 K 的题对数、见证数、pMRR 和 Coverage。仅 K=50 行计算 `positive_hit` 和 `negative_hit` |
-| `diagnostics.csv` | Pair Coverage@50、配对分母、平均返回数、空榜和不足 10/50 的比例、失败与回退率。按可用记录汇总耗时、调用、访问、token、候选覆盖和集合排除统计。批处理摊销时间与实测单题时间分列 |
+| `diagnostics.csv` | Pair Coverage@50、配对分母、原始与有效平均返回数、空榜和不足 10/50 的比例、正常短榜率、失败原因计数与回退率。按可用记录汇总耗时、调用、访问、token、候选覆盖和集合排除统计。批处理摊销时间与实测单题时间分列 |
 | `report.json` | 评测版本、输入、实际范围摘要及以上汇总。原入口的 `metrics.json` 等文件继续供原流程使用 |
 
 ## 5. 离线复算与可比性
@@ -384,7 +402,7 @@ python -m zhquest.evaluation results --output reports/cscir-all
 
 可一次指定多个目录或排名文件。实验根目录递归发现含 `evaluation.json` 的已完成运行。每次写入新目录，批内所有结果通过后发布。每组有独立子目录。根目录的 `RESULTS.md` 按模式、查询集、对照题对集和候选池分组展示主实验、组合逻辑理解和诊断表，分数乘以 100 并保留两位小数。`comparison.csv` 每个运行、每条路径各一行，保留原始精度。输入与旧报告保持原样。仅有排名无法区分合法空榜、未执行和执行失败，归档时应保留上表中的全部评测输入。
 
-- 报告版本 `evaluation_version=3` 在 `summary` 和 `diagnostics` 分别记录 PairAcc@50 与 Pair Coverage@50，在 `report.json` 的 `contrast` 中保留分组命中率。离线 `comparison.csv` 以 `positive_hit_at_50`、`negative_hit_at_50` 汇总每条路径的整体结果，取值为 0 至 1。排名输入格式版本为 1。
+- 报告版本 `evaluation_version=4` 在 `summary` 和 `diagnostics` 分别记录 PairAcc@50 与 Pair Coverage@50，在 `report.json` 的 `contrast` 中保留分组命中率。离线 `comparison.csv` 以 `positive_hit_at_50`、`negative_hit_at_50` 汇总每条路径的整体结果，取值为 0 至 1。排名输入格式版本为 1。
 - 对比前核对数据、查询集合摘要和指标深度。比较对照指标时再核对题对摘要，比较重排时核对候选指纹。区分文本输入、标注分解、候选重排和回放，禁止混合求均值。
 - Set-Comp LSR 全量评测覆盖 3,212 条查询。按模板比较时，对该方法和基线使用相同的 `--templates` 筛选条件。
 - 离线复算只接受当前 C-SCIR 数据指纹和格式版本 1 的运行。单独指定 `ranking.parquet` 时，同目录必须有 `evaluation.json` 与 `queries.parquet`。重排还需要父目录下本轮的 `candidates.json`。缺少清单的旧排名须重新运行对应方法，不能从历史 CSV 推断执行状态。
