@@ -167,22 +167,22 @@ Q7、Q10、Q11 将一阶侧的每个 `(i,)` 映射到 `(i,i)`，保留完整权�
 
 | 复现约定 | DCI-Agent-Lite | ABSeeker |
 | --- | --- | --- |
-| 模型和协议 | `deepseek-v4-flash`（通过 Pi 的 Chat Completions 接口调用，实际版本依 [DeepSeek 官方路由](https://api-docs.deepseek.com/updates/) 而定），high 推理，level3 上下文，`read,bash`。保留 [IR 提示适配](zhquest/methods/agents/dci/prompt.py)及官方脚本摘要校验 | `PolarSeeker/ABSeeker-4B-RL`，保留[上游循环](agent_search_native.py)、对话模板、流式请求、上下文限制和结构化提交恢复 |
-| 工具输入 | Docker 断网工具容器，只读 `QID.txt` 语料和单题临时目录。两种工具均在同一容器执行 | BM25 每个子查询检索 100 篇，展示前 5 篇。预览和摘要上限各 512 token，允许全文或摘要阅读 |
+| 模型和协议 | `deepseek-v4-flash`（通过 Pi 的 Chat Completions 接口调用，实际版本依 [DeepSeek 官方路由](https://api-docs.deepseek.com/updates/) 而定），high 推理，level3 上下文，`read,grep`。保留 [IR 提示适配](zhquest/methods/agents/dci/prompt.py)及官方脚本摘要校验 | `PolarSeeker/ABSeeker-4B-RL`，保留[上游循环](agent_search_native.py)、对话模板、流式请求、上下文限制和结构化提交恢复 |
+| 工具输入 | Docker 断网工具容器，只读 `QID.txt` 语料。两种工具均在同一容器执行 | BM25 每个子查询检索 100 篇，展示前 5 篇。预览和摘要上限各 512 token，允许全文或摘要阅读 |
 | 并发和默认预算 | 宿主默认最多同时运行 10 条查询，空闲线程接取下一题。每题独立的控制容器和工具容器，各轮共用该环境。每题最多 300 轮、1800 秒（30 分钟），先到者为准 | 默认单进程，BM25 可用 `spawn` 多进程，每题 1800 秒。生成和工具次数沿用上游默认值或显式参数 |
 | 恢复条件 | 复用 `completed`、`turn_limit`、`timeout`、`api_rejected`。重试 `launcher_error` 和 `agent_error` | 已保存的轨迹可直接复用。`evaluate` 读取原轨迹生成排名，不发起推理。`replay` 使用固定回复并单独标识 |
 | 输出路径 | `default` 从相关文档段解析合法文件路径，按首次出现去重，默认最多 50 篇 | 一次探索生成 `rrf_visible`、`rrf_backend`、`agent_ranking` 三路 Top-50。RRF 按去重子查询累加 `1/(60+rank)`，同分先按 QID 后缀再按完整 ID。最终提交只接受已见文档 |
 
 #### DCI 的 Docker 权限边界
 
-[官方论文 §3.1、§4.1、附录 B.1 和 C.2](https://arxiv.org/pdf/2605.05242) 描述了直接访问原始语料、轻量脚本和并行搜索。C-SCIR 采用[官方 BRIGHT 入口](https://github.com/DCI-Agent/DCI-Agent-Lite/blob/271f37e71f053bf0c99c05ce6d2fb53b841d922e/scripts/bright/run_bio.sh)，固定 `read,bash`。Docker 隔离、中文语料说明、DeepSeek 模型和 Top-50 是本项目的适配。
+本配置记为 **DCI-Agent-Lite（read + grep，L3）**。工具选择对应[论文 Table 5 和 RQ6](https://arxiv.org/pdf/2605.05242#page=10) 的受限工具消融。论文该表使用 BrowseComp-Plus 子集和 L4。[官方 BRIGHT 入口](https://github.com/DCI-Agent/DCI-Agent-Lite/blob/271f37e71f053bf0c99c05ce6d2fb53b841d922e/scripts/bright/run_bio.sh)使用 `read,bash`。本项目保留 C-SCIR 的模型、L3、预算和排名深度，只切换工具及对应说明。受限配置在观察到 Open Bash 结果后选定，报告实验时分别标明两组设置和结果。
 
-1. 宿主只把 `QID.txt` 导入本轮共享的 Docker 语料卷，保留评测标注和最终评分。每题分配两个容器和一个私有通信卷，运行结束或超时后回收。每次尝试均从空白临时目录开始。
+1. 宿主只把 `QID.txt` 导入本轮共享的 Docker 语料卷，保留评测标注和最终评分。每题分配两个容器和一个私有通信卷，运行结束或超时后回收。
 2. 控制容器运行官方 DCI/Pi，负责指定模型的流式请求与对话记录。只有它获得 API 密钥和当前题目目录。构建时在控制镜像内替换两个工具的执行入口，保留工具描述、参数和消息处理。工具参数经[独立 Unix 套接字](zhquest/methods/agents/dci/bridge.mjs)传递，连接失败时不回退到本地执行。
-3. 工具容器以非 root 用户运行锁定版 Pi 工具。只读 `/corpus` 为当前目录，`/tmp`、`/work` 和指向 `/tmp` 的 `/var/tmp` 可写。允许 Bash 管道、重定向、并行子进程、Python 脚本和题内临时索引、集合运算及自主评分。[镜像构建适配](zhquest/methods/agents/dci/install_bridge.mjs)保留 Pi 的输出截断策略，确保分块输出超过阈值时保留完整日志路径，等待文件写完再返回，避免并发读取空文件。两种工具均可跨轮读取该文件。
-4. 工具容器断网，根文件系统只读，移除 Linux capabilities 并禁止提权。不挂载宿主目录、Docker Socket、查询表、AST、qrels、对照题对、其他题目的状态、预建检索索引、模型或实验排名。禁止调用外部服务、子智能体和额外检索系统。实验协议约束算法使用，保留轨迹供审计，不限制 Bash 命令关键词。
+3. 工具容器仅开放 Pi 的 `read` 和 `grep`，只允许读取 `/corpus/QID.txt` 或在该目录及单篇文档内检索。保留结构化关键词、正则表达式、文件过滤、上下文和匹配数参数。`grep` 默认最多返回 100 条匹配，长行和总输出沿用 Pi 的截断规则。传给 ripgrep 的搜索模式按数据处理。
+4. 工具容器断网，以非 root 用户运行，根文件系统和语料只读。禁用 Bash、脚本、重定向及写文件工具。宿主目录、模型密钥、标注、其他查询、历史结果和 Docker Socket 均不提供给工具。旧镜像的工具配置不匹配时拒绝运行。
 
-[运行管理](zhquest/methods/agents/dci/sandbox.py)通过 `tool_limits` 统一限制每题工具资源，默认 2 CPU、2048 MiB 内存、256 个进程，两个临时挂载各 512 MiB。正式启动前通过两组独立容器离线检查语料访问、权限、长输出和跨题隔离。冻结两份镜像 ID，使用独立的 Docker v2 结果目录，避免复用旧环境的轨迹。[构建与运行说明](REPRODUCE.md#dci-agent-lite)。
+[运行管理](zhquest/methods/agents/dci/sandbox.py)默认限制每个工具容器为 2 CPU、2048 MiB 内存、256 个进程。正式启动前通过两组独立容器离线检查文档阅读、结构化搜索、路径边界和禁用工具。冻结两份镜像 ID，使用独立的 `results/zhquest-3.4-dci-read-grep-v1/`，不复用 Open Bash 轨迹。[构建与运行说明](REPRODUCE.md#dci-agent-lite)。
 
 工具容器异常提前退出计为 `launcher_error`。DCI 以最后一条助手消息识别 API 拒绝（`api_rejected`）和其他请求错误（`agent_error`），均按执行失败计零分。正常空榜仍按统一协议评分。解析器兼容紧跟在前句句末的排名标题，保持文档路径和去重规则。
 
@@ -270,7 +270,7 @@ with create_method("bm25", device="cpu", offline=True) as method:
 
 每次运行用 `sample.json` 固定数据指纹、有序语料 ID 摘要、种子、模板、查询 ID、指定的题对 ID 和是否使用标注分解。按模板抽样时用种子和模板编号独立初始化随机数生成器，确保部分模板与全模板运行的交集相同。复用同一目录时，清单变化会中止运行。
 
-- **普通方法**只接收查询 ID、文本和允许的语料。相关性标注、正确答案和评测分组留在评测侧。DCI 的工具继续只能访问允许的语料与临时工作目录。
+- **普通方法**只接收查询 ID、文本和允许的语料。相关性标注、正确答案和评测分组留在评测侧。DCI 的两个工具只访问允许的语料。
 - **标注分解方法**从 `queries.ast_json` 读取逻辑树。原子叶子仅含 `op`、`atom`、`text`，直接使用正向原子题面。ITLR 按原树计算乘积、加和与补分。集合运算遇到多个否定时，Q9 转为排除并集，Q10 转为排除交集。BoolDecomposed 的 `gold_removed_by_difference` 由评测层根据被排除的文档计算。
 - **逻辑配对样本**以 `contrast_pairs` 中每个题对为独立单位，依据 qrels 中明确的 1/0 判断生成见证，按题对等权平均。方法仅获得选中的查询，配对依据与相关性标注留在评测侧。
 - **训练数据**仍由 [logicol/data.py](logicol/data.py) 管理。评测只加载事先选定的导出目录，禁止根据测试集成绩自动选轮次。
@@ -316,7 +316,7 @@ with create_method("bm25", device="cpu", offline=True) as method:
 - 仅当 `requested_k >= K` 时计算对应指标。更深指标在 JSON 为 `null`，CSV 留空。允许返回 50 篇但只找到 7 篇时，@10 与 @50 均按已有 7 篇计算，空缺无增益。正常空榜的 nDCG、Recall、MRR 和 AP 得 0，PairAcc@50 按下节的并列规则计分。请求 Top-20 的运行不可补算 @50。
 - 失败查询以零分进入固定查询分母，保留原始返回数和失败原因。一路全部失败时 `run_failed=true`。合法回退按实际顺序计分，回退率单列。按全部查询、领域、Q1–Q12、原子与组合、是否含否定、树深度（原子为 0）分组。模板宏平均对实际覆盖的模板均值等权。
 - 四种重排默认使用 Top-50，来源由 `--base-systems` 指定。检查候选指纹、完整集合和回退顺序。成功重排的 Recall@50 必须与原候选召回相等。主表始终用全部正例。诊断另用池内正例计算 pool nDCG@10/50，池内无正例时留空并统计数量。
-- DCI 默认最多 50 篇。[适配器](zhquest/methods/agents/dci/prompt.py)校验官方脚本摘要后只更新输出模板的两处数量上限及三个文件名示例。主机接受 `Q123.txt`、语料目录前缀和官方示例的 `{corpus}/Q123.txt` 或带花括号的实际语料目录，按同一上限校验 ID、保序去重，拒绝其他目录。ABSeeker 的两路 RRF 按探索状态判断失败，最终排名按提交状态判断。回放标为 `replay`，三条路径共享一次探索成本。
+- DCI 默认最多 50 篇。[适配器](zhquest/methods/agents/dci/prompt.py)校验官方脚本摘要后更新工具说明、输出模板的两处数量上限及三个文件名示例。主机接受 `Q123.txt`、语料目录前缀和官方示例的 `{corpus}/Q123.txt` 或带花括号的实际语料目录，按同一上限校验 ID、保序去重，拒绝其他目录。ABSeeker 的两路 RRF 按探索状态判断失败，最终排名按提交状态判断。回放标为 `replay`，三条路径共享一次探索成本。
 
 ### 同一查询的正负文档配对
 

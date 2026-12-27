@@ -12,8 +12,8 @@ from zhquest.methods.config import DEFAULT_CONFIG, load_agent_config
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
-    parser.add_argument("--image", default="zhquest-dci:fixed")
-    parser.add_argument("--tools-image", default="zhquest-dci-tools:fixed")
+    parser.add_argument("--image", default="zhquest-dci:read-grep")
+    parser.add_argument("--tools-image", default="zhquest-dci-tools:read-grep")
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--per-template", type=int)
     mode = parser.add_mutually_exclusive_group()

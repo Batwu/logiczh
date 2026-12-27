@@ -236,14 +236,14 @@ def score_run(output, records, data, queries, limit, corpus_dir=None):
 
 
 def run(args, config, api_base_url):
-    if config["tools"] != "read,bash":
-        raise ValueError("DCI exposes only read,bash in the offline tool container")
+    if config["tools"] != "read,grep":
+        raise ValueError("DCI exposes only read,grep in the offline tool container")
     host = AgentRun.load("dci-agent-lite", args.config)
     base, data, corpus = host.base, host.data, host.corpus
     dataset_sha = data.summary["dataset_sha256"]
     corpus_dir = export_corpus(cache_dir("dci") / "corpus", corpus, dataset_sha)
     suffix = f"-smoke-{args.per_template}-per-template" if args.per_template is not None else ""
-    output = (args.output_dir or ROOT / "results" / f"zhquest-3.4-dci-docker-v2{suffix}").resolve()
+    output = (args.output_dir or ROOT / "results" / f"zhquest-3.4-dci-read-grep-v1{suffix}").resolve()
     with directory_lock(output, blocking=False):
         queries, _ = host.select(output, per_template=args.per_template)
         manifest = {

@@ -13,7 +13,16 @@ DCI_RUNNER_SHA256 = "afffd65bec54085ec1d0993e75eccb07aad44efbb51de37a977174f6c71
 def adapt_prompt(prompt, limit):
     if type(limit) is not int or not 1 <= limit <= 50:
         raise ValueError("DCI retrieval depth must be between 1 and 50")
-    # Restrict edits to the output template, even when the user query quotes it.
+    # Change only the official instructions. Queries may quote the tool names.
+    intro, question, rest = prompt.partition("Question:\n")
+    if question:
+        query, strategy, instructions = rest.rpartition("SEARCH STRATEGY (follow exactly):\n")
+        if not strategy:
+            raise ValueError("Unexpected DCI search strategy")
+        intro = intro.replace("Grep and Bash", "read and grep")
+        instructions = instructions.replace("Use Grep/Bash ONLY", "Use read and grep ONLY")
+        instructions = instructions.replace("Run multiple Grep/Bash searches", "Run multiple grep searches")
+        prompt = intro + question + query + strategy + instructions
     before, heading, tail = prompt.rpartition("Relevant Documents (ranked by relevance, most relevant first; maximum 20):")
     if not heading or tail.count("list at most 20 documents;") != 1:
         raise ValueError("Unexpected DCI retrieval instructions")

@@ -20,6 +20,8 @@ def docker_images(config, controller, tools):
     for role, tag in (("controller", controller), ("tools", tools)):
         info, = json.loads(subprocess.check_output(["docker", "image", "inspect", tag]))
         labels = info["Config"]["Labels"] or {}
+        if labels.get("org.zhquest.dci.tools") != "read,grep":
+            raise ValueError(f"Rebuild {tag} for the read,grep tool profile")
         if labels.get("org.zhquest.dci.role") != role or any(
             labels.get(f"org.zhquest.{source}.revision") != config[f"{source}_revision"]
             for source in ("dci", "pi")
@@ -69,7 +71,6 @@ def execute(images, corpus, folder, command, config, *, verify=False):
     name = "zhquest-dci-" + uuid4().hex
     worker = name + "-tools"
     deadline = time.monotonic() + (90 if verify else config["timeout_seconds"])
-    scratch = f"rw,nosuid,nodev,size={limits['scratch_mb']}m"
     with volume("ipc") as ipc, (folder / "stdout.log").open("wb") as out, (folder / "stderr.log").open("wb") as err:
         tool_command = [
             *DOCKER_RUN, "--detach", "--name", worker, "--network", "none", "--user", "10001:10001",
@@ -78,8 +79,6 @@ def execute(images, corpus, folder, command, config, *, verify=False):
             # Docker clients may otherwise inject authenticated proxy URLs.
             *[flag for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY", "NO_PROXY")
               for spelling in (key, key.lower()) for flag in ("--env", spelling + "=")],
-            "--tmpfs", f"/tmp:{scratch},mode=1777",
-            "--tmpfs", f"/work:{scratch},mode=0700,uid=10001,gid=10001",
             "--mount", f"type=volume,source={corpus},target=/corpus,readonly",
             "--mount", f"type=volume,source={ipc},target=/bridge",
             images["tools"],
@@ -112,7 +111,6 @@ def execute(images, corpus, folder, command, config, *, verify=False):
 
 
 def verify_sandbox(images, corpus, folder, config, document):
-    # Repeating the same test in a fresh pair detects cross-query scratch reuse.
     for _ in range(2):
         code = execute(images, corpus, folder, ["node", "verify.mjs", document], config, verify=True)
         if code:

@@ -1,5 +1,6 @@
 // One connection per call. Only the offline worker imports the unmodified Pi
 // tools. The controller never executes a model command or opens a model path.
+import { resolve } from "node:path";
 import { connect, createServer } from "node:net";
 import { chmodSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -34,7 +35,7 @@ export function remoteTool(name, path = socket) {
     };
 }
 
-export function serve(tools, path = socket) {
+export function serve(tools, path = socket, corpus = "/corpus") {
     const server = createServer(client => {
         const abort = new AbortController();
         client.on("error", () => client.destroy());
@@ -43,7 +44,15 @@ export function serve(tools, path = socket) {
         lines.once("line", async line => {
             try {
                 const {name, id, args} = JSON.parse(line);
-                if (name !== "read" && name !== "bash") throw new Error("Unknown DCI tool");
+                if (name !== "read" && name !== "grep") throw new Error("Unknown DCI tool");
+                // The host imports only regular QID files into this read-only, flat volume.
+                const target = resolve(corpus, (args.path ?? ".").replace(/^@/, ""));
+                const directory = name === "grep" && target === corpus;
+                if (!directory && !(target.startsWith(corpus + "/") &&
+                        /^Q[1-9][0-9]*[.]txt$/.test(target.slice(corpus.length + 1)))) {
+                    throw new Error("Outside DCI corpus");
+                }
+                args.path = target;
                 const update = value => client.write(JSON.stringify({update: value}) + "\n");
                 const result = await tools[name].execute(id, args, abort.signal, update);
                 client.end(JSON.stringify({result}) + "\n");

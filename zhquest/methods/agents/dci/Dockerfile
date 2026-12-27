@@ -22,6 +22,7 @@ RUN HUSKY=0 npm ci && npm run build --workspace packages/tui \
     && npm run build --workspace packages/agent && npm run build --workspace packages/coding-agent
 
 FROM runtime AS pi-runtime
+LABEL org.zhquest.dci.tools="read,grep"
 COPY --from=build /build/node_modules pi-mono/node_modules
 COPY --from=build /build/packages/tui/package.json pi-mono/packages/tui/
 COPY --from=build /build/packages/tui/dist pi-mono/packages/tui/dist
@@ -40,7 +41,7 @@ FROM pi-runtime AS tools
 LABEL org.zhquest.dci.role="tools"
 COPY worker.mjs install_bridge.mjs ./
 RUN node install_bridge.mjs tools
-ENV HOME=/work
+ENV PI_OFFLINE=1
 USER 10001:10001
 WORKDIR /corpus
 CMD ["node", "/opt/dci/worker.mjs"]
