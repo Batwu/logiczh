@@ -55,10 +55,10 @@ def run(checkpoint, output_dir=None, device="auto", batch_size=None, per_templat
     logging.info("Retrieving for %d queries against %d documents on %s", len(queries), len(corpus), backend.device)
     ranks, scores, details = retrieve(backend, documents, texts, config["top_k"])["logicol"]
     ranking = output / "ranking.parquet"
-    export_ranking(ranking, ranks, scores, doc_ids, query_ids)
+    states = export_ranking(ranking, ranks, scores, doc_ids, query_ids)
     np.testing.assert_array_equal(checked_ranks(ranking, query_ids, doc_ids, ranks.shape[1]), ranks)
     summary = finish_run(output, data, "logicol", query_ids, config["top_k"], variant=revision,
-                              elapsed_seconds=time.perf_counter() - started)["summary"]
+                         states=states, elapsed_seconds=time.perf_counter() - started)["summary"]
     atomic_json(output / "metrics.json", {
         "system": "logicol", "checkpoint": str(checkpoint), **settings,
         "batch_size": backend.spec["batch_size"],

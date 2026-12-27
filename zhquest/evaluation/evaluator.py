@@ -76,7 +76,7 @@ def evaluate_files(folder, data, output, manifest, states, templates=None):
     if pairs is None:
         pairs = [pid for pid, pair in data.labels.pairs.items()
                  if pair["query_a"] in selected and pair["query_b"] in selected]
-    report = {"pair_ids_sha256": digest(sorted(pairs)), "evaluation_version": 3, "inputs": manifest,
+    report = {"pair_ids_sha256": digest(sorted(pairs)), "evaluation_version": 4, "inputs": manifest,
               "query_ids_sha256": digest(sorted(ids)),
               "templates": sorted({data.metadata[q]["template_id"] for q in ids}, key=lambda t: int(t[1:])),
               "summary": [], "contrast": [], "diagnostics": []}
@@ -86,7 +86,7 @@ def evaluate_files(folder, data, output, manifest, states, templates=None):
         for qid in ids:
             state = states[route, qid]
             ranking = orders[route, qid]
-            is_failed = state["status"] == "failed"
+            is_failed = state["result_type"] == "failed"
             if is_failed:
                 failed.add(qid)
             rankings[qid] = ranking

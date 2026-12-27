@@ -57,14 +57,16 @@ class QueryResult:
     fallback: bool = False
     elapsed_seconds: float | None = None
     diagnostics: dict = field(default_factory=dict)
+    result_reason: str | None = None
 
     def state(self):
         from zhquest.evaluation.rankings import query_state
         if {"query_id", "route", "status", "returned_count", "fallback", "elapsed_seconds",
-                "requested_k"} & self.diagnostics.keys():
+                "requested_k", "result_reason", "result_type", "effective_count"} & self.diagnostics.keys():
             raise ValueError("Diagnostics must not override common state fields")
         return query_state(self.query_id, len(self.doc_ids), route=self.route, status=self.status,
-                           fallback=self.fallback, elapsed_seconds=self.elapsed_seconds, **self.diagnostics)
+                           result_reason=self.result_reason, fallback=self.fallback,
+                           elapsed_seconds=self.elapsed_seconds, **self.diagnostics)
 
 
 def write_results(path, results):

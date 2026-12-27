@@ -56,8 +56,8 @@ def write_comparison(path, rows):
          ("ndcg_at_10", "ndcg_at_50", "recall_at_10", "recall_at_50", "pair_acc_at_50")),
         ("组合逻辑理解", ("pMRR@10", "pMRR@50", "Coverage@10", "Coverage@50", "Positive Hit@50 ↑", "Negative Hit@50 ↓"),
          ("pmrr_at_10", "pmrr_at_50", "coverage_at_10", "coverage_at_50", "positive_hit_at_50", "negative_hit_at_50")),
-        ("诊断", ("Pair Coverage@50", "短榜率@50", "回退率", "失败率"),
-         ("pair_coverage_at_50", "under_50_rate", "fallback_rate", "failure_rate")),
+        ("诊断", ("Pair Coverage@50", "正常空榜率", "正常短榜率@50", "回退率", "失败率"),
+         ("pair_coverage_at_50", "valid_empty_rate", "valid_short_at_50_rate", "fallback_rate", "failure_rate")),
     ]
     for (mode, query, pairs, pool), group in groups.items():
         first = group[0]

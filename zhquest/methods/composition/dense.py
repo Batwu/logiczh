@@ -53,6 +53,7 @@ def run_system(batch, data, system, config, plans):
         evaluate_removals(diagnostics, data.labels.positive)
         write_csv(batch.output / "candidate_diagnostics.csv", diagnostics)
         states = [query_state(row["query_id"], row["returned_count"], eligible_candidates=row["eligible_candidates"],
+                              result_reason="empty_set" if not row["returned_count"] else "ranked",
                               removed_by_difference=row["removed_by_difference"],
                               gold_removed_by_difference=row["gold_removed_by_difference"]) for row in diagnostics]
         metrics.update(method="BoolDecomposed annotated decomposition", base_device=details["device"],
