@@ -124,8 +124,6 @@ Qwen3-Embedding 和 LogiCoL 在 `Query:` 后直接拼接查询，E5 和 GTE 多�
 
 [训练](logicol/train.py)默认使用同规模 Qwen3-Embedding 的指令 B、8192 token 上限和锁定版本，开启 Flip，保留原有导出格式。新训练写入 `outputs/logicol-v2/`。`retrieval.json` 作为训练记录校验，保存在结果的 `training_retrieval`，实际推理参数保存在 `retrieval`。即使训练时关闭指令，推理也使用指令 B。基础检索、基础结果汇总、LogiCoL 和重排默认写入 `v2` 目录。更改指令后需重新检索或重排。
 
-验收核对相同输入、相同权重下两条推理路径的行为，以及替换权重后加载的实际参数。相关测试见[检索接口](zhquest/methods/retrieval/test_retrieval.py)、[基础检索](test_experiment.py)、[扩展检索](test_extended_retrieval.py)和 [LogiCoL](test_logicol_zhquest_v3.py)。
-
 ### 组合逻辑检索
 
 [组合检索模块](zhquest/methods/composition/)承接三个注册方法。统一从 [run_composition.py](run_composition.py) 选择方法。`setcomp-lsr` 统一使用 Recursive LAO，覆盖 Q1–Q12。
@@ -145,7 +143,7 @@ Qwen3-Embedding 和 LogiCoL 在 `Query:` 后直接拼接查询，E5 和 GTE 多�
 
 Q7、Q10、Q11 将一阶侧的每个 `(i,)` 映射到 `(i,i)`，保留完整权重。由于文档权重非负，`sqrt(d_i * d_i) = d_i`，提升保持单侧得分。Q7 和 Q10 分别提升负向侧和正向侧，执行解耦否定。Q11 提升原子侧后逐特征取最大值。只有相同的对角键会触发保护或去重，`(i,j)` 在 `i != j` 时仍是独立联合证据。三元交集与跨阶对角提升均为 C-SCIR 扩展。`metrics.json` 记录 `cpt_terms_per_operand=15`、`cpt_query_weight=sqrt_product` 和 `mixed_degree_alignment=diagonal`，新排名写入 `results/zhquest-3.4-recursive-lao-v3/`。
 
-[组合检索回归测试](zhquest/methods/composition/test_composition.py)通过公开方法入口检查密集输入、否定作用域、空榜、稀疏输出头、Q1–Q12 样本覆盖、索引复用和离线复算。`--per-template` 对抽中的查询使用完整语料核对得分和排名。命令见[复现指南](REPRODUCE.md#annotated-composition)。
+使用 `--per-template` 按模板抽取查询，并在完整语料上核对得分和排名。命令见[复现指南](REPRODUCE.md#annotated-composition)。
 
 ### 智能体检索
 
@@ -170,9 +168,9 @@ DCI 保留官方 RPC 事件处理，跳过 `events.jsonl` 的序列化和追加�
 
 两路 RRF 按探索状态判断失败，最终排名按提交状态判断。合法空提交不会触发补交。三路共享同一份模型调用、工具调用和耗时记录，统计成本时只计一次。DCI 的启动失败、轮次耗尽和超时保留原始原因。
 
-[DCI 适配目录](zhquest/methods/agents/dci/)集中保存启动逻辑、提示模板、macOS 隔离、Dockerfile 和回归测试。macOS 沙箱允许向子进程发送信号，供官方 Pi RPC 客户端退出时使用。若外层启动正常、官方状态已完成且无运行错误、存在排名段，但 Pi 在 `client.stop()` 终止子进程时因权限被拒绝并返回 1，则保留原始输出并标记 `completed_cleanup_error`。该状态按完成计分，在 `queries.parquet` 的 `execution_status` 和 `metrics.json` 的 `status_counts` 中单列。轮次耗尽优先按失败处理。
+[DCI 适配目录](zhquest/methods/agents/dci/)集中保存启动逻辑、提示模板、macOS 隔离配置和 Dockerfile。macOS 沙箱允许向子进程发送信号，供官方 Pi RPC 客户端退出时使用。若外层启动正常、官方状态已完成且无运行错误、存在排名段，但 Pi 在 `client.stop()` 终止子进程时因权限被拒绝并返回 1，则保留原始输出并标记 `completed_cleanup_error`。该状态按完成计分，在 `queries.parquet` 的 `execution_status` 和 `metrics.json` 的 `status_counts` 中单列。轮次耗尽优先按失败处理。
 
-[共享回归测试](zhquest/methods/agents/test_agents.py)覆盖输入字段、断点恢复、身份校验、写锁、空榜、独立路径状态和离线复算。运行及历史轨迹复算见[复现指南](REPRODUCE.md#agent-retrieval)。
+运行及历史轨迹复算见[复现指南](REPRODUCE.md#agent-retrieval)。
 
 ### 候选重排
 
@@ -191,7 +189,7 @@ DCI 保留官方 RPC 事件处理，跳过 `events.jsonl` 的序列化和追加�
 | NS-IR | Qwen2.5-32B-Instruct 分别生成查询和候选的一阶逻辑式，BGE-large-zh-v1.5 编码原文和逻辑式，最多 512 token | 沿用精确最优传输和连接词约束，LA、CC 两项余弦各映射至 [0, 1] 后相加。任一逻辑式为空则整题回退 |
 | OrLog | 保留 Parametric+。Qwen2.5-32B-Instruct 解析查询，Qwen2.5-7B-Instruct 按文档、谓词顺序判断事实，正文按标题和提示剩余空间截断，总长最多 2,048 token | 取 `False`、`True` 二分类中的 `True` 概率，按原布尔式用 ProbLog 推理。解析无效则整题回退，解析输出和可用的谓词概率写入 `trace` |
 
-两种逻辑方法共用[解析模型加载和生成代码](zhquest/methods/rerank/models.py)，保留各自中文提示词，输入上限 2,048 token，贪心生成最多 512 个新 token。`parser_device` 可与打分设备分开。模型版本、精度及填充方向由[公共资源层](zhquest/methods/resources.py)管理。见[回归测试](zhquest/methods/rerank/test_rerank.py)和[重排复现命令](REPRODUCE.md#shared-candidate-reranking)。
+两种逻辑方法共用[解析模型加载和生成代码](zhquest/methods/rerank/models.py)，保留各自中文提示词，输入上限 2,048 token，贪心生成最多 512 个新 token。`parser_device` 可与打分设备分开。模型版本、精度及填充方向由[公共资源层](zhquest/methods/resources.py)管理。见[重排复现命令](REPRODUCE.md#shared-candidate-reranking)。
 
 ### 公共接口与配置
 
@@ -348,4 +346,4 @@ python -m zhquest.evaluation results --output reports/cscir-all
 - Set-Comp LSR 全量评测覆盖 3,212 条查询。按模板比较时，对该方法和基线使用相同的 `--templates` 筛选条件。
 - 离线复算只接受当前 C-SCIR 数据指纹和格式版本 1 的运行。单独指定 `ranking.parquet` 时，同目录必须有 `evaluation.json` 与 `queries.parquet`。重排还需要父目录下本轮的 `candidates.json`。缺少清单的旧排名须重新运行对应方法，不能从历史 CSV 推断执行状态。
 
-[评测回归测试](test_evaluation.py)覆盖深度、短榜、失败、候选回退、见证聚合、文件损坏、模板范围、批量输出和未完成运行的处理。运行示例见[复现指南](REPRODUCE.md#offline-evaluation)。
+运行示例见[复现指南](REPRODUCE.md#offline-evaluation)。

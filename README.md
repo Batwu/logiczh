@@ -35,15 +35,6 @@ LogiCoL 使用同规模 Qwen3-Embedding 的配置、分词器和检索流程，�
 
 [智能体检索](ARCHITECTURE.md#智能体检索)保留各自的工具、执行预算与模型配置。ABSeeker 回放使用固定回复，正式推理需要模型服务。重排默认使用 Top-50，指定 `--base-systems bm25` 可共用一份候选池。DCI 最多返回 50 篇。
 
-## 运行测试
-
-先按[复现指南](REPRODUCE.md#test-prerequisites)准备 LogiCoL 训练数据、分词器和上游源码，再在干净检出的仓库中执行以下命令。模型权重、训练数据和实验结果单独保存。
-
-```bash
-python -m pip install -r requirements-extended.txt
-python -m unittest discover -v
-```
-
 ## 离线复算
 
 ```bash

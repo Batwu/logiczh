@@ -69,7 +69,6 @@ Positive Hit@50 和 Negative Hit@50 分别计算见证文档在明确正例侧�
 python zhquest_release.py
 python zhquest_release.py --build data/raw/MTEB-3.4.zip --output dist/rebuilt/C-SCIR
 python zhquest_release.py --zip dist/C-SCIR.zip
-python -m unittest -v test_zhquest_release
 ```
 
 构建时校验原包与包内全部 14 个文件。语料、qrels 直接逐字节复制。查询和题对投影后逐字段回读，去掉叶子新增的题面后与全部原始 AST 比较。用发布表重建的 51,262 条见证须与原始见证表逐条相等。重建相同二进制文件建议使用 PyArrow 26.0.0。

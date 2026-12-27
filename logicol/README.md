@@ -27,10 +27,9 @@ source .venv/bin/activate
 pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu128
 DS_BUILD_OPS=0 pip install -r logicol/requirements.txt
 python -m logicol.train --check-data
-python -m unittest -v logicol.test_train
 ```
 
-测试使用小型随机初始化的 Qwen3 和合成 token ID，以及实际中文样本的分组和标签。混合精度测试在 CPU 上模拟设备选择，用小型编码器验证梯度溢出重试和断点恢复。双进程测试需要 Gloo 本机通信。不会下载模型。
+从仓库运行时，请先将 `train_zh_natural.jsonl`、`corpus.jsonl` 和 `qrels.jsonl` 放入 `data/logicol/hybrid/`。使用训练包时，这些文件已包含在包内。
 
 ## 4B 双卡
 

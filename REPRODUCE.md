@@ -54,12 +54,6 @@ Each new run and each offline `run-*/per_pair.csv` contains one row per route an
 
 [The retrieval package](zhquest/methods/retrieval/) implements all 12 Base systems and local LogiCoL inference. Use the [C-SCIR query templates](ARCHITECTURE.md#查询指令与输入模板) for both queries and atomic texts. Base, LogiCoL, general reranking and the Base audit use fresh `v2` output directories. When switching from older instructions, regenerate the affected rankings and keep prior results separate. Offline evaluation alone cannot change a model's inputs.
 
-```bash
-python -m unittest -v zhquest.methods.retrieval.test_retrieval test_experiment test_extended_retrieval test_logicol_zhquest_v3
-```
-
-The offline tests use small fixtures and model-call spies. They check the eight dense configurations, BM25 tool parity, M3 head selection and checkpoint recovery, and the local LogiCoL training export. For the complete suite, use the [test prerequisites](#test-prerequisites).
-
 ## Original Base retrieval
 
 Install `requirements.txt` in a Python virtual environment. The original configuration includes BM25, BGE-small, BGE-large and three Qwen3-Embedding sizes.
@@ -73,11 +67,7 @@ Runs write metrics and Top-1,000 rankings to `results/zhquest-3.4-base-bge512-qw
 
 ## Agent retrieval
 
-The [agent hosts](zhquest/methods/agents/) share the verified C-SCIR inputs, query selection, checkpoint handling and ranking export. The original CLI commands and output layouts remain available. After completing the prerequisites below, run the following offline checks from the repository root.
-
-```bash
-python -m unittest -v zhquest.methods.agents.test_agents test_agent_search zhquest.methods.agents.dci.test_dci
-```
+The [agent hosts](zhquest/methods/agents/) share the verified C-SCIR inputs, query selection, checkpoint handling and ranking export. The original CLI commands and output layouts remain available.
 
 For a matched sample of two queries per template, use the public method interface. DCI preparation exports the corpus and freezes the sample. ABSeeker replay uses fixed replies, the upstream loop and the real local BM25 tool. Neither example requests live inference.
 
@@ -265,14 +255,6 @@ for name in ("booldecomposed", "itlr", "setcomp-lsr"):
 
 BoolDecomposed and ITLR both default to Qwen3-Embedding-4B (`qwen3-4b`) for the main comparison. Complete the corresponding Base run first. Both methods accept the same nine dense backbones via `--systems` on the CLI or `backbone` in Python. Use the same backbone for both to compare their composition rules on matching atom and document vectors.
 
-Run the offline regression tests without model weights using the test environment described below.
-
-```bash
-python -m unittest -v zhquest.methods.composition.test_composition \
-  test_booldecomposed_zhquest_v3 test_itlr test_itlr_zhquest_v3 test_logic_composition \
-  test_recursive_lao_zhquest_v3 test_zhquest_data
-```
-
 The sample manifest fixes the ordered query IDs. To recompute metrics, pass a completed run directory to `python -m zhquest.evaluation` with a fresh `--output` directory. Keep the original ranking, state and evaluation files together.
 
 ## ITLR with annotated ZhQuest 3.4 decomposition
@@ -399,21 +381,8 @@ To resume an interrupted run, repeat the same command. A complete `per_query/NNN
 
 ```bash
 python -m zhquest.evaluation results/zhquest-3.4-unified-rerank --output reports/rerank
-python -m unittest zhquest.methods.rerank.test_rerank test_extended_retrieval test_evaluation
 ```
 
 Each Base and K combination freezes query IDs, corpus IDs, original order, source ranking hash, and dataset fingerprint in `candidates.json`. All selected methods rerank those exact candidates. Ties preserve Base order. `--methods base` scores the unmodified candidate order without inference. Omit `--per-template` for full evaluation and use the same `--top-k` across methods in each comparison. Each method writes per-query checkpoints, original candidate coverage, rankings, and all applicable metrics. Recall at the pool depth must equal candidate recall. The comparison CSV includes all completed methods sharing the frozen pool, including methods run in separate invocations. Use a separate `--output-dir` when changing a method's inference settings. Full Qwen 32B weights require a high-memory device and substantially more disk; `--parser-device` can place the parser separately from the predicate model.
 
 The general-purpose baselines use BGE's unprefixed query-document classifier and the Qwen3 reranker's yes/no scoring template with English instruction B. Both use an 8,192-token input limit per pair. The logical adapters keep the respective core scoring procedures and use pinned Chinese models and local Chinese prompts. [NS-IR](https://github.com/xgl-git/NS-IR-main) uses Qwen2.5-32B FOL generation, BGE-large-zh token representations, exact transport, connective attention and the sum of LA and CC cosine scores. The adapter aligns connective signs to actual tokenizer offsets and uses explicit CLS vector shapes. [OrLog](https://github.com/informagi/OrLog) uses Qwen2.5-32B query parsing, Qwen2.5-7B binary predicate logits with candidate text, and ProbLog inference. Invalid OrLog parses and empty NS-IR translations fall back to the frozen Base order and are counted. These are Chinese adaptations with model and prompt substitutions.
-
-## Test prerequisites
-
-Run `python -m unittest discover -v` in a clean checkout with
-`requirements-extended.txt` installed. Place the LogiCoL training files
-`train_zh_natural.jsonl`, `corpus.jsonl` and `qrels.jsonl` under `data/logicol/hybrid/`
-for the training tests. For real tokenizer checks, cache the
-tokenizer files for each revision in [models.lock.json](models.lock.json) under
-`.cache/huggingface/hub/models--ORG--NAME/snapshots/REVISION/`. Missing
-tokenizers are reported as skipped subtests. Use the ABSeeker checkout above
-for upstream integration tests. The distributed LogiCoL test requires local
-loopback communication.
