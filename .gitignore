@@ -41,3 +41,5 @@
 
 !/zhquest/
 /zhquest/**/__pycache__/
+/zhquest/methods/agents/dci/pi/node_modules/
+/zhquest/methods/agents/dci/pi/dist/

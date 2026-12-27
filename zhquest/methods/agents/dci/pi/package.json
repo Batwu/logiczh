@@ -1,0 +1,15 @@
+{
+  "name": "c-scir-dci",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {"build": "tsc -p tsconfig.json"},
+  "dependencies": {
+    "@mariozechner/pi-agent-core": "0.65.0",
+    "@mariozechner/pi-ai": "0.65.0",
+    "@mariozechner/pi-coding-agent": "0.65.0",
+    "@mariozechner/pi-tui": "0.65.0",
+    "@sinclair/typebox": "0.34.49"
+  },
+  "devDependencies": {"@types/node": "22.19.15", "typescript": "5.9.3"}
+}

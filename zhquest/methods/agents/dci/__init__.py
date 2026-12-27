@@ -1,1 +1,1 @@
-"""DCI-Agent-Lite adapter for the official IR runner."""
+"""DCI-Agent-Lite IR with a single read-only corpus mount and Pi RPC."""

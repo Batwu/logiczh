@@ -1,0 +1,56 @@
+"""DCI IR parser (upstream/LICENSE-DCI) followed by C-SCIR filename conversion."""
+from pathlib import Path
+import re
+from typing import List, Optional
+
+
+def parse_retrieved_docs(result_text: str) -> List[str]:
+    """Extract document paths from the 'Relevant Documents' block in model output."""
+    result_text = result_text.replace("\\n", "\n")
+    section_match = re.search(
+        r"Relevant Documents.*?(1\..*?)(?:\n\n|\Z)",
+        result_text,
+        re.DOTALL,
+    )
+    if not section_match:
+        return []
+    paths: List[str] = []
+    for line in section_match.group(1).splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        line = re.sub(r"^[\d]+\.\s*", "", line)
+        line = re.sub(r"^[-*]\s*", "", line).strip()
+        if line and not line.startswith("("):
+            paths.append(line)
+    return paths
+
+
+def normalize_retrieved_path(path: str, corpus_dir: Optional[Path]) -> str:
+    """Strip corpus_dir prefix from a path, falling back to basename."""
+    path = path.replace("\\", "/")
+    # Strip leading ./ or /
+    path = re.sub(r"^\.?/+", "", path)
+    if corpus_dir is not None:
+        prefix = str(corpus_dir).replace("\\", "/").rstrip("/") + "/"
+        if path.startswith(prefix):
+            return path[len(prefix):]
+    # Return only the filename (basename) to avoid ./filename vs filename mismatches
+    return path.split("/")[-1]
+
+
+def ranking_ids(paths, corpus_ids, limit):
+    """Map Pi's normalized filenames to distinct, valid C-SCIR IDs in rank order."""
+    ranking = {}
+    for path in paths:
+        qid = path.removesuffix(".txt")
+        if path.endswith(".txt") and qid in corpus_ids:
+            ranking.setdefault(qid, None)
+            if len(ranking) == limit:
+                break
+    return list(ranking)
+
+
+def parse_ranking(text, corpus_ids, limit):
+    paths = (normalize_retrieved_path(p, Path("/corpus")) for p in parse_retrieved_docs(text))
+    return ranking_ids(paths, corpus_ids, limit)

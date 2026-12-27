@@ -77,7 +77,7 @@ Runs write metrics and Top-1,000 rankings to `results/zhquest-3.4-base-v3/`. Ins
 
 ## Agent retrieval
 
-The [agent hosts](zhquest/methods/agents/) share the verified C-SCIR inputs, query selection, checkpoint handling and ranking export. The original CLI commands and output layouts remain available.
+The [agent hosts](zhquest/methods/agents/) share the verified C-SCIR inputs, query selection, checkpoint handling and ranking export.
 
 For a matched sample of two queries per template, use the public method interface. DCI preparation exports the corpus and freezes the sample. ABSeeker replay uses fixed replies, the upstream loop and the real local BM25 tool. Neither example requests live inference.
 
@@ -93,7 +93,7 @@ with create_method("abseeker", mode="replay", sample="smoke",
     print(method.run())
 ```
 
-Use a fresh directory when changing the agent or inference settings. For an interrupted run with the same settings, repeat the original command. DCI keeps completed, timed-out and turn-limited launches under `runs/<digest>/launch.json` and retries launcher or agent errors. ABSeeker reuses all saved query traces under `traces/<digest>.json`. Its `evaluate` command reconstructs all three routes from these traces, including compatible older runs. It rewrites the ranking and reports in that directory. Copy an archived run first if those files must remain unchanged.
+Use a fresh directory when changing the agent or inference settings. For an interrupted run with the same settings, repeat the original command. DCI keeps completed, timed-out, turn-limited and rejected queries under `runs/<digest>/result.json` and retries launcher or agent errors. ABSeeker reuses all saved query traces under `traces/<digest>.json`. Its `evaluate` command reconstructs all three routes from these traces, including compatible older runs. It rewrites the ranking and reports in that directory. Copy an archived run first if those files must remain unchanged.
 
 For either agent, use `python -m zhquest.evaluation RUN_DIR --output NEW_REPORT_DIR` to recompute metrics from previously exported rankings and states without invoking the model or rebuilding rankings. Treat all three ABSeeker routes as one exploration when reporting total inference cost.
 
@@ -132,63 +132,35 @@ python run_agent_search.py evaluate --output results/zhquest-3.4-abseeker-live
 
 ## DCI-Agent-Lite
 
-The host adapter requires Python, NumPy and PyArrow from `requirements.txt`. DCI inference uses DeepSeek via the OpenAI-compatible Chat Completions API. Use Docker Engine with Linux containers and Buildx on Linux, macOS or Windows via WSL2. Only the host-side preparation step works without Docker.
+Install `requirements.txt` on the host and use Docker Engine with Linux containers. The [DCI adapter](zhquest/methods/agents/dci/) includes the IR prompt, parser, Python RPC client and DCI-specific Pi logic. The image builds directly from the [locked Pi dependencies](zhquest/methods/agents/dci/pi/package-lock.json). See [upstream versions and changes](zhquest/methods/agents/dci/upstream/README.md).
 
-Pin the upstream sources.
-
-```bash
-dci_rev=271f37e71f053bf0c99c05ce6d2fb53b841d922e
-pi_rev=a6be5eb4cce278de31ac05792af3dfc0883215dc
-dci_dir="external/DCI-Agent-Lite-$dci_rev"
-pi_dir="external/pi-mono-$pi_rev"
-mkdir -p external
-git clone https://github.com/DCI-Agent/DCI-Agent-Lite.git "$dci_dir"
-git -C "$dci_dir" checkout --detach "$dci_rev"
-git clone https://github.com/jdf-prog/pi-mono.git "$pi_dir"
-git -C "$pi_dir" checkout --detach "$pi_rev"
-```
-
-### Build the DCI images
-
-Use clean upstream checkouts at the revisions above. Pass only the DCI adapter as the main build context. Both targets share the pinned Pi build and its original model catalog. The worker uses Pi’s built-in `read` and `grep` tools and passes search patterns as data to ripgrep. The controller redirects both tools to the offline worker over a per-query Unix socket.
+### Build and verify
 
 ```bash
-for target in controller tools; do
-  if [ "$target" = controller ]; then tag=zhquest-dci; else tag=zhquest-dci-tools; fi
-  docker buildx build --load --target "$target" -t "${tag}:read-grep" \
-    --build-context "pi=$pi_dir" --build-context "dci=$dci_dir" \
-    --build-arg "DCI_REVISION=$dci_rev" --build-arg "PI_REVISION=$pi_rev" \
-    zhquest/methods/agents/dci || exit 1
-done
+docker build -t zhquest-dci:rpc-v2 zhquest/methods/agents/dci
+python run_dci.py --per-template 2 --prepare-only
+python run_dci.py --per-template 2 --verify-sandbox
 ```
 
-### Verify and run
+Preparation works without Docker. Verification runs the actual Pi tools with networking disabled and needs no API key. If using a VM, share the host directory `.cache/dci/corpus` with Docker. Each run mounts only the selected dataset export at `/corpus` read-only. Keep the export unchanged until the run finishes.
 
-Keep the same API base URL for preparation, verification and inference. Set `OPENAI_API_KEY` in the host environment only for inference. The controller uses the original streaming Chat Completions provider settings and references the key by environment variable name. Check the [DeepSeek change log](https://api-docs.deepseek.com/updates/) for the current model alias. The manifest records the requested model, API base URL, tool budgets and both image IDs. Use a fresh output directory after changing these settings.
+### Run and resume
+
+Set `OPENAI_API_KEY` in the host environment. Inference sends the prompt and selected tool results to the configured service and may incur charges. The model and tools share one container. The model can call only `read` and `grep` on the corpus. The host keeps the qrels, AST, pairs, other queries and evaluation files outside the mount.
 
 ```bash
 export OPENAI_BASE_URL=https://api.deepseek.com
-python run_dci.py --per-template 2 --prepare-only
-python run_dci.py --per-template 2 --verify-sandbox
-
-# With OPENAI_API_KEY set, run the shared 24-query sample or the full test split.
 python run_dci.py --per-template 2
 python run_dci.py
 ```
 
-Verification uses two fresh offline container pairs and no model calls. It tests Pi document reads, searches, blocked paths and rejection of shell and write tools. The runner checks the image tool profile and rejects older Open Bash builds.
+The [default profile](experiment.json) uses DeepSeek-V4-Flash, explicit thinking off on every turn, L3, up to 300 turns and 1800 seconds per query, and up to 50 returned documents. One container runs at most 10 independent Pi processes at once. Each process has an 8192 MiB Node heap setting. Docker uses its default resource limits.
 
-The host imports the selected corpus files into a shared read-only volume. Each query gets an independent controller for model requests and traces and an offline worker with a read-only root. Only the per-query socket volume is shared between the containers. The worker exposes only `read` for QID files and structured `grep` for the corpus or an individual document. It has no access to credentials, evaluation data or a writable model workspace. Containers and private volumes are released after each attempt, including timeouts.
+Repeat the same command to resume. Keep the model, endpoint, image ID, settings and sample fixed. The default output is `results/zhquest-3.4-dci-read-grep-off-v2/` with suffix `-smoke-2-per-template` for the 24-query sample. Use a fresh directory for other configurations. Existing Open Bash and double-container outputs remain available for offline scoring.
 
-Report this as **DCI-Agent-Lite (read + grep, L3)**. The tool selection follows the restricted condition in [Table 5 and RQ6](https://arxiv.org/pdf/2605.05242#page=10), which used L4 on a BrowseComp-Plus subset. The BRIGHT scripts use Open Bash. Keep the earlier Open Bash results separate and disclose the change of tool profile when comparing runs.
+Each query saves `runs/<digest>/result.json` for resume and `conversation.json` for analysis. The transcript includes the prompts, assistant messages, tool calls, tool results and usage. Failed queries also save `error.log`. The next retry replaces the previous failed trace. An interrupted host may lose the current in-memory conversation. The official parser extracts paths from the ranked block. The host validates QIDs, preserves the first occurrence, truncates at the requested depth and scores through the shared evaluator.
 
-The [`agents.dci-agent-lite` section](experiment.json) uses the official BRIGHT IR entry point with `deepseek-v4-flash`, high reasoning, level3, `read,grep`, and 300 turns. The host runs up to 10 queries concurrently by default (`max_concurrency`). The two containers share a single 30-minute wall-clock budget across all turns. The worker defaults to 2 CPUs, 2048 MiB of RAM, and 256 PIDs, configurable in `tool_limits`. The official runner handles one query per process. The corpus hint describes the Chinese UTF-8 files and asks the model to satisfy the whole query. Completed runs and runs ending at a budget limit are reused when the same command is rerun. Premature worker termination counts as a launcher error. Launcher and agent errors are retried in a new attempt directory.
-
-The adapter treats a terminal provider content refusal as `api_rejected` even if the official process exits successfully. Refusals are scored as failures and retained when resuming the same run. A successful empty ranking keeps the normal empty-list score. The parser also accepts a ranking heading joined to the preceding sentence.
-
-The adapter skips raw `events.jsonl` serialization in the RPC subprocess. Inspect `runs/<query hash>/<attempt>/official/<query ID>/conversation_full.json` for the live transcript, tool arguments, results, timings and token usage. Partial updates refresh snapshots at most once a second. Message and tool boundaries flush immediately. After a successful official result, the host removes the temporary state and latest context and drops `conversation.json` only if identical to the full transcript. Failed attempts keep available snapshots. The official `result.json`, host `launch.json`, rankings and evaluation outputs remain available.
-
-The pinned upstream script stays unchanged on disk. The [adapter](zhquest/methods/agents/dci/prompt.py) verifies its checksum, adapts the tool instructions, sets both IR prompt limits to the configured depth and uses flat QID filenames in the three ranking examples. The evaluator takes at most 50 distinct valid paths by default and maps them to QIDs. The parser accepts the official `{corpus}/Q123.txt` placeholder and braced corpus paths as well as plain filenames. Use a fresh directory when changing the prompt or depth. Timeouts, turn limits and failed runs retain their failure status. Gold labels stay with the host evaluator. New runs use `results/zhquest-3.4-dci-read-grep-v1/` to keep older results separate. The 24-query run uses the suffix `-smoke-2-per-template`.
+Report this as **DCI-Agent-Lite (read + grep, L3, thinking off)**. The tool selection follows the restricted condition in [Table 5 and RQ6](https://arxiv.org/pdf/2605.05242#page=10), which used L4 on a BrowseComp-Plus subset. The BRIGHT scripts use Open Bash. Keep the earlier Open Bash results separate and disclose both the tool profile and the thinking setting when comparing runs.
 
 ## Selecting Base systems and tuning ColBERT
 
