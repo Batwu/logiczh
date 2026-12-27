@@ -34,8 +34,8 @@ def main(argv=None):
     except ValueError as exc:
         parser.error(str(exc))
     api_base_url = openai_base_url()
-    if api_base_url and config["provider"] != "openai":
-        parser.error("OPENAI_BASE_URL requires the openai provider")
+    if config["provider"] == "deepseek" and not (api_base_url or args.prepare_only or args.verify_sandbox):
+        parser.error("Set OPENAI_BASE_URL to the DeepSeek Chat Completions base URL")
     return run(args, config, api_base_url, image_resolver=docker_image, native_runner=run_native)
 
 

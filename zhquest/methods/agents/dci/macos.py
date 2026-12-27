@@ -52,6 +52,20 @@ def seatbelt_profile(read_dirs, executables, scratch):
     ])
 
 
+def prepare_font_cache(python, directory):
+    """Build once with the same Matplotlib version used by the native runner."""
+    directory.mkdir(parents=True, exist_ok=True)
+    version = subprocess.check_output(
+        [str(python), "-I", "-B", "-c",
+         "from matplotlib import font_manager as fm; print(fm.FontManager.__version__)"],
+        env={"PATH": os.defpath, "MPLCONFIGDIR": str(directory)}, text=True,
+    ).strip()
+    cache = directory / f"fontlist-v{version}.json"
+    if not cache.is_file():
+        raise RuntimeError(f"Matplotlib did not create the font cache at {cache}")
+    return cache
+
+
 @dataclass(frozen=True)
 class MacOSRuntime:
     dci: Path
@@ -59,6 +73,7 @@ class MacOSRuntime:
     venv: Path
     python_base: Path
     executables: tuple[Path, ...]
+    font_cache: Path | None = None
 
     @property
     def python(self):
@@ -82,7 +97,8 @@ class MacOSRuntime:
         prefix = subprocess.check_output(
             [str(python), "-I", "-c", "import sys; print(sys.base_prefix)"], text=True,
         ).strip()
-        return cls(dci, pi, venv, Path(prefix), tuple(Path(path) for path in executables))
+        font_cache = prepare_font_cache(python, venv.parent / "matplotlib")
+        return cls(dci, pi, venv, Path(prefix), tuple(Path(path) for path in executables), font_cache)
 
     def manifest(self):
         return {"backend": "macos", "python_base": str(self.python_base),
@@ -96,12 +112,17 @@ class MacOSRuntime:
 
     def environment(self, scratch):
         env = scratch_environment(scratch)
+        mpl = scratch / "tmp" / "mpl"
+        if self.font_cache:
+            mpl.mkdir(exist_ok=True)
+            shutil.copyfile(self.font_cache, mpl / self.font_cache.name)
         env.update({
             "PATH": os.pathsep.join(dict.fromkeys([*(str(p.parent) for p in self.executables),
                                                   "/usr/bin", "/bin", "/usr/sbin", "/sbin"])),
             "UV_NO_SYNC": "1", "UV_OFFLINE": "1", "UV_PROJECT_ENVIRONMENT": str(self.venv),
+            "NODE_OPTIONS": "--use-bundled-ca",
             "UV_CACHE_DIR": str(scratch / "tmp" / "uv"), "PYTHONNOUSERSITE": "1",
-            "PYTHONDONTWRITEBYTECODE": "1", "MPLCONFIGDIR": str(scratch / "tmp" / "mpl"),
+            "PYTHONDONTWRITEBYTECODE": "1", "MPLCONFIGDIR": str(mpl),
             "OPENAI_API_KEY": os.environ.get("OPENAI_API_KEY", ""),
         })
         return env

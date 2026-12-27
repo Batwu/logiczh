@@ -158,11 +158,15 @@ Q7、Q10、Q11 将一阶侧的每个 `(i,)` 映射到 `(i,i)`，保留完整权�
 
 | 复现约定 | DCI-Agent-Lite | ABSeeker |
 | --- | --- | --- |
-| 模型和协议 | `gpt-5.4-nano`，high 推理，level3 上下文，`read,bash`。保留 [IR 提示适配](zhquest/methods/agents/dci/prompt.py)及官方脚本摘要校验 | `PolarSeeker/ABSeeker-4B-RL`，保留[上游循环](agent_search_native.py)、对话模板、流式请求、上下文限制和结构化提交恢复 |
+| 模型和协议 | `deepseek-v4-flash`（通过 Pi 的 Chat Completions 接口调用，实际版本依 [DeepSeek 官方路由](https://api-docs.deepseek.com/updates/) 而定），high 推理，level3 上下文，`read,bash`。保留 [IR 提示适配](zhquest/methods/agents/dci/prompt.py)及官方脚本摘要校验 | `PolarSeeker/ABSeeker-4B-RL`，保留[上游循环](agent_search_native.py)、对话模板、流式请求、上下文限制和结构化提交恢复 |
 | 工具输入 | 只读 `QID.txt` 语料和单题临时目录。保留 [macOS Seatbelt](zhquest/methods/agents/dci/macos.py) 与 Docker 只读挂载 | BM25 每个子查询检索 100 篇，展示前 5 篇。预览和摘要上限各 512 token，允许全文或摘要阅读 |
-| 并发和默认预算 | 宿主默认最多同时运行 10 条查询，空闲线程接取下一题。每题独立沙箱或容器，题内各轮共用该环境。每题最多 300 轮、5400 秒 | 默认单进程，BM25 可用 `spawn` 多进程，每题 1800 秒。生成和工具次数沿用上游默认值或显式参数 |
-| 恢复条件 | 复用 `completed`、`completed_cleanup_error`、`turn_limit`、`timeout`。重试 `launcher_error` 和 `agent_error` | 已保存的轨迹可直接复用。`evaluate` 读取原轨迹生成排名，不发起推理。`replay` 使用固定回复并单独标识 |
+| 并发和默认预算 | 宿主默认最多同时运行 10 条查询，空闲线程接取下一题。每题独立沙箱或容器，题内各轮共用该环境。每题最多 300 轮、1800 秒（30 分钟），先到者为准 | 默认单进程，BM25 可用 `spawn` 多进程，每题 1800 秒。生成和工具次数沿用上游默认值或显式参数 |
+| 恢复条件 | 复用 `completed`、`completed_cleanup_error`、`turn_limit`、`timeout`、`api_rejected`。重试 `launcher_error` 和 `agent_error` | 已保存的轨迹可直接复用。`evaluate` 读取原轨迹生成排名，不发起推理。`replay` 使用固定回复并单独标识 |
 | 输出路径 | `default` 从相关文档段解析合法文件路径，按首次出现去重，默认最多 50 篇 | 一次探索生成 `rrf_visible`、`rrf_backend`、`agent_ranking` 三路 Top-50。RRF 按去重子查询累加 `1/(60+rank)`，同分先按 QID 后缀再按完整 ID。最终提交只接受已见文档 |
+
+macOS 宿主在启动 DCI 前用同一 Python 环境预生成 Matplotlib 字体缓存。每题将缓存文件复制到沙箱私有的 `MPLCONFIGDIR`，避免并行扫描系统字体。DCI 以最后一条助手消息识别 API 拒绝（`api_rejected`）和其他请求错误（`agent_error`），均按执行失败计零分。正常空榜仍按统一协议评分。解析器兼容紧跟在前句句末的排名标题，保持文档路径和去重规则。
+
+DCI 保留官方 RPC 事件处理，跳过 `events.jsonl` 的序列化和追加。流式片段最多每秒刷新一次快照，消息结束、工具开始与结束、最终提交仍立即写入。每题用 `conversation_full.json` 复盘工具参数、输出、顺序、耗时和用量。官方生成 `result.json` 且完整对话已结束后，删除相同的 `conversation.json` 以及 `state.json`、`latest_model_context.json`。失败和超时保留可用快照，宿主保留 `launch.json`、排名及评测结果。
 
 两路 RRF 按探索状态判断失败，最终排名按提交状态判断。合法空提交不会触发补交。三路共享同一份模型调用、工具调用和耗时记录，统计成本时只计一次。DCI 的启动失败、轮次耗尽和超时保留原始原因。
 

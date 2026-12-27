@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import subprocess
 import tempfile
@@ -8,10 +9,11 @@ from unittest.mock import Mock, patch
 
 import pyarrow.parquet as pq
 
-from .prompt import adapt_prompt
+from .prompt import adapt_prompt, configure_recorder, rpc_command
 from zhquest.contracts import Dataset, Labels
 from .macos import MacOSRuntime
-from .runner import agent_status, export_corpus, openai_base_url, parse_ranking, retrieve, score_run
+from .runner import (agent_status, compact_trace, export_corpus, openai_base_url, parse_ranking,
+                     query_results, retrieve, score_run)
 from zhquest.methods.config import ROOT
 
 
@@ -41,6 +43,142 @@ class DCITests(unittest.TestCase):
             profiles = {Path(call.args[0][2]) for call in launch.call_args_list}
             self.assertEqual(len(profiles), 10)
             self.assertTrue(all(p.name == "seatbelt.sb" and p.is_file() for p in profiles))
+
+    def test_font_cache_is_copied_to_each_private_sandbox(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "fontlist-v390.json"
+            cache.write_text("seed")
+            native = MacOSRuntime(root, root, root, root, (), cache)
+            for i in range(2):
+                scratch = root / str(i)
+                scratch.mkdir()
+                env = native.environment(scratch)
+                local = Path(env["MPLCONFIGDIR"]) / cache.name
+                self.assertEqual(local.parent, scratch / "tmp/mpl")
+                self.assertEqual(local.read_text(), "seed")
+                local.write_text("local change")
+            self.assertEqual(cache.read_text(), "seed")
+
+    def test_attached_ranking_heading_and_prose(self):
+        ids = {"Q1", "Q2"}
+        for header in ("Searching now.Relevant Documents (ranked by relevance, most relevant first; maximum 50):",
+                       "查询结束。**Relevant Documents:**", "已检索Relevant Documents (ranked by relevance):"):
+            text = f"{header}\n1. Q2.txt\n2. Q1.txt\nExplanation: Q3.txt"
+            self.assertEqual(parse_ranking(text, ids, 50), ["Q2", "Q1"])
+        self.assertEqual(parse_ranking("No relevant documents found\n1. Q1.txt", ids, 50), [])
+
+    def test_terminal_api_errors_override_official_success(self):
+        result = dict(run_status="completed", launcher_returncode=0, final_text="")
+        failed = dict(role="assistant", stopReason="error", errorMessage="400 Content Exists Risk")
+        success = dict(role="assistant", stopReason="stop")
+        for error, status in [("400 Content Exists Risk", "api_rejected"),
+                              ("Provider finish_reason: content_filter", "api_rejected"),
+                              ("connection failed", "agent_error")]:
+            last = dict(failed, errorMessage=error)
+            self.assertEqual(agent_status(result, 300, native=True, messages=[success, last]), status)
+        self.assertEqual(agent_status(result, 300, native=True, messages=[failed, success]), "completed")
+        self.assertEqual(agent_status(result, 300, native=True, messages=[success]), "completed")
+
+    def test_refusal_is_saved_as_failure_without_replaying_on_resume(self):
+        config = json.loads((ROOT / "experiment_zhquest_v3_dci.json").read_text())
+        queries = [{"id": "q", "text": "查询"}]
+
+        def refuse(command, **options):
+            episode = Path(command[2]).parent / "official/q"
+            episode.mkdir(parents=True)
+            (episode / "result.json").write_text(json.dumps({
+                "run_status": "completed", "launcher_returncode": 0,
+                "final_text": "Relevant Documents\n1. Q1.txt",
+            }))
+            (episode / "conversation_full.json").write_text(json.dumps({
+                "status": "completed", "messages": [
+                    {"role": "assistant", "stopReason": "error", "errorMessage": "400 Content Exists Risk"}],
+            }))
+            return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            native = MacOSRuntime(root, root, root, root, ())
+            launch = Mock(side_effect=refuse)
+            for _ in range(2):
+                records = retrieve(root / "runs", queries, root / "corpus", None, config, native,
+                                   native_runner=launch)
+                self.assertEqual(records[0]["status"], "api_rejected")
+                self.assertEqual(records[0]["final_text"], "")
+                result, = query_results(records, {"Q1"}, 50, None)
+                self.assertEqual(result.status, "failed")
+                self.assertEqual(result.diagnostics["execution_status"], "api_rejected")
+            self.assertEqual(launch.call_count, 1)
+
+    def test_rpc_entry_preserves_model_and_prompt(self):
+        args = ["--model", "deepseek-v4-flash", "原始查询"]
+        cmd = rpc_command(["uv", "run", "dci-agent-lite", *args])
+        self.assertEqual(cmd[:4], ["uv", "run", "python", "-I"])
+        self.assertEqual(cmd[5:], ["--rpc", *args])
+
+    def test_official_recorder_keeps_tool_timing_usage_and_live_transcript(self):
+        config = json.loads((ROOT / "experiment_zhquest_v3_dci.json").read_text())
+        source = ROOT / "external" / ("DCI-Agent-Lite-" + config["dci_revision"]) / "src/dci/benchmark/pi_rpc_runner.py"
+        if not source.is_file():
+            self.skipTest("Pinned DCI checkout unavailable")
+        spec = importlib.util.spec_from_file_location("test_dci_rpc", source)
+        rpc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rpc)
+        configure_recorder(rpc)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            recorder = rpc.RunRecorder(
+                output_dir=root, question="查询", package_dir=root, agent_dir=root, cwd=root,
+                provider="deepseek", model=config["model"], tools="read,bash", max_turns=300,
+                system_prompt_file=None, append_system_prompt_file=None,
+                conversation_features=rpc.ConversationFeatures.from_dict({}), keep_session=False, resume=False,
+            )
+            call = {"toolName": "bash", "toolCallId": "c1"}
+            messages = [
+                {"role": "assistant", "usage": {"input": 8}, "content": [
+                    {"type": "toolCall", "id": "c1", "name": "bash", "arguments": {"command": "rg 书"}}]},
+                {"role": "toolResult", **call, "content": [{"type": "text", "text": "Q1.txt"}]},
+            ]
+            for event in [
+                {"type": "turn_start"},
+                {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "答"}},
+                {"type": "message_end", "message": messages[0]},
+                {"type": "tool_execution_start", **call},
+                {"type": "tool_execution_end", **call, "isError": False},
+                {"type": "message_end", "message": messages[1]},
+            ]:
+                recorder.record_event(event)
+            full = root / "conversation_full.json"
+            live = json.loads(full.read_text())
+            self.assertEqual(live["messages"][-2], messages[0])
+            self.assertEqual(live["messages"][-1]["content"], messages[1]["content"])
+            self.assertIn("duration_seconds", live["messages"][-1]["tool_execution"])
+            self.assertEqual(recorder.state["turn_count"], 1)
+            self.assertEqual(recorder.state["assistant_text"], "答")
+            self.assertFalse((root / "events.jsonl").exists())
+            recorder.finalize(status="completed", final_text="Relevant Documents\n1. Q1.txt")
+            (root / "result.json").write_text("{}")
+            compact_trace(root)
+            self.assertTrue((root / "result.json").is_file())
+            self.assertEqual(json.loads(full.read_text())["final_text"], "Relevant Documents\n1. Q1.txt")
+            for name in ("events.jsonl", "state.json", "latest_model_context.json", "conversation.json"):
+                self.assertFalse((root / name).exists())
+
+    def test_cleanup_preserves_unfinished_and_nonduplicate_traces(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "result.json").write_text("{}")
+            (root / "state.json").write_text("{}")
+            (root / "conversation.json").write_text('{"extra": true}')
+            full = root / "conversation_full.json"
+            for text in ("{", '{"status":"running"}', '{"status":"failed"}'):
+                full.write_text(text)
+                compact_trace(root)
+                self.assertTrue((root / "state.json").exists())
+            full.write_text('{"status":"completed"}')
+            compact_trace(root)
+            self.assertTrue((root / "conversation.json").exists())
 
     def test_export_preserves_text_and_reuses_corpus(self):
         doc = {"id": "Q123", "title": "片名", "text": "首段\n\n次段"}
@@ -114,7 +252,7 @@ class DCITests(unittest.TestCase):
         query = {"id": "book:query", "text": "图书组合查询"}
 
         def complete(command, **options):
-            self.assertEqual(options["timeout"], 5400)
+            self.assertEqual(options["timeout"], 1800)
             self.assertIn("--enable-ir", command)
             self.assertEqual(command[command.index("--max-turns") + 1], "300")
             self.assertEqual(command[command.index("--runtime-context-level") + 1], "level3")
@@ -151,7 +289,7 @@ class DCITests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             with patch("zhquest.methods.agents.dci.runner.subprocess.run", side_effect=[
-                subprocess.TimeoutExpired("docker run", 5400),
+                subprocess.TimeoutExpired("docker run", 1800),
                 subprocess.CompletedProcess("docker rm", 0),
             ]) as launch:
                 record, = retrieve(root / "runs", [{"id": "q", "text": "查询"}], root / "corpus", "test", config)
@@ -168,7 +306,7 @@ class DCITests(unittest.TestCase):
             root = Path(tmp)
             native = MacOSRuntime(root / "dci", root / "pi", root / "venv", root / "python",
                                   (Path("/usr/bin/true"),))
-            launch = Mock(side_effect=subprocess.TimeoutExpired("native", 5400))
+            launch = Mock(side_effect=subprocess.TimeoutExpired("native", 1800))
             record, = retrieve(root / "runs", [{"id": "q", "text": "查询"}], root / "corpus",
                                None, config, native, base_url, native_runner=launch)
             args = launch.call_args.args[0]
@@ -177,9 +315,15 @@ class DCITests(unittest.TestCase):
             self.assertEqual(args[args.index("--corpus-dir") + 1], str(root / "corpus"))
             self.assertEqual(args[args.index("--max-turns") + 1], "300")
             agent_dir = Path(args[args.index("--agent-dir") + 1])
-            self.assertEqual(json.loads((agent_dir / "models.json").read_text()),
-                             {"providers": {"openai": {"baseUrl": base_url}}})
-            self.assertEqual(launch.call_args.kwargs["timeout"], 5400)
+            provider = json.loads((agent_dir / "models.json").read_text())["providers"]["deepseek"]
+            self.assertEqual(provider["baseUrl"], base_url)
+            self.assertEqual(provider["api"], "openai-completions")
+            self.assertEqual(provider["apiKey"], "OPENAI_API_KEY")
+            self.assertEqual(provider["models"][0]["id"], "deepseek-v4-flash")
+            self.assertEqual(args[args.index("--model") + 1], "deepseek-v4-flash")
+            self.assertEqual(args[args.index("--provider") + 1], "deepseek")
+            self.assertEqual(launch.call_args.kwargs["env"]["NODE_OPTIONS"], "--use-bundled-ca")
+            self.assertEqual(launch.call_args.kwargs["timeout"], 1800)
             self.assertEqual(record["status"], "timeout")
 
     def test_openai_base_url_disallows_credentials_in_the_recorded_url(self):

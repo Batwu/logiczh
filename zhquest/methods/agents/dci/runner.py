@@ -21,7 +21,11 @@ from ...config import ROOT
 from ..core import AgentRun, TraceStore, publish
 
 
-RANKING_HEADING = re.compile(r"^\s*(?:#+\s*)?(?:\*\*)?Relevant Documents\b", re.IGNORECASE)
+# Pi can concatenate an earlier assistant sentence and the final heading.
+RANKING_HEADING = re.compile(
+    r"(?:^|[.!?。！？:：])\s*(?:#+\s*)?(?:\*\*)?Relevant Documents\b"
+    r"|Relevant Documents\s*\(ranked by relevance", re.IGNORECASE,
+)
 RANKING_END = re.compile(r"^\s*(?:#+\s*)?(?:\*\*)?(?:Explanation|Exact Answer|Confidence)\b", re.IGNORECASE)
 RANKED_PATH = re.compile(r"^\s*\d+[.)]\s+(.*?)\s*$")
 QID = re.compile(r"Q[1-9][0-9]*")
@@ -48,7 +52,7 @@ def parse_ranking(text, corpus_ids, limit, corpus_dir=None):
     ranking = {}
     inside_section = False
     for line in text.replace("\\n", "\n").splitlines():
-        if RANKING_HEADING.match(line):
+        if RANKING_HEADING.search(line):
             inside_section = True
             continue
         if not inside_section:
@@ -71,11 +75,20 @@ def parse_ranking(text, corpus_ids, limit, corpus_dir=None):
     return list(ranking)
 
 
-def agent_status(result, max_turns, *, native):
+def agent_status(result, max_turns, *, native, messages=()):
     """Recognize the pinned Pi shutdown error only after a complete IR response."""
     stderr = result.get("launcher_stderr_tail") or ""
     if f"Reached max_turns={max_turns};" in stderr:
         return "turn_limit"
+    # Pi can exit normally after a provider refusal. Only the last assistant
+    # message is decisive, since an earlier failed request may have recovered.
+    last = next((m for m in reversed(messages) if m.get("role") == "assistant"), {})
+    reason = last.get("stopReason")
+    if reason in ("error", "aborted", "content_filter"):
+        error = (last.get("errorMessage") or "").lower()
+        if reason == "content_filter" or "content_filter" in error or "content exists risk" in error:
+            return "api_rejected"
+        return "agent_error"
     if result.get("run_status") != "completed" or result.get("run_error"):
         return "agent_error"
     code = result.get("launcher_returncode")
@@ -83,14 +96,14 @@ def agent_status(result, max_turns, *, native):
         return "completed"
     if (native and code == 1 and "client.stop()" in stderr and "self.proc.terminate()" in stderr
             and stderr.rstrip().endswith("PermissionError: [Errno 1] Operation not permitted")
-            and any(RANKING_HEADING.match(line) for line in (result.get("final_text") or "").splitlines())):
+            and any(RANKING_HEADING.search(line) for line in (result.get("final_text") or "").splitlines())):
         return "completed_cleanup_error"
     return "agent_error"
 
 
 def require_api_key():
     if not os.environ.get("OPENAI_API_KEY", "").strip():
-        raise RuntimeError("Set OPENAI_API_KEY in the run environment before invoking the official DCI model")
+        raise RuntimeError("Set OPENAI_API_KEY to the configured DCI provider's API key")
 
 
 def openai_base_url():
@@ -117,6 +130,24 @@ def docker_image(config, image):
     return info["Id"]
 
 
+def compact_trace(episode):
+    """Only discard temporary snapshots after the official result and transcript are complete."""
+    full = episode / "conversation_full.json"
+    if not (episode / "result.json").is_file() or not full.is_file():
+        return
+    try:
+        transcript = full.read_bytes()
+        if json.loads(transcript).get("status") != "completed":
+            return
+    except (ValueError, OSError):
+        return
+    short = episode / "conversation.json"
+    if short.is_file() and short.read_bytes() == transcript:
+        short.unlink()
+    for name in ("state.json", "latest_model_context.json"):
+        (episode / name).unlink(missing_ok=True)
+
+
 def launch(work, query, corpus_dir, image_id, config, native, api_base_url, native_runner):
     query_id = query["id"]
     query_root = work / digest(query_id)
@@ -135,9 +166,16 @@ def launch(work, query, corpus_dir, image_id, config, native, api_base_url, nati
                str(config["max_ranked_documents"])]
     agent_relative = Path("home/pi-agent")
     if api_base_url:
-        atomic_json(folder / agent_relative / "models.json", {
-            "providers": {"openai": {"baseUrl": api_base_url}},
-        })
+        provider = {"baseUrl": api_base_url}
+        if config["provider"] == "deepseek":
+            # The pinned Pi catalog predates DeepSeek V4. Reference the environment
+            # variable by name so that the API key never enters models.json.
+            provider.update(api="openai-completions", apiKey="OPENAI_API_KEY",
+                            compat={"supportsDeveloperRole": False, "supportsStore": False,
+                                    "maxTokensField": "max_tokens"},
+                            models=[{"id": config["model"], "reasoning": True,
+                                     "contextWindow": 1000000, "maxTokens": 65536}])
+        atomic_json(folder / agent_relative / "models.json", {"providers": {config["provider"]: provider}})
     arguments = [
         "--enable-ir", "--dataset", str(paths / "query.jsonl"),
         "--corpus-dir", str(corpus_dir if native else Path("/corpus")),
@@ -177,7 +215,11 @@ def launch(work, query, corpus_dir, image_id, config, native, api_base_url, nati
     official_path = folder / "official" / query_id / "result.json"
     result = json.loads(official_path.read_text()) if official_path.is_file() else {}
     if status == "completed":
-        status = agent_status(result, config["max_turns"], native=native is not None)
+        transcript = official_path.with_name("conversation_full.json")
+        messages = json.loads(transcript.read_text()).get("messages", []) if transcript.is_file() else []
+        status = agent_status(result, config["max_turns"], native=native is not None, messages=messages)
+    if status in COMPLETED:
+        compact_trace(official_path.parent)
     return {
         "query_id": query_id, "status": status, "returncode": returncode, "attempt": attempt,
         "elapsed_seconds": time.monotonic() - start, "turn_count": result.get("turn_count"),
@@ -188,7 +230,7 @@ def launch(work, query, corpus_dir, image_id, config, native, api_base_url, nati
 
 
 def retrieve(work, queries, corpus_dir, image_id, config, native=None, api_base_url=None, *, native_runner=run_native):
-    store = TraceStore(work, "launch.json", (*COMPLETED, "turn_limit", "timeout"))
+    store = TraceStore(work, "launch.json", (*COMPLETED, "turn_limit", "timeout", "api_rejected"))
 
     def dispatch(todo):
         with ThreadPoolExecutor(max_workers=config["max_concurrency"]) as pool:
