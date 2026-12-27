@@ -8,7 +8,7 @@ import numpy as np
 from zhquest.evaluation.rankings import query_state
 from zhquest.evaluation.reports import write_csv
 from zhquest.io import file_sha
-from ..config import EXTENDED_CONFIG, ROOT, load_config
+from ..config import ROOT, load_config
 from ..registry import get_method
 from ..resources import choose_device, resolve_model, load_m3
 from ..retrieval.m3 import sparse_matrix
@@ -45,7 +45,7 @@ def run_sparse(root, per_template=None):
     import resource
     import sys
 
-    config = load_config(EXTENDED_CONFIG)
+    config = load_config()
     data, batch = prepare("setcomp-lsr", config, root, per_template)
     source, details, device, model = load_backbone(config, batch.inputs, data.summary)
     vocab = len(model.tokenizer)

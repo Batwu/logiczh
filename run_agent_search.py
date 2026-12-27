@@ -2,12 +2,10 @@
 import argparse
 from pathlib import Path
 
-from zhquest.methods.config import AGENT_CONFIGS
+from zhquest.methods.config import DEFAULT_CONFIG
 from zhquest.methods.agents import protocol
 from zhquest.methods.agents.abseeker import run
 from zhquest.methods.agents.abseeker_results import compare
-
-DEFAULT = AGENT_CONFIGS["abseeker"]
 
 
 def positive_int(value):
@@ -20,7 +18,7 @@ def positive_int(value):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["replay", "run", "evaluate", "compare"])
-    parser.add_argument("--config", type=Path, default=DEFAULT)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--agent", choices=protocol.AGENTS, default="abseeker")
     parser.add_argument("--system", choices=["bm25"], default="bm25")
     parser.add_argument("--reading", choices=["full", "summary"], default="full")

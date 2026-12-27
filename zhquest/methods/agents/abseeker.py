@@ -86,7 +86,7 @@ def run(args, parser):
             parser.error("run requires --endpoint, --model-revision, --model-tokenizer and --upstream")
         if args.reading == "summary" and not all([args.summary_model, args.summary_revision, args.summary_endpoint]):
             parser.error("summary run requires --summary-model, --summary-revision and --summary-endpoint")
-    host = AgentRun.load(args.agent, cfg)
+    host = AgentRun.load(args.agent, args.config)
     base, data = host.base, host.data
     dataset = data.summary
     pair_sha = dataset["manifest"]["files"]["contrast_pairs/test.parquet"]["sha256"]

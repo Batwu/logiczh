@@ -277,7 +277,7 @@ def score_run(output, records, data, queries, limit, corpus_dir=None):
 
 
 def run(args, config, api_base_url, *, image_resolver=docker_image, native_runner=run_native):
-    host = AgentRun.load("dci-agent-lite", config)
+    host = AgentRun.load("dci-agent-lite", args.config)
     base, data, corpus = host.base, host.data, host.corpus
     dataset_sha = data.summary["dataset_sha256"]
     corpus_dir = export_corpus(cache_dir("dci") / "corpus", corpus, dataset_sha)

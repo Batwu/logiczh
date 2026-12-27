@@ -1,0 +1,173 @@
+{
+  "experiment_id": "zhquest-3.4-base-v3",
+  "data_dir": "data/releases/C-SCIR",
+  "dataset_sha256": "aa03e7777438915cabdbd60c7e7e438e67b49726333eb97cbe379ac9a62d238e",
+  "output_dir": "results/zhquest-3.4-base-v3",
+  "encoding_version": 2,
+  "systems": [
+    "bm25",
+    "bge-m3-sparse",
+    "bge-small",
+    "bge-base",
+    "bge-large",
+    "bge-m3-dense",
+    "qwen3-0.6b",
+    "qwen3-4b",
+    "qwen3-8b",
+    "m-e5-large-instruct",
+    "gte-qwen2-1.5b",
+    "bge-m3-colbert"
+  ],
+  "document_format": "title\\ntext",
+  "top_k": 1000,
+  "max_length": 512,
+  "query_block_size": 64,
+  "seed": 42,
+  "torch_threads": 6,
+  "bm25": {
+    "k1": 1.2,
+    "b": 0.75,
+    "hmm": true
+  },
+  "models": {
+    "bge-m3-sparse": {
+      "model_id": "BAAI/bge-m3",
+      "lock_key": "bge-m3",
+      "m3_mode": "sparse",
+      "max_length": 8192,
+      "batch_size": 8,
+      "extra_files": [
+        "pytorch_model.bin",
+        "sparse_linear.pt",
+        "colbert_linear.pt"
+      ]
+    },
+    "bge-small": {
+      "model_id": "BAAI/bge-small-zh-v1.5",
+      "pooling": "cls",
+      "dimension": 512,
+      "batch_size": 32,
+      "query_prefix": "为这个句子生成表示以用于检索相关文章："
+    },
+    "bge-base": {
+      "model_id": "BAAI/bge-base-zh-v1.5",
+      "pooling": "cls",
+      "dimension": 768,
+      "batch_size": 16,
+      "extra_files": [
+        "pytorch_model.bin"
+      ],
+      "query_prefix": "为这个句子生成表示以用于检索相关文章："
+    },
+    "bge-large": {
+      "model_id": "BAAI/bge-large-zh-v1.5",
+      "extra_files": [
+        "pytorch_model.bin"
+      ],
+      "pooling": "cls",
+      "dimension": 1024,
+      "batch_size": 32,
+      "query_prefix": "为这个句子生成表示以用于检索相关文章："
+    },
+    "bge-m3-dense": {
+      "model_id": "BAAI/bge-m3",
+      "lock_key": "bge-m3",
+      "m3_mode": "dense",
+      "max_length": 8192,
+      "batch_size": 8,
+      "extra_files": [
+        "pytorch_model.bin",
+        "sparse_linear.pt",
+        "colbert_linear.pt"
+      ]
+    },
+    "qwen3-0.6b": {
+      "model_id": "Qwen/Qwen3-Embedding-0.6B",
+      "pooling": "last_token",
+      "dimension": 1024,
+      "max_length": 8192,
+      "batch_size": 2,
+      "query_prefix": "Instruct: Given a Chinese search query, retrieve film or book entries that satisfy the requirements expressed in the query.\nQuery:"
+    },
+    "qwen3-4b": {
+      "model_id": "Qwen/Qwen3-Embedding-4B",
+      "pooling": "last_token",
+      "dimension": 2560,
+      "max_length": 8192,
+      "batch_size": 1,
+      "query_prefix": "Instruct: Given a Chinese search query, retrieve film or book entries that satisfy the requirements expressed in the query.\nQuery:"
+    },
+    "qwen3-8b": {
+      "model_id": "Qwen/Qwen3-Embedding-8B",
+      "pooling": "last_token",
+      "dimension": 4096,
+      "max_length": 8192,
+      "batch_size": 1,
+      "query_prefix": "Instruct: Given a Chinese search query, retrieve film or book entries that satisfy the requirements expressed in the query.\nQuery:"
+    },
+    "m-e5-large-instruct": {
+      "model_id": "intfloat/multilingual-e5-large-instruct",
+      "pooling": "mean",
+      "dimension": 1024,
+      "batch_size": 8,
+      "query_prefix": "Instruct: Given a Chinese search query, retrieve film or book entries that satisfy the requirements expressed in the query.\nQuery: "
+    },
+    "gte-qwen2-1.5b": {
+      "model_id": "Alibaba-NLP/gte-Qwen2-1.5B-instruct",
+      "pooling": "last_token",
+      "dimension": 1536,
+      "batch_size": 2,
+      "max_length": 8192,
+      "trust_remote_code": true,
+      "extra_files": [
+        "*.py",
+        "vocab.json"
+      ],
+      "query_prefix": "Instruct: Given a Chinese search query, retrieve film or book entries that satisfy the requirements expressed in the query.\nQuery: "
+    },
+    "bge-m3-colbert": {
+      "model_id": "BAAI/bge-m3",
+      "lock_key": "bge-m3",
+      "m3_mode": "colbert",
+      "max_length": 8192,
+      "batch_size": 8,
+      "extra_files": [
+        "pytorch_model.bin",
+        "sparse_linear.pt",
+        "colbert_linear.pt"
+      ],
+      "colbert_query_batch_size": 64,
+      "colbert_query_token_budget": 1536,
+      "colbert_document_batch_size": 32,
+      "colbert_document_token_budget": 65536
+    }
+  },
+  "agents": {
+    "abseeker": {
+      "systems": [
+        "bm25"
+      ],
+      "preview_tokenizer": ".cache/huggingface/hub/models--Qwen--Qwen3-Embedding-0.6B/snapshots/97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3/tokenizer.json",
+      "backend_depth": 100,
+      "visible_depth": 5,
+      "snippet_tokens": 512,
+      "summary_tokens": 512,
+      "timeout": 1800
+    },
+    "dci-agent-lite": {
+      "dci_revision": "271f37e71f053bf0c99c05ce6d2fb53b841d922e",
+      "pi_revision": "a6be5eb4cce278de31ac05792af3dfc0883215dc",
+      "provider": "deepseek",
+      "model": "deepseek-v4-flash",
+      "pi_thinking_level": "high",
+      "runtime_context_level": "level3",
+      "tools": "read,bash",
+      "max_turns": 300,
+      "max_concurrency": 10,
+      "timeout_seconds": 1800,
+      "node_max_old_space_size_mb": 8192,
+      "max_ranked_documents": 50,
+      "corpus_hint": "The corpus is a flat directory of UTF-8 Chinese texts. Each file is named QID.txt, with the title on the first line and the original body below. Search Chinese terms with rg and inspect matching passages. Rank documents by how well they satisfy the whole query. Use file paths such as Q123.txt or /corpus/Q123.txt in Relevant Documents."
+    }
+  }
+}

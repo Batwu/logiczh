@@ -8,7 +8,7 @@ from zhquest.io import atomic_json, digest
 from .cache import (
     M3_SHARD_SIZE, cache_dir, checked_m3_signature, dense_signature, directory_lock, open_vectors,
 )
-from .config import DEFAULT_CONFIG, EXTENDED_CONFIG, ROOT, load_config
+from .config import ROOT, load_config
 from .encoding import encode_texts, model_max_length
 from .instructions import validate_query_prefix
 from .retrieval.core import document_text
@@ -16,11 +16,10 @@ from .resources import choose_device, load_dense, load_m3
 
 
 def find_base(system):
-    for name in (EXTENDED_CONFIG, DEFAULT_CONFIG):
-        source = ROOT / load_config(name)['output_dir']
-        if (source / system / 'metrics.json').is_file():
-            return source
-    raise FileNotFoundError(f'{system}: no completed ZhQuest 3.4 Base result')
+    source = ROOT / load_config()['output_dir']
+    if not (source / system / 'metrics.json').is_file():
+        raise FileNotFoundError(f'{system}: no completed ZhQuest 3.4 Base result')
+    return source
 
 
 def open_base(system, corpus, queries, dataset, path, lock):

@@ -9,7 +9,7 @@ import pyarrow.parquet as pq
 
 from zhquest.data.dataset import load_dataset
 from zhquest.io import atomic_json, digest
-from zhquest.methods.config import DEFAULT_CONFIG, EXTENDED_CONFIG, ROOT, load_config
+from zhquest.methods.config import ROOT, load_config
 from zhquest.evaluation.grouping import evaluate
 from zhquest.evaluation.metrics import METRICS
 from zhquest.evaluation.reports import percentage_score, write_csv
@@ -105,27 +105,27 @@ def verify_metrics(path, recorded, recomputed):
 
 
 def summarize(output=OUTPUT):
-    original, extended = map(load_config, (DEFAULT_CONFIG, EXTENDED_CONFIG))
-    data = load_dataset(original)
+    expected = load_config()
+    data = load_dataset(expected)
     corpus, queries, dataset = data.corpus, data.queries, data.summary
     doc_ids = [row["id"] for row in corpus]
     query_ids = [row["id"] for row in queries]
-    k = original["top_k"]
+    k = expected["top_k"]
     completed = {}
-    sources = ((original, original["output_dir"]), (original, IMPORTED_QWEN),
-               (extended, extended["output_dir"]))
-    for expected, directory in sources:
+    for directory in (IMPORTED_QWEN, expected["output_dir"]):
         source = ROOT / directory
-        systems = [name for name in expected["systems"] if (source / name / "metrics.json").is_file()]
+        systems = [name for name in expected["systems"]
+                   if (directory != IMPORTED_QWEN or name.startswith("qwen3-"))
+                   and (source / name / "metrics.json").is_file()]
         if not systems:
             continue
-        config = verify_source(source, original, dataset)
+        config = verify_source(source, expected, dataset)
         for name in systems:
             path = source / name / "metrics.json"
             result = read_json(path)
             if (result.get("system") != name or name not in config["systems"]
-                    or model_settings(config["models"].get(name)) != model_settings(extended["models"].get(name))
-                    or (name == "bm25" and config["bm25"] != original["bm25"])):
+                    or model_settings(config["models"].get(name)) != model_settings(expected["models"].get(name))
+                    or (name == "bm25" and config["bm25"] != expected["bm25"])):
                 raise ValueError(f"{path}: Base configuration mismatch")
             positive_only = name == "bge-m3-sparse" or (name == "bm25" and result["details"].get("positive_only", False))
             ranks = checked_ranks(path.with_name("ranking.parquet"), query_ids, doc_ids, k,
@@ -137,7 +137,7 @@ def summarize(output=OUTPUT):
             model = details.get("model", {})
             previous = completed.get(name)
             provenance = (previous["validated_sources"] if previous else []) + [{
-                "experiment": expected["experiment_id"],
+                "experiment": config["experiment_id"],
                 "metrics": str(path.relative_to(ROOT)),
                 "model_revision": model.get("revision"),
                 "device": details.get("device"),
@@ -145,19 +145,17 @@ def summarize(output=OUTPUT):
                 "configured_batch_size": config["models"].get(name, {}).get("batch_size"),
                 "document_initial_batch_size": details.get("document_encoding", {}).get("initial_batch_size"),
             }]
-            completed[name] = {"summary": summary, "experiment": expected["experiment_id"],
+            completed[name] = {"summary": summary, "experiment": config["experiment_id"],
                                "model_id": model.get("model_id", name), "revision": model.get("revision", ""),
                                "input_limit": details.get("max_length") or "全文", "validated_sources": provenance}
             print(f"{name}: verified {len(query_ids)} queries × Top-{k} ({source.name})", flush=True)
     if not completed:
         raise ValueError("No completed Base results found")
 
-    pending = [name for name in extended["systems"] if name not in completed]
+    pending = [name for name in expected["systems"] if name not in completed]
+    completed = {name: completed[name] for name in expected["systems"] if name in completed}
     rows = []
-    for name in extended["systems"]:
-        if name not in completed:
-            continue
-        record = completed[name]
+    for name, record in completed.items():
         rows.extend({"system": name, "experiment": record["experiment"], "model_id": record["model_id"],
                      "revision": record["revision"], "input_limit": record["input_limit"], **row,
                      **{key: percentage_score(row[key]) for key in METRICS}}
@@ -175,7 +173,7 @@ def summarize(output=OUTPUT):
             lines.append(f"| {row['system']} | {row['input_limit']} | {row['pair_query_count']} | "
                          + " | ".join(str(row[key]) for key in METRICS) + " |")
     lines += ["", "尚无全量结果：" + ("、".join(pending) if pending else "无"), "",
-              "同一系统若有多个已核验来源，按扩展目录、导入的 CUDA 目录、原始目录的顺序选取。"
+              "同一 Qwen3 模型有多个已核验来源时，优先使用统一实验目录。"
               "分组指标及所用来源见 comparison.csv，全部已核验来源见 audit.json。", ""]
     output.mkdir(parents=True, exist_ok=True)
     write_csv(output / "comparison.csv", rows)

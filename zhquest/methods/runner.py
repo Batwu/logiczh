@@ -2,8 +2,7 @@
 from importlib import import_module
 import logging
 
-from .config import (DEFAULT_CONFIG, EXTENDED_CONFIG, MethodConfig, configure_environment,
-                     load_agent_config, load_config)
+from .config import DEFAULT_CONFIG, MethodConfig, configure_environment, load_agent_config, load_config
 from .registry import BASE, DEFAULT_COMPOSITION_BACKBONE, get_method
 from .resources import device_scope
 
@@ -18,9 +17,7 @@ def arguments(cfg):
             args.extend((name, str(value)))
 
     if cfg.name in BASE or spec.needs_candidates:
-        path = cfg.config
-        if path is None:
-            path = DEFAULT_CONFIG if cfg.name in load_config()["systems"] else EXTENDED_CONFIG
+        path = cfg.config or DEFAULT_CONFIG
         system = (cfg.backbone or "bm25") if spec.needs_candidates else cfg.name
         if system not in load_config(path)["systems"]:
             raise ValueError(f"{system} is absent from {path}")

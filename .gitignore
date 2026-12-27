@@ -22,9 +22,7 @@
 /data/releases/C-SCIR/*/*
 !/data/releases/C-SCIR/*/test.parquet
 !/REPRODUCE.md
-!/experiment_zhquest_v3.json
-!/experiment_zhquest_v3_extended.json
-!/experiment_zhquest_v3_dci.json
+!/experiment.json
 !/models.lock.json
 !/requirements.txt
 !/run_dci.py
@@ -35,7 +33,6 @@
 !/requirements-extended.txt
 
 !/agent_search_native.py
-!/experiment_zhquest_v3_agent_search.json
 !/run_agent_search.py
 !/run_logicol_zhquest_v3.py
 

@@ -4,7 +4,7 @@
 
 ## 默认输入与输出
 
-训练从 `experiment_zhquest_v3.json` 读取同规模 Qwen3-Embedding 的查询前缀与 8192 token 上限。模型和分词器共用 `models.lock.json` 中的版本。可用 `--revision` 覆盖 Hub 版本，或用 `--model` 指定本地目录。自定义模型不会套用其他模型的版本号。更换分词器或模型结构后，现有评测入口仍会检查与锁定基座的兼容性。
+训练从 `experiment.json` 读取同规模 Qwen3-Embedding 的查询前缀与 8192 token 上限。模型和分词器共用 `models.lock.json` 中的版本。可用 `--revision` 覆盖 Hub 版本，或用 `--model` 指定本地目录。自定义模型不会套用其他模型的版本号。更换分词器或模型结构后，现有评测入口仍会检查与锁定基座的兼容性。
 
 默认使用 C-SCIR 影视图书检索指令 B，`Query:` 后直接接查询。训练语料仍为动植物领域的维基百科文本。可传 `--instruction "其他指令"` 或 `--instruction ""` 关闭前缀。文档保留标题、换行与正文的首尾空白。两侧均添加分词器定义的特殊 token，使用左填充、最后有效 token 池化和 FP32 L2 归一化。
 

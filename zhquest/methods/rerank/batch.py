@@ -12,7 +12,7 @@ from zhquest.evaluation.reports import write_csv
 from zhquest.io import digest, file_sha, freeze_json
 from ..base import MethodInput
 from ..cache import cache_dir
-from ..config import DEFAULT_CONFIG, ROOT, load_config
+from ..config import ROOT
 from ..registry import RERANKERS
 from ..resources import choose_device, empty_device_cache
 from .core import run_pool
@@ -27,7 +27,7 @@ class CandidatePool:
 
 
 def prepare_pools(args, config, data):
-    directories = args.base_dir or [ROOT / config["output_dir"], ROOT / load_config(DEFAULT_CONFIG)["output_dir"]]
+    directories = args.base_dir or [ROOT / config["output_dir"]]
     dataset = data.summary
     corpus = {row["id"] for row in data.corpus}
     queries = select_queries(data.queries, data.metadata, args.per_template, config["seed"])

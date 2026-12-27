@@ -22,7 +22,7 @@ ROOT = HERE.parent
 def qwen_defaults(size):
     # Read the same two files as evaluation, including in the standalone bundle.
     key = "qwen3-" + size.lower()
-    spec = json.loads((ROOT/"experiment_zhquest_v3.json").read_text())["models"][key]
+    spec = json.loads((ROOT/"experiment.json").read_text())["models"][key]
     lock = json.loads((ROOT/"models.lock.json").read_text())[key]
     if lock["model_id"] != spec["model_id"] or not re.fullmatch(r"[0-9a-f]{40}", lock["revision"]):
         raise ValueError(f"Invalid model lock for {key}")

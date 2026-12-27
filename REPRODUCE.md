@@ -32,7 +32,7 @@ Run from the repository root with Python and PyArrow. No model weights, inferenc
 python -m zhquest.evaluation results --output reports/cscir-all
 
 # Recompute a single ranking or restrict multiple runs to common templates.
-python -m zhquest.evaluation results/zhquest-3.4-base-bge512-qwen8192-v2/bm25/ranking.parquet --output reports/bm25
+python -m zhquest.evaluation results/zhquest-3.4-base-v3/bm25/ranking.parquet --output reports/bm25
 python -m zhquest.evaluation "$BASE_RUN" results/zhquest-3.4-recursive-lao-v3/full --templates Q7 Q10 Q11 --output reports/recursive-lao
 ```
 
@@ -54,16 +54,16 @@ Each new run and each offline `run-*/per_pair.csv` contains one row per route an
 
 [The retrieval package](zhquest/methods/retrieval/) implements all 12 Base systems and local LogiCoL inference. Use the [C-SCIR query templates](ARCHITECTURE.md#查询指令与输入模板) for both queries and atomic texts. Base, LogiCoL, general reranking and the Base audit use fresh `v2` output directories. When switching from older instructions, regenerate the affected rankings and keep prior results separate. Offline evaluation alone cannot change a model's inputs.
 
-## Original Base retrieval
+## Base retrieval
 
-Install `requirements.txt` in a Python virtual environment. The original configuration includes BM25, BGE-small, BGE-large and three Qwen3-Embedding sizes.
+[experiment.json](experiment.json) contains the shared dataset settings, all 12 Base systems and the two agent sections. Install `requirements.txt` for BM25 or `requirements-extended.txt` for the full run. Without `--systems`, the Base command runs all 12 systems. Use a fresh `output_dir` when changing the Base configuration. Agent settings are excluded from the Base run snapshot.
 
 ```bash
-python run_experiment.py --config experiment_zhquest_v3.json --systems bm25 --device cpu
-python run_experiment.py --config experiment_zhquest_v3.json --device cuda
+python run_experiment.py --config experiment.json --systems bm25 --device cpu
+python run_experiment.py --config experiment.json --device cuda
 ```
 
-Runs write metrics and Top-1,000 rankings to `results/zhquest-3.4-base-bge512-qwen8192-v2/`. Install the PyTorch build for your CUDA environment before running dense models on CUDA. On Apple Silicon, choose `--device mps` for dense encoders that fit in memory.
+Runs write metrics and Top-1,000 rankings to `results/zhquest-3.4-base-v3/`. Install the PyTorch build for your CUDA environment before running dense models on CUDA. On Apple Silicon, choose `--device mps` for dense encoders that fit in memory.
 
 ## Agent retrieval
 
@@ -90,7 +90,7 @@ For either agent, use `python -m zhquest.evaluation RUN_DIR --output NEW_REPORT_
 ## ABSeeker
 
 Install `requirements.txt`. Place the Qwen3-Embedding-0.6B tokenizer JSON at
-the path in [the agent config](experiment_zhquest_v3_agent_search.json) or
+the path in [`agents.abseeker`](experiment.json) or
 supply `--preview-tokenizer`. Check out the upstream loop and template once.
 
 ```bash
@@ -192,7 +192,7 @@ python run_dci.py --backend docker --per-template 2
 python run_dci.py --backend docker
 ```
 
-[The DCI configuration](experiment_zhquest_v3_dci.json) uses the official BRIGHT IR entry point with `deepseek-v4-flash`, high reasoning, level3, `read,bash`, and 300 turns. The host runs up to 10 queries concurrently by default (`max_concurrency`). Each query gets its own Seatbelt sandbox or Docker container for all turns, with a 30-minute limit. The official runner handles one query per process. The corpus hint describes the Chinese UTF-8 files and asks the model to satisfy the whole query. Completed runs and runs ending at a budget limit are reused when the same command is rerun. Launcher and agent errors are retried in a new attempt directory.
+The [`agents.dci-agent-lite` section](experiment.json) uses the official BRIGHT IR entry point with `deepseek-v4-flash`, high reasoning, level3, `read,bash`, and 300 turns. The host runs up to 10 queries concurrently by default (`max_concurrency`). Each query gets its own Seatbelt sandbox or Docker container for all turns, with a 30-minute limit. The official runner handles one query per process. The corpus hint describes the Chinese UTF-8 files and asks the model to satisfy the whole query. Completed runs and runs ending at a budget limit are reused when the same command is rerun. Launcher and agent errors are retried in a new attempt directory.
 
 On macOS, Matplotlib builds its font cache once in `.cache/dci/matplotlib/` before dispatch. Each sandbox receives a private copy. The adapter treats a terminal provider content refusal as `api_rejected` even if the official process exits successfully. Refusals are scored as failures and retained when resuming the same run. A successful empty ranking keeps the normal empty-list score. The parser also accepts a ranking heading joined to the preceding sentence.
 
@@ -200,13 +200,15 @@ The adapter skips raw `events.jsonl` serialization in the RPC subprocess. Inspec
 
 The pinned upstream script stays unchanged on disk. The [adapter](zhquest/methods/agents/dci/prompt.py) verifies its checksum, sets both IR prompt limits to the configured depth and uses flat QID filenames in the three ranking examples. The evaluator takes at most 50 distinct valid paths by default and maps them to QIDs. The parser accepts the official `{corpus}/Q123.txt` placeholder and braced corpus paths as well as plain filenames. Use a fresh directory when changing the prompt or depth. A completed native response with the known Pi child termination permission error retains its ranking and is counted separately as `completed_cleanup_error`. Timeouts, turn limits and failed runs retain their failure status. Gold labels stay with the host evaluator. Native outputs use `results/zhquest-3.4-dci-macos-v1/` and container outputs use `results/zhquest-3.4-dci-v1/`. The 24-query run uses the suffix `-smoke-2-per-template`.
 
-## Extended Chinese Base
+## Selecting Base systems and tuning ColBERT
 
-`experiment_zhquest_v3_extended.json` extends the existing ZhQuest 3.4 configuration with six systems and uses its own result directory. Model revisions are recorded in `models.lock.json`. Install the optional dependencies in the experiment environment.
+Select any subset of `systems` from [experiment.json](experiment.json). Model revisions are recorded in `models.lock.json`.
+
+Under `models.bge-m3-colbert`, `colbert_query_batch_size` (64) and `colbert_document_batch_size` (32) cap the number of items in each scoring block. The corresponding `colbert_query_token_budget` (1536) and `colbert_document_token_budget` (65536) apply to the item count times the longest vector sequence in the block. A single longer item is scored alone without additional truncation. All devices use these settings. Encoding uses its own `batch_size` and `max_length`.
 
 ```bash
 python -m pip install -r requirements-extended.txt
-python run_experiment.py --config experiment_zhquest_v3_extended.json --device cuda \
+python run_experiment.py --config experiment.json --device cuda \
   --systems bge-m3-sparse bge-m3-dense bge-m3-colbert bge-base m-e5-large-instruct gte-qwen2-1.5b
 ```
 
@@ -216,12 +218,12 @@ Add `--benchmark 8` for a short document-encoding check, or `--download-only` to
 
 ```bash
 # Score the first 128 documents, then pause at the committed checkpoint.
-python run_experiment.py --config experiment_zhquest_v3_extended.json --device mps \
+python run_experiment.py --config experiment.json --device mps \
   --systems bge-m3-sparse bge-m3-dense bge-m3-colbert \
   --m3-smoke-per-template 1 --m3-max-new-shards 1
 
 # Same sampled queries over the full corpus, resumed from that checkpoint.
-python run_experiment.py --config experiment_zhquest_v3_extended.json --device mps \
+python run_experiment.py --config experiment.json --device mps \
   --systems bge-m3-sparse bge-m3-dense bge-m3-colbert --m3-smoke-per-template 1
 ```
 
@@ -230,14 +232,14 @@ The smoke run uses the same 12 canonical queries for all three modes. It scores 
 Start the full 3,212-query run manually after the smoke run exits. The full run reuses the model's document representations when the cache signature matches. If interrupted, rerun the same command to resume. The summary refresh runs after a successful exit.
 
 ```bash
-.venv/bin/python run_experiment.py --config experiment_zhquest_v3_extended.json \
+.venv/bin/python run_experiment.py --config experiment.json \
   --systems bge-m3-sparse bge-m3-dense bge-m3-colbert --device mps --offline && \
   .venv/bin/python summarize_zhquest_v3_base.py
 ```
 
 ## Unified Base results
 
-Run `python summarize_zhquest_v3_base.py` after Base jobs finish. It reads completed runs from the original and extended ZhQuest 3.4 Base directories and the imported `results/zhquest-3.4-qwen-cuda-4b-b2-8b-b1-v2/` run, when present. It writes `results/zhquest-3.4-base-unified-v2/{RESULTS.md,comparison.csv,audit.json}`. It checks the release fingerprint and manifest, complete canonical query coverage, Top-1,000 rankings, and the recorded metrics and all groups against the nine recomputed metrics. Older summaries without PairAcc are checked on their original eight metrics. The audit records the source and execution settings, including batch size. Pending and benchmark-only systems are listed separately. For duplicate systems, source priority is extended, imported CUDA, then original.
+Run `python summarize_zhquest_v3_base.py` after Base jobs finish. It reads completed runs from the configured Base output directory and reads Qwen3 results from the imported `results/zhquest-3.4-qwen-cuda-4b-b2-8b-b1-v2/` run, when present. It writes `results/zhquest-3.4-base-unified-v2/{RESULTS.md,comparison.csv,audit.json}`. It checks the release fingerprint and manifest, complete canonical query coverage, Top-1,000 rankings, and the recorded metrics and all groups against the nine recomputed metrics. Older summaries without PairAcc are checked on their original eight metrics. The audit records the source and execution settings, including batch size. Pending and benchmark-only systems are listed separately. For duplicate Qwen3 systems, the configured Base directory takes priority.
 
 Report scores in comparison tables and experiment analyses on a 100-point scale with two decimal places. Multiply the original metric by 100 and round half up. Omit the percent sign. Compute differences and comparisons from the original precision. The Base comparison Markdown and CSV use this display scale. The audit and per-run metrics retain the original precision for recomputation.
 
@@ -360,7 +362,7 @@ retrieval metrics. Scores are fractions in [0, 1].
 
 The [reranking package](zhquest/methods/rerank/) runs all four methods through the same [pool preparation](zhquest/methods/rerank/batch.py) and [per-query scoring and recovery](zhquest/methods/rerank/core.py) code. The Python example above accepts any of `bge-reranker-v2-m3`, `qwen3-reranker-4b`, `nsir` or `orlog`. With multiple Base systems in one CLI invocation, each method loads its weights once and processes the pools separately.
 
-Install `requirements-extended.txt` to use the logical rerankers. The CLI defaults to the two general rerankers and Top-50. The comparisons below explicitly use BM25 Top-50. Use any completed Base system listed in the configured `systems`. The runner looks for rankings in the extended and original Base output directories. For exported runs on another machine, supply one or more `--base-dir` directories containing `dataset.json` and the per-system result folders.
+Install `requirements-extended.txt` to use the logical rerankers. The CLI defaults to the two general rerankers and Top-50. The comparisons below explicitly use BM25 Top-50. Use any completed Base system listed in the configured `systems`. The runner looks for rankings in the Base `output_dir` specified in `experiment.json`. For exported runs on another machine, supply one or more `--base-dir` directories containing `dataset.json` and the per-system result folders.
 
 ```bash
 # Freeze the same 24-query Top-50 pool for all methods, without loading weights.

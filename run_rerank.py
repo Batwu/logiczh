@@ -4,7 +4,7 @@ import argparse
 import logging
 from pathlib import Path
 
-from zhquest.methods.config import EXTENDED_CONFIG, device_name, load_config
+from zhquest.methods.config import DEFAULT_CONFIG, device_name, load_config
 from zhquest.methods.registry import RERANKERS as METHODS, RERANK_DEPTH
 from zhquest.methods.rerank.batch import run
 from zhquest.methods.resources import LENGTHS
@@ -12,7 +12,7 @@ from zhquest.methods.resources import LENGTHS
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default=EXTENDED_CONFIG)
+    parser.add_argument("--config", default=DEFAULT_CONFIG)
     parser.add_argument("--base-systems", nargs="+", required=True, help="Any systems in the Base configuration")
     parser.add_argument("--base-dir", action="append", type=Path, help="Repeat to search multiple Base result directories")
     parser.add_argument("--methods", nargs="+", choices=("base", *METHODS), default=list(LENGTHS))

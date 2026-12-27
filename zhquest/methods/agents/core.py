@@ -9,7 +9,7 @@ from zhquest.data.sampling import freeze_sample, select_pairs, select_queries
 from zhquest.evaluation.evaluator import finish_run
 from zhquest.io import atomic_json, digest
 from ..base import MethodInput, write_results
-from ..config import load_config
+from ..config import DEFAULT_CONFIG, load_config
 from ..registry import get_method
 
 
@@ -21,8 +21,8 @@ class AgentRun:
     queries: list[dict]
 
     @classmethod
-    def load(cls, method, config):
-        base = load_config(config["dataset_config"])
+    def load(cls, method, path=DEFAULT_CONFIG):
+        base = load_config(path)
         data = load_dataset(base)
         inputs = MethodInput.from_dataset(data, method)
         return cls(base, data, inputs.queries)

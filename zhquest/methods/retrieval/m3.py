@@ -46,27 +46,27 @@ def colbert_scores(query_batch, document_batch):
     return maxima.masked_fill(~q_mask[:, :, None], 0).sum(dim=1) / q_lengths[:, None]
 
 
-def colbert_shard(query_blocks, vectors, device, output, block_size=32):
-    import torch
-
-    # Group similar lengths on the NPU so one long document doesn't pad the
-    # whole shard to 8191 tokens. Scatter scores back to original corpus IDs.
-    order = list(range(len(vectors)))
-    if device == "npu":
-        order.sort(key=lambda i: len(vectors[i]))
+def _colbert_blocks(vectors, max_items, token_budget):
+    """Limit padded token vectors per scoring block. Keep a single long item intact."""
+    order = sorted(range(len(vectors)), key=lambda i: len(vectors[i]))
     start = 0
     while start < len(order):
-        end = min(start + block_size, len(order))
-        if device == "npu":
-            while end > start + 1 and (end - start) * len(vectors[order[end - 1]]) > 65536:
-                end -= 1
-        indices = order[start:end]
+        end = min(start + max_items, len(order))
+        while end > start + 1 and (end - start) * len(vectors[order[end - 1]]) > token_budget:
+            end -= 1
+        yield order[start:end]
+        start = end
+
+
+def colbert_shard(query_blocks, vectors, device, output, block_size, token_budget):
+    import torch
+
+    for indices in _colbert_blocks(vectors, block_size, token_budget):
         block = padded_vectors([vectors[i] for i in indices], device)
         scores = torch.empty((output.shape[0], len(indices)), dtype=torch.float32, device=device)
         for ids, query_batch in query_blocks:
             scores[ids] = colbert_scores(query_batch, block)
         output[:, indices] = scores.cpu().numpy()
-        start = end
 
 
 def open_score_checkpoint(folder, signature, modes, shape, shard_size):
@@ -162,6 +162,7 @@ class M3Retriever:
         details = {"model": lock, "max_length": length, "device": device, "batch_size": batch_size,
                    "search": "exact full-corpus scoring", "dtype": dtype, "FlagEmbedding": version("FlagEmbedding")}
         self.model, self.modes, self.options = model, modes, options
+        self.colbert = config["models"][modes["colbert"]] if "colbert" in modes else None
         self.details = details
         self.checkpoint, self.cache_root = checkpoint, document_cache
         self.stop_after_shards, self.check_reference = stop_after_shards, check_reference
@@ -220,15 +221,9 @@ class M3Retriever:
         query_blocks = []
         if "colbert" in modes:
             raw = representations["colbert_vecs"]
-            order = np.argsort([len(row) for row in raw], kind="stable")
-            start = 0
-            while start < len(raw):
-                end = min(start + 64, len(raw))
-                while end > start + 1 and (end - start) * len(raw[order[end - 1]]) > 1536:
-                    end -= 1
-                ids = order[start:end]
+            for ids in _colbert_blocks(raw, self.colbert["colbert_query_batch_size"],
+                                       self.colbert["colbert_query_token_budget"]):
                 query_blocks.append((torch.as_tensor(ids, device=device), padded_vectors([raw[i] for i in ids], device)))
-                start = end
         state["query_encoding_seconds"] += time.perf_counter() - started
         return EncodedQueries(representations, q_dense, q_sparse, query_blocks)
 
@@ -262,7 +257,9 @@ class M3Retriever:
                 if encoded.blocks:
                     mode_started = time.perf_counter()
                     colbert_shard(encoded.blocks, docs["colbert_vecs"], self.details["device"],
-                                  matrices["colbert"][:, start:end])
+                                  matrices["colbert"][:, start:end],
+                                  self.colbert["colbert_document_batch_size"],
+                                  self.colbert["colbert_document_token_budget"])
                     state["scoring_by_mode"]["colbert"] += time.perf_counter() - mode_started
                 state["scoring_seconds"] += time.perf_counter() - started
                 if self.check_reference and (start == 0 or end == len(documents)):

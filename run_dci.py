@@ -8,12 +8,12 @@ import sys
 
 from zhquest.methods.agents.dci.macos import check_macos, run_native
 from zhquest.methods.agents.dci.runner import docker_image, openai_base_url, run
-from zhquest.methods.config import AGENT_CONFIGS, load_agent_config
+from zhquest.methods.config import DEFAULT_CONFIG, load_agent_config
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=AGENT_CONFIGS["dci-agent-lite"])
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--backend", choices=("macos", "docker"),
                         default="macos" if sys.platform == "darwin" else "docker")
     parser.add_argument("--image", default="zhquest-dci:fixed")

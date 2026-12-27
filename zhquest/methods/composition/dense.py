@@ -9,7 +9,7 @@ from zhquest.evaluation.diagnostics import evaluate_removals
 from zhquest.evaluation.rankings import query_state
 from zhquest.evaluation.reports import write_csv
 from zhquest.io import atomic_json
-from ..config import DEFAULT_CONFIG, EXTENDED_CONFIG, ROOT, load_config
+from ..config import ROOT, load_config
 from ..registry import get_method
 from ..resources import resolve_model
 from ..vectors import atom_vectors, find_base, open_base
@@ -68,8 +68,7 @@ def run_dense(method, root, systems, per_template=None):
     systems = list(dict.fromkeys(systems))
     if not systems or not set(systems) <= set(get_method(method).backbones):
         raise ValueError(f"Invalid {method} backbones: {systems}")
-    config = load_config(DEFAULT_CONFIG)
-    models = load_config(EXTENDED_CONFIG)["models"]
+    config = load_config()
     data, batch = prepare(method, config, root, per_template)
     if method == "itlr":
         plans = itlr.make_plans(batch.selected, batch.inputs.annotations)
@@ -79,7 +78,7 @@ def run_dense(method, root, systems, per_template=None):
     else:
         plans = batch.trees
     for system in systems:
-        spec = models[system]
+        spec = config["models"][system]
         if not (spec.get("pooling") or spec.get("m3_mode") == "dense"):
             raise ValueError(f"{system}: {method} requires a dense Base encoder and document vectors")
         folder = batch.output / system

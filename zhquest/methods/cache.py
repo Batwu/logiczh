@@ -83,6 +83,7 @@ def m3_signature(documents_hash, details, modes, *, code=None):
 def m3_signatures(documents_hash, details, modes):
     """Current implementation first, followed by verified format-compatible predecessors."""
     for code in (None,
+                 "a8d54f7d4ba4899046347c66b961e419dac526d2dc0267c3a170ddeac6dd623d",  # 883e164
                  "204fbea3c92bee6555f2b00a482c0b1b8cb479e64b4a1ace5c4e8bbf664c23f7",  # 05db5c0
                  "0194b3e4855a897d57496e1b31d340b542049493d6279e08a55d7ceafa0d1661",  # fddcf94
                  "b0b7ffa0c8ff053f69984392e609efdeb0c1030f9e0a2f3bdd7e338a2ab9a2eb",  # 3ceed11

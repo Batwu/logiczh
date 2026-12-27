@@ -1,4 +1,4 @@
-"""Shared settings for the existing JSON files and single-method runs."""
+"""Shared experiment settings and single-method overrides."""
 from dataclasses import dataclass
 import json
 import os
@@ -9,10 +9,7 @@ from .instructions import validate_query_prefix
 from .registry import BASE, M3, get_method
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_CONFIG = "experiment_zhquest_v3.json"
-EXTENDED_CONFIG = "experiment_zhquest_v3_extended.json"
-AGENT_CONFIGS = {"abseeker": ROOT / "experiment_zhquest_v3_agent_search.json",
-                 "dci-agent-lite": ROOT / "experiment_zhquest_v3_dci.json"}
+DEFAULT_CONFIG = "experiment.json"
 
 
 def configure_environment():
@@ -40,16 +37,10 @@ def validate_systems(systems, allowed):
         raise ValueError(f"Empty, duplicate or unsupported systems: {systems}")
 
 
-def load_config(path=DEFAULT_CONFIG, _parents=()):
-    path = (ROOT / path).resolve()
-    if path in _parents:
-        raise ValueError(f"Cyclic config inheritance: {path}")
-    config = json.loads(path.read_text())
-    parent = config.pop("extends", None)
-    if parent is not None:
-        base = load_config(parent, (*_parents, path))
-        config = {**base, **config, "systems": base["systems"] + config.get("systems", []),
-                  "models": {**base["models"], **config.get("models", {})}}
+def load_config(path=DEFAULT_CONFIG):
+    config = json.loads((ROOT / path).read_text())
+    # Agent settings are independent of Base run manifests and vector caches.
+    config.pop("agents", None)
     validate_systems(config["systems"], BASE)
     for key in ("top_k", "torch_threads", "query_block_size", "max_length"):
         positive(config[key], key)
@@ -66,6 +57,10 @@ def load_config(path=DEFAULT_CONFIG, _parents=()):
         if name in M3:
             if spec.get("m3_mode") != name.removeprefix("bge-m3-"):
                 raise ValueError(f"Incorrect m3_mode for {name}")
+            if name == "bge-m3-colbert":
+                for key in ("colbert_query_batch_size", "colbert_query_token_budget",
+                            "colbert_document_batch_size", "colbert_document_token_budget"):
+                    positive(spec.get(key), key)
         else:
             positive(spec.get("dimension"), "dimension")
             if spec.get("m3_mode") or spec.get("pooling") not in ("cls", "mean", "last_token"):
@@ -75,7 +70,7 @@ def load_config(path=DEFAULT_CONFIG, _parents=()):
 
 def load_agent_config(name, path=None):
     spec = get_method(name)
-    cfg = json.loads(Path(path or AGENT_CONFIGS[name]).read_text())
+    cfg = json.loads((ROOT / (path or DEFAULT_CONFIG)).read_text())["agents"][name]
     if name == "dci-agent-lite":
         if positive(cfg["max_ranked_documents"], "max_ranked_documents") > spec.default_k:
             raise ValueError("max_ranked_documents must be between 1 and 50")

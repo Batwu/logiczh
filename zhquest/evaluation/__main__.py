@@ -1,11 +1,10 @@
 """Recompute all applicable C-SCIR metrics from one or more saved runs."""
 import argparse
-import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from zhquest.data.dataset import load_dataset
-from zhquest.data.validation import ROOT
+from zhquest.methods.config import load_config
 from .evaluator import score_saved
 from .reports import write_comparison, write_csv
 
@@ -74,7 +73,7 @@ def main():
     args = parser.parse_args()
     try:
         folders = discover(args.inputs)
-        data = load_dataset(json.loads((ROOT / "experiment_zhquest_v3.json").read_text()))
+        data = load_dataset(load_config())
         recompute(folders, data, args.output, args.templates)
     except (ValueError, OSError, KeyError) as exc:
         parser.error(str(exc))
