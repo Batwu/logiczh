@@ -1,7 +1,4 @@
 """ITLR on the original C-SCIR AST with raw full-corpus cosines (ACL 2025 §2)."""
-import json
-
-from zhquest.data.annotations import atoms
 from ..retrieval.core import rank_rows
 
 
@@ -20,25 +17,6 @@ def score(tree, similarities):
     raise ValueError(f"Unsupported ITLR operator: {op}")
 
 
-def formula(tree):
-    """Readable diagnostic only. Scoring consumes the original AST directly."""
-    op = tree["op"]
-    if op == "ATOM":
-        return json.dumps(tree["text"], ensure_ascii=False)
-    if op == "NOT":
-        return f"NOT ({formula(tree['arg'])})"
-    return f"({formula(tree['left'])} {op} {formula(tree['right'])})"
-
-
-def make_plans(queries, annotations):
-    plans = []
-    for query in queries:
-        ast = annotations[query["id"]]
-        plans.append({"query_id": query["id"], "query_text": query["text"],
-                      "atoms": dict(atoms(ast)), "ast": ast, "formula": formula(ast)})
-    return plans
-
-
-def score_queries(plans, similarities, document_count, k):
-    rows = (score(item["ast"], similarities) for item in plans)
-    return rank_rows(rows, len(plans), document_count, k)
+def score_queries(trees, similarities, document_count, k):
+    rows = (score(tree, similarities) for tree in trees.values())
+    return rank_rows(rows, len(trees), document_count, k)

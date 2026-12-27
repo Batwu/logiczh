@@ -102,7 +102,7 @@ def document_index(folder, count, vocab):
             or not np.isfinite(documents.data).all() or (documents.data < 0).any()):
         raise ValueError(f"Invalid CSC document matrix at {path}")
     LOG.info("%s CSC index for %d existing document vectors", "Reused" if reused else "Built", count)
-    return documents, reused
+    return documents
 
 
 def score_queries(selected_ids, trees, atoms, documents, k):

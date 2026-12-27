@@ -80,8 +80,3 @@ def depth(node):
     if node["op"] == "NOT":
         return 1 + depth(node["arg"])
     return 1 + max(depth(node["left"]), depth(node["right"]))
-
-
-def terms(tree):
-    """Leaf texts in a binary set-expression tree after NOT normalization."""
-    return [tree['text']] if tree['op'] == 'ATOM' else terms(tree['left']) + terms(tree['right'])

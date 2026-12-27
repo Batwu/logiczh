@@ -8,7 +8,6 @@ import numpy as np
 from zhquest.evaluation.diagnostics import evaluate_removals
 from zhquest.evaluation.rankings import query_state
 from zhquest.evaluation.reports import write_csv
-from zhquest.io import atomic_json
 from ..config import load_config
 from ..registry import get_method
 from ..resources import resolve_model
@@ -28,7 +27,8 @@ def atom_scores(texts, vectors, documents):
     return dict(zip(texts, matrix, strict=True))
 
 
-def run_system(batch, data, system, config, plans):
+def run_system(batch, data, system, config):
+    batch.output.mkdir(parents=True, exist_ok=True)
     spec = config["models"][system]
     path, lock = resolve_model(system, spec, offline=True)
     details, folder = base_cache(system, config, batch.inputs.corpus, lock)
@@ -39,24 +39,22 @@ def run_system(batch, data, system, config, plans):
     logging.info("%s: %d Base documents from %s, %d atom texts (%s)",
                  system, len(documents), folder, len(batch.texts), origin)
     similarities = atom_scores(batch.texts, vectors, documents)
-    metrics = {"system": system, "source_base": config["output_dir"], "atom_source": origin,
-               "document_encoding_signature": details["document_cache_signature"],
-               "reused_document_vectors": len(documents)}
+    metrics = {"system": system, "source_base": config["output_dir"], "base_device": details["device"],
+               "document_cache_signature": details["document_cache_signature"], "document_count": len(documents)}
     states = None
     if batch.method == "itlr":
-        ranks, scores = itlr.score_queries(plans, similarities, len(documents), k)
-        metrics.update(method="ITLR annotated decomposition", base_details=details,
-                       document_count=len(documents))
+        ranks, scores = itlr.score_queries(batch.trees, similarities, len(documents), k)
+        metrics.update(method="ITLR annotated decomposition")
     else:
         ranks, scores, diagnostics = booldecomposed.score_queries(
-            plans, similarities, batch.selected, batch.doc_ids, k)
+            batch.trees, similarities, batch.selected, batch.doc_ids, k)
         evaluate_removals(diagnostics, data.labels.positive)
         write_csv(batch.output / "candidate_diagnostics.csv", diagnostics)
         states = [query_state(row["query_id"], row["returned_count"], eligible_candidates=row["eligible_candidates"],
                               result_reason="empty_set" if not row["returned_count"] else "ranked",
                               removed_by_difference=row["removed_by_difference"],
                               gold_removed_by_difference=row["gold_removed_by_difference"]) for row in diagnostics]
-        metrics.update(method="BoolDecomposed annotated decomposition", base_device=details["device"],
+        metrics.update(method="BoolDecomposed annotated decomposition",
                        atom_depth=min(2 * k, len(documents)), underfilled_queries=sum(len(r) < k for r in ranks),
                        empty_queries=sum(len(r) == 0 for r in ranks),
                        difference_policy="hard difference then subtract the unmasked dense score of the excluded expression")
@@ -71,18 +69,6 @@ def run_dense(method, root, systems, per_template=None):
         raise ValueError(f"Invalid {method} backbones: {systems}")
     config = load_config()
     data, batch = prepare(method, config, root, per_template)
-    if method == "itlr":
-        plans = itlr.make_plans(batch.selected, batch.inputs.annotations)
-        atomic_json(batch.output / "plans.json", {
-            "input": "queries.ast_json", "atom_text": "text", "document_count": len(batch.inputs.corpus),
-            "query_count": len(plans), "dataset_sha256": data.summary["dataset_sha256"], "plans": plans})
-    else:
-        plans = batch.trees
     for system in systems:
-        spec = config["models"][system]
-        if not (spec.get("pooling") or spec.get("m3_mode") == "dense"):
-            raise ValueError(f"{system}: {method} requires a dense Base encoder and document vectors")
-        folder = batch.output / system
-        folder.mkdir(parents=True, exist_ok=True)
-        run_system(replace(batch, output=folder), data, system, config, plans)
+        run_system(replace(batch, output=batch.output / system), data, system, config)
     return batch.output

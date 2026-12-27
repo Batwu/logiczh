@@ -28,9 +28,6 @@ def encode_atoms(model, details, texts, vocab):
 
 
 def run_sparse(root, per_template=None):
-    import resource
-    import sys
-
     config = load_config()
     data, batch = prepare("setcomp-lsr", config, root, per_template)
     path, lock = resolve_model(SYSTEM, config["models"][SYSTEM], offline=True)
@@ -40,7 +37,7 @@ def run_sparse(root, per_template=None):
     vocab = len(model.tokenizer)
     k = config["top_k"]
     started = perf_counter()
-    docs, reused = recursive_lao.document_index(folder, len(batch.inputs.corpus), vocab)
+    docs = recursive_lao.document_index(folder, len(batch.inputs.corpus), vocab)
     index_seconds = perf_counter() - started
     encoding_started = perf_counter()
     atoms = encode_atoms(model, details, batch.texts, vocab)
@@ -52,15 +49,13 @@ def run_sparse(root, per_template=None):
     write_csv(batch.output / "timings.csv", timings)
     states = [query_state(row["query_id"], len(rank), elapsed_seconds=row["compile_seconds"] + row["retrieval_seconds"])
               for row, rank in zip(timings, ranks, strict=True)]
-    peak_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     audit = dict(method="recursive-lao", device=device, model=details["model"],
                  query_inputs_sha256=file_sha(batch.output / "query_inputs.json"),
-                 reused_csc_index=reused, index_seconds=index_seconds,
-                 document_cache_signature=details["document_cache_signature"], reused_document_vectors=docs.shape[0],
+                 index_seconds=index_seconds, document_count=docs.shape[0],
+                 document_cache_signature=details["document_cache_signature"],
                  document_feature="sqrt_product_for_degree_ge_2",
                  cpt_query_weight="sqrt_product", mixed_degree_alignment="diagonal",
                  cpt_terms_per_operand=recursive_lao.CPT_CODE_TERMS,
-                 query_encoding_seconds=encoding_seconds,
-                 peak_rss_bytes=peak_rss if sys.platform == "darwin" else peak_rss * 1024)
+                 query_encoding_seconds=encoding_seconds)
     publish(batch, data, "recursive-lao", k, ranks, scores, audit, states=states)
     return batch.output
