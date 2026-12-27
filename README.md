@@ -33,7 +33,7 @@ python -m zhquest.evaluation results --output reports/cscir
 
 LogiCoL 使用同规模 Qwen3-Embedding 的配置、分词器和检索流程，权重来自训练导出的 `epoch-N`。各模型的[查询指令与输入模板](ARCHITECTURE.md#查询指令与输入模板)按 C-SCIR 实验统一。运行示例见[独立评测说明](REPRODUCE.md#logicol)。
 
-[智能体检索](ARCHITECTURE.md#智能体检索)保留各自的工具、执行预算与模型配置。ABSeeker 回放使用固定回复，正式推理需要模型服务。重排默认使用 Top-50，指定 `--base-systems bm25` 可共用一份候选池。DCI 最多返回 50 篇。
+[智能体检索](ARCHITECTURE.md#智能体检索)保留各自的工具、执行预算与模型配置。ABSeeker 回放使用固定回复，正式推理需要模型服务。重排默认使用 Top-50，指定 `--base-systems bm25` 可共用一份候选池。DCI 最多返回 50 篇，推理和隔离验证统一使用 [Docker Linux 容器](REPRODUCE.md#dci-agent-lite)。
 
 ## 离线复算
 

@@ -168,18 +168,27 @@ Q7、Q10、Q11 将一阶侧的每个 `(i,)` 映射到 `(i,i)`，保留完整权�
 | 复现约定 | DCI-Agent-Lite | ABSeeker |
 | --- | --- | --- |
 | 模型和协议 | `deepseek-v4-flash`（通过 Pi 的 Chat Completions 接口调用，实际版本依 [DeepSeek 官方路由](https://api-docs.deepseek.com/updates/) 而定），high 推理，level3 上下文，`read,bash`。保留 [IR 提示适配](zhquest/methods/agents/dci/prompt.py)及官方脚本摘要校验 | `PolarSeeker/ABSeeker-4B-RL`，保留[上游循环](agent_search_native.py)、对话模板、流式请求、上下文限制和结构化提交恢复 |
-| 工具输入 | 只读 `QID.txt` 语料和单题临时目录。保留 [macOS Seatbelt](zhquest/methods/agents/dci/macos.py) 与 Docker 只读挂载 | BM25 每个子查询检索 100 篇，展示前 5 篇。预览和摘要上限各 512 token，允许全文或摘要阅读 |
-| 并发和默认预算 | 宿主默认最多同时运行 10 条查询，空闲线程接取下一题。每题独立沙箱或容器，题内各轮共用该环境。每题最多 300 轮、1800 秒（30 分钟），先到者为准 | 默认单进程，BM25 可用 `spawn` 多进程，每题 1800 秒。生成和工具次数沿用上游默认值或显式参数 |
-| 恢复条件 | 复用 `completed`、`completed_cleanup_error`、`turn_limit`、`timeout`、`api_rejected`。重试 `launcher_error` 和 `agent_error` | 已保存的轨迹可直接复用。`evaluate` 读取原轨迹生成排名，不发起推理。`replay` 使用固定回复并单独标识 |
+| 工具输入 | Docker 断网工具容器，只读 `QID.txt` 语料和单题临时目录。两种工具均在同一容器执行 | BM25 每个子查询检索 100 篇，展示前 5 篇。预览和摘要上限各 512 token，允许全文或摘要阅读 |
+| 并发和默认预算 | 宿主默认最多同时运行 10 条查询，空闲线程接取下一题。每题独立的控制容器和工具容器，各轮共用该环境。每题最多 300 轮、1800 秒（30 分钟），先到者为准 | 默认单进程，BM25 可用 `spawn` 多进程，每题 1800 秒。生成和工具次数沿用上游默认值或显式参数 |
+| 恢复条件 | 复用 `completed`、`turn_limit`、`timeout`、`api_rejected`。重试 `launcher_error` 和 `agent_error` | 已保存的轨迹可直接复用。`evaluate` 读取原轨迹生成排名，不发起推理。`replay` 使用固定回复并单独标识 |
 | 输出路径 | `default` 从相关文档段解析合法文件路径，按首次出现去重，默认最多 50 篇 | 一次探索生成 `rrf_visible`、`rrf_backend`、`agent_ranking` 三路 Top-50。RRF 按去重子查询累加 `1/(60+rank)`，同分先按 QID 后缀再按完整 ID。最终提交只接受已见文档 |
 
-macOS 宿主在启动 DCI 前用同一 Python 环境预生成 Matplotlib 字体缓存。每题将缓存文件复制到沙箱私有的 `MPLCONFIGDIR`，避免并行扫描系统字体。DCI 以最后一条助手消息识别 API 拒绝（`api_rejected`）和其他请求错误（`agent_error`），均按执行失败计零分。正常空榜仍按统一协议评分。解析器兼容紧跟在前句句末的排名标题，保持文档路径和去重规则。
+#### DCI 的 Docker 权限边界
+
+[官方论文 §3.1、§4.1、附录 B.1 和 C.2](https://arxiv.org/pdf/2605.05242) 描述了直接访问原始语料、轻量脚本和并行搜索。C-SCIR 采用[官方 BRIGHT 入口](https://github.com/DCI-Agent/DCI-Agent-Lite/blob/271f37e71f053bf0c99c05ce6d2fb53b841d922e/scripts/bright/run_bio.sh)，固定 `read,bash`。Docker 隔离、中文语料说明、DeepSeek 模型和 Top-50 是本项目的适配。
+
+1. 宿主只把 `QID.txt` 导入本轮共享的 Docker 语料卷，保留评测标注和最终评分。每题分配两个容器和一个私有通信卷，运行结束或超时后回收。每次尝试均从空白临时目录开始。
+2. 控制容器运行官方 DCI/Pi，负责指定模型的流式请求与对话记录。只有它获得 API 密钥和当前题目目录。构建时在控制镜像内替换两个工具的执行入口，保留工具描述、参数和消息处理。工具参数经[独立 Unix 套接字](zhquest/methods/agents/dci/bridge.mjs)传递，连接失败时不回退到本地执行。
+3. 工具容器以非 root 用户运行锁定版 Pi 工具。只读 `/corpus` 为当前目录，`/tmp`、`/work` 和指向 `/tmp` 的 `/var/tmp` 可写。允许 Bash 管道、重定向、并行子进程、Python 脚本和题内临时索引、集合运算及自主评分。[镜像构建适配](zhquest/methods/agents/dci/install_bridge.mjs)保留 Pi 的输出截断策略，确保分块输出超过阈值时保留完整日志路径，等待文件写完再返回，避免并发读取空文件。两种工具均可跨轮读取该文件。
+4. 工具容器断网，根文件系统只读，移除 Linux capabilities 并禁止提权。不挂载宿主目录、Docker Socket、查询表、AST、qrels、对照题对、其他题目的状态、预建检索索引、模型或实验排名。禁止调用外部服务、子智能体和额外检索系统。实验协议约束算法使用，保留轨迹供审计，不限制 Bash 命令关键词。
+
+[运行管理](zhquest/methods/agents/dci/sandbox.py)通过 `tool_limits` 统一限制每题工具资源，默认 2 CPU、2048 MiB 内存、256 个进程，两个临时挂载各 512 MiB。正式启动前通过两组独立容器离线检查语料访问、权限、长输出和跨题隔离。冻结两份镜像 ID，使用独立的 Docker v2 结果目录，避免复用旧环境的轨迹。[构建与运行说明](REPRODUCE.md#dci-agent-lite)。
+
+工具容器异常提前退出计为 `launcher_error`。DCI 以最后一条助手消息识别 API 拒绝（`api_rejected`）和其他请求错误（`agent_error`），均按执行失败计零分。正常空榜仍按统一协议评分。解析器兼容紧跟在前句句末的排名标题，保持文档路径和去重规则。
 
 DCI 保留官方 RPC 事件处理，跳过 `events.jsonl` 的序列化和追加。流式片段最多每秒刷新一次快照，消息结束、工具开始与结束、最终提交仍立即写入。每题用 `conversation_full.json` 复盘工具参数、输出、顺序、耗时和用量。官方生成 `result.json` 且完整对话已结束后，删除相同的 `conversation.json` 以及 `state.json`、`latest_model_context.json`。失败和超时保留可用快照，宿主保留 `launch.json`、排名及评测结果。
 
 两路 RRF 按探索状态判断失败，最终排名按提交状态判断。合法空提交不会触发补交。三路共享同一份模型调用、工具调用和耗时记录，统计成本时只计一次。DCI 的启动失败、轮次耗尽和超时保留原始原因。
-
-[DCI 适配目录](zhquest/methods/agents/dci/)集中保存启动逻辑、提示模板、macOS 隔离配置和 Dockerfile。macOS 沙箱允许向子进程发送信号，供官方 Pi RPC 客户端退出时使用。若外层启动正常、官方状态已完成且无运行错误、存在排名段，但 Pi 在 `client.stop()` 终止子进程时因权限被拒绝并返回 1，则保留原始输出并标记 `completed_cleanup_error`。该状态按完成计分，在 `queries.parquet` 的 `execution_status` 和 `metrics.json` 的 `status_counts` 中单列。轮次耗尽优先按失败处理。
 
 运行及历史轨迹复算见[复现指南](REPRODUCE.md#agent-retrieval)。
 
@@ -236,7 +245,7 @@ with create_method("bm25", device="cpu", offline=True) as method:
 | `checkpoint` | LogiCoL 读取本地锁定基座配置与分词器，校验训练导出及权重加载报告 |
 | `backbone` | BoolDecomposed 和 ITLR 共用九个可选密集基座，命令行和 Python 接口均默认使用 Qwen3-Embedding-4B（`qwen3-4b`）。Set-Comp LSR 固定使用 BGE-M3 Sparse。组合方法沿用 Base 设备、精度和输入设置 |
 | `backbone`、`base_dir`、`top_k`、`parser_device` | 重排默认 BM25 Top-50，候选来源限 12 个 Base 系统。仅 OrLog 可单独配置解析模型设备。保留原顺序的 `base` 对照单独输出 |
-| `mode`、`output` | 智能体须显式选模式。ABSeeker 指定目录并选 `replay`、`run` 或 `evaluate`，正式推理需服务和分词器。DCI 选 `prepare`、`verify` 或 `run`，保留原生隔离和 1–50 篇限制。离线模式禁止调用在线智能体 |
+| `mode`、`output` | 智能体须显式选模式。ABSeeker 指定目录并选 `replay`、`run` 或 `evaluate`，正式推理需服务和分词器。DCI 选 `prepare`、`verify` 或 `run`，使用 Docker 隔离，返回上限可设为 1–50 篇。离线模式禁止调用在线智能体 |
 
 实验脚本支持多系统联合编码、多候选池、断点和完整服务参数。重排的 `base`、ABSeeker 的三路排名和辅助解析模型均不另占方法编号。
 

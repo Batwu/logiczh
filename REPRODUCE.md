@@ -132,7 +132,7 @@ python run_agent_search.py evaluate --output results/zhquest-3.4-abseeker-live
 
 ## DCI-Agent-Lite
 
-The host adapter requires Python, NumPy and PyArrow from `requirements.txt`. DCI inference uses DeepSeek via the OpenAI-compatible Chat Completions API. On macOS the runner defaults to the native Seatbelt backend.
+The host adapter requires Python, NumPy and PyArrow from `requirements.txt`. DCI inference uses DeepSeek via the OpenAI-compatible Chat Completions API. Use Docker Engine with Linux containers and Buildx on Linux, macOS or Windows via WSL2. Only the host-side preparation step works without Docker.
 
 Pin the upstream sources.
 
@@ -148,67 +148,45 @@ git clone https://github.com/jdf-prog/pi-mono.git "$pi_dir"
 git -C "$pi_dir" checkout --detach "$pi_rev"
 ```
 
-### Native macOS
+### Build the DCI images
 
-Install `uv`, Node.js 20 or later with npm, and ripgrep. Keep `uv`, `node` and `rg` on PATH when running the adapter.
-
-```bash
-brew install uv node ripgrep
-UV_PROJECT_ENVIRONMENT="$PWD/.cache/dci/native-python" \
-  uv sync --project "$dci_dir" --locked --no-dev --no-editable --python "$(command -v python)"
-(
-  cd "$pi_dir"
-  HUSKY=0 npm ci
-  npm run build --workspace packages/tui
-  (cd packages/ai && ../../node_modules/.bin/tsgo -p tsconfig.build.json)
-  npm run build --workspace packages/agent
-  npm run build --workspace packages/coding-agent
-)
-
-# Keep the same base URL for offline preparation and inference in a given directory.
-export OPENAI_BASE_URL='https://api.deepseek.com'
-# Select the shared 24 queries and verify real file access under Seatbelt.
-python run_dci.py --backend macos --per-template 2 --verify-sandbox
-
-# Set OPENAI_API_KEY in the environment before running model inference.
-python run_dci.py --backend macos --per-template 2
-python run_dci.py --backend macos
-```
-
-The Pi build uses the model catalog from the pinned revision. Each official DCI/Pi process tree can read the exported corpus, upstream runtime and system dependencies. It can write to its individual run directory. Offline verification checks child process termination, corpus reads, rejection of corpus writes, and rejection of reads of the qrels, annotated queries and contrast pairs, including a symlink to qrels. The 30-minute timeout stops the native process group.
-
-Set `OPENAI_API_KEY` to your DeepSeek key in the process environment. The pinned Pi catalog predates DeepSeek V4, so each sandbox receives a `models.json` with the streaming Chat Completions provider, the model ID and the key variable name. The experiment manifest records the API base URL and requested model ID. Check the [DeepSeek change log](https://api-docs.deepseek.com/updates/) for the version served by the `deepseek-v4-flash` alias. Use a new output directory when changing models or endpoints.
-
-### Container backend
-
-Docker with BuildKit can run the same official IR entry point with a read-only corpus mount. Use the source paths set above.
+Use clean upstream checkouts at the revisions above. Pass only the DCI adapter as the main build context. Both targets share the pinned Pi build and its original model catalog. The tool image keeps Pi’s search and truncation behavior and waits for the full Bash log to finish writing before returning its path. The controller redirects both tools to the offline worker over a per-query Unix socket.
 
 ```bash
-docker buildx build --load -t zhquest-dci:fixed -f zhquest/methods/agents/dci/Dockerfile \
-  --build-context "pi=$pi_dir" --build-arg "DCI_REVISION=$dci_rev" \
-  --build-arg "PI_REVISION=$pi_rev" "$dci_dir"
+for target in controller tools; do
+  if [ "$target" = controller ]; then tag=zhquest-dci; else tag=zhquest-dci-tools; fi
+  docker buildx build --load --target "$target" -t "$tag:fixed" \
+    --build-context "pi=$pi_dir" --build-context "dci=$dci_dir" \
+    --build-arg "DCI_REVISION=$dci_rev" --build-arg "PI_REVISION=$pi_rev" \
+    zhquest/methods/agents/dci || exit 1
+done
 ```
 
-Export `OPENAI_BASE_URL=https://api.deepseek.com` before preparation and set `OPENAI_API_KEY` to your DeepSeek key before inference.
+### Verify and run
+
+Keep the same API base URL for preparation, verification and inference. Set `OPENAI_API_KEY` in the host environment only for inference. The controller uses the original streaming Chat Completions provider settings and references the key by environment variable name. Check the [DeepSeek change log](https://api-docs.deepseek.com/updates/) for the current model alias. The manifest records the requested model, API base URL, tool budgets and both image IDs. Use a fresh output directory after changing these settings.
 
 ```bash
-# Export the corpus and the shared 24-query selection. Runs offline.
-python run_dci.py --backend docker --per-template 2 --prepare-only
+export OPENAI_BASE_URL=https://api.deepseek.com
+python run_dci.py --per-template 2 --prepare-only
+python run_dci.py --per-template 2 --verify-sandbox
 
-# Run two queries per template.
-python run_dci.py --backend docker --per-template 2
-
-# Run all 3,212 canonical queries.
-python run_dci.py --backend docker
+# With OPENAI_API_KEY set, run the shared 24-query sample or the full test split.
+python run_dci.py --per-template 2
+python run_dci.py
 ```
 
-The [`agents.dci-agent-lite` section](experiment.json) uses the official BRIGHT IR entry point with `deepseek-v4-flash`, high reasoning, level3, `read,bash`, and 300 turns. The host runs up to 10 queries concurrently by default (`max_concurrency`). Each query gets its own Seatbelt sandbox or Docker container for all turns, with a 30-minute limit. The official runner handles one query per process. The corpus hint describes the Chinese UTF-8 files and asks the model to satisfy the whole query. Completed runs and runs ending at a budget limit are reused when the same command is rerun. Launcher and agent errors are retried in a new attempt directory.
+Verification runs before every live batch and can also run independently without a key. It uses two fresh pairs of containers, both offline, to check the actual Pi tools, read-only corpus, writable scratch, parallel shell commands, Python, long output recovery, lack of access to the controller and isolation between queries. The model is never queried during these checks.
 
-On macOS, Matplotlib builds its font cache once in `.cache/dci/matplotlib/` before dispatch. Each sandbox receives a private copy. The adapter treats a terminal provider content refusal as `api_rejected` even if the official process exits successfully. Refusals are scored as failures and retained when resuming the same run. A successful empty ranking keeps the normal empty-list score. The parser also accepts a ranking heading joined to the preceding sentence.
+The host imports only the exported QID text files into one read-only corpus volume per batch. Each question gets a new controller for model requests and traces, plus a non-root tool container with networking disabled. Only the private socket volume is shared between the two. The controller mounts it read-only. The worker has a read-only root, no host directories, no API key, no evaluation data and no precomputed index. Shell commands and Python scripts may process the whole corpus, build temporary candidate lists and score results within the question budget. Cross-query state, external search, subagents and additional retrieval systems are excluded. Temporary files persist across rounds in `/work` and `/tmp` (`/var/tmp` points to `/tmp`). The host removes the containers and private volume after each attempt, including timeouts.
+
+The [`agents.dci-agent-lite` section](experiment.json) uses the official BRIGHT IR entry point with `deepseek-v4-flash`, high reasoning, level3, `read,bash`, and 300 turns. The host runs up to 10 queries concurrently by default (`max_concurrency`). The two containers share a single 30-minute wall-clock budget across all turns. The worker defaults to 2 CPUs, 2048 MiB of RAM, 256 PIDs and 512 MiB per scratch mount, configurable in `tool_limits`. The official runner handles one query per process. The corpus hint describes the Chinese UTF-8 files and asks the model to satisfy the whole query. Completed runs and runs ending at a budget limit are reused when the same command is rerun. Premature worker termination counts as a launcher error. Launcher and agent errors are retried in a new attempt directory.
+
+The adapter treats a terminal provider content refusal as `api_rejected` even if the official process exits successfully. Refusals are scored as failures and retained when resuming the same run. A successful empty ranking keeps the normal empty-list score. The parser also accepts a ranking heading joined to the preceding sentence.
 
 The adapter skips raw `events.jsonl` serialization in the RPC subprocess. Inspect `runs/<query hash>/<attempt>/official/<query ID>/conversation_full.json` for the live transcript, tool arguments, results, timings and token usage. Partial updates refresh snapshots at most once a second. Message and tool boundaries flush immediately. After a successful official result, the host removes the temporary state and latest context and drops `conversation.json` only if identical to the full transcript. Failed attempts keep available snapshots. The official `result.json`, host `launch.json`, rankings and evaluation outputs remain available.
 
-The pinned upstream script stays unchanged on disk. The [adapter](zhquest/methods/agents/dci/prompt.py) verifies its checksum, sets both IR prompt limits to the configured depth and uses flat QID filenames in the three ranking examples. The evaluator takes at most 50 distinct valid paths by default and maps them to QIDs. The parser accepts the official `{corpus}/Q123.txt` placeholder and braced corpus paths as well as plain filenames. Use a fresh directory when changing the prompt or depth. A completed native response with the known Pi child termination permission error retains its ranking and is counted separately as `completed_cleanup_error`. Timeouts, turn limits and failed runs retain their failure status. Gold labels stay with the host evaluator. Native outputs use `results/zhquest-3.4-dci-macos-v1/` and container outputs use `results/zhquest-3.4-dci-v1/`. The 24-query run uses the suffix `-smoke-2-per-template`.
+The pinned upstream script stays unchanged on disk. The [adapter](zhquest/methods/agents/dci/prompt.py) verifies its checksum, sets both IR prompt limits to the configured depth and uses flat QID filenames in the three ranking examples. The evaluator takes at most 50 distinct valid paths by default and maps them to QIDs. The parser accepts the official `{corpus}/Q123.txt` placeholder and braced corpus paths as well as plain filenames. Use a fresh directory when changing the prompt or depth. Timeouts, turn limits and failed runs retain their failure status. Gold labels stay with the host evaluator. New runs use `results/zhquest-3.4-dci-docker-v2/` to keep older results separate. The 24-query run uses the suffix `-smoke-2-per-template`.
 
 ## Selecting Base systems and tuning ColBERT
 

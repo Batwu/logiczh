@@ -5,14 +5,13 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import tempfile
 import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from .macos import MacOSRuntime, OFFICIAL_RUNNER, run_native, verify_sandbox
+from .sandbox import corpus_volume, docker_images, execute, verify_sandbox
 from zhquest.io import atomic_json, digest, freeze_json
 from ...base import QueryResult
 from ...cache import cache_dir, directory_lock
@@ -30,7 +29,7 @@ RANKING_END = re.compile(r"^\s*(?:#+\s*)?(?:\*\*)?(?:Explanation|Exact Answer|Co
 RANKED_PATH = re.compile(r"^\s*\d+[.)]\s+(.*?)\s*$")
 QID = re.compile(r"Q[1-9][0-9]*")
 CORPUS_FILE = re.compile(r"(?:\./)?(?:/?corpus/|\{/?corpus\}/)?(" + QID.pattern + r")\.txt")
-COMPLETED = ("completed", "completed_cleanup_error")
+OFFICIAL_RUNNER = "scripts/bcplus_eval/run_bcplus_eval.py"
 
 
 def export_corpus(cache, corpus, dataset_sha):
@@ -75,8 +74,8 @@ def parse_ranking(text, corpus_ids, limit, corpus_dir=None):
     return list(ranking)
 
 
-def agent_status(result, max_turns, *, native, messages=()):
-    """Recognize the pinned Pi shutdown error only after a complete IR response."""
+def agent_status(result, max_turns, *, messages=()):
+    """Distinguish provider errors and exhausted budgets from a valid empty ranking."""
     stderr = result.get("launcher_stderr_tail") or ""
     if f"Reached max_turns={max_turns};" in stderr:
         return "turn_limit"
@@ -94,10 +93,6 @@ def agent_status(result, max_turns, *, native, messages=()):
     code = result.get("launcher_returncode")
     if code in (None, 0):
         return "completed"
-    if (native and code == 1 and "client.stop()" in stderr and "self.proc.terminate()" in stderr
-            and stderr.rstrip().endswith("PermissionError: [Errno 1] Operation not permitted")
-            and any(RANKING_HEADING.search(line) for line in (result.get("final_text") or "").splitlines())):
-        return "completed_cleanup_error"
     return "agent_error"
 
 
@@ -118,18 +113,6 @@ def openai_base_url():
     return url
 
 
-def docker_image(config, image):
-    if not shutil.which("docker"):
-        raise RuntimeError("Docker is required for the corpus-only read-only mount")
-    completed = subprocess.run(["docker", "image", "inspect", image], check=True, capture_output=True, text=True)
-    info, = json.loads(completed.stdout)
-    labels = info["Config"]["Labels"] or {}
-    for source in ("dci", "pi"):
-        if labels.get(f"org.zhquest.{source}.revision") != config[f"{source}_revision"]:
-            raise ValueError(f"{image} has an unexpected {source} revision; rebuild from the pinned checkouts")
-    return info["Id"]
-
-
 def compact_trace(episode):
     """Only discard temporary snapshots after the official result and transcript are complete."""
     full = episode / "conversation_full.json"
@@ -148,7 +131,7 @@ def compact_trace(episode):
         (episode / name).unlink(missing_ok=True)
 
 
-def launch(work, query, corpus_dir, image_id, config, native, api_base_url, native_runner):
+def launch(work, query, corpus, images, config, api_base_url):
     query_id = query["id"]
     query_root = work / digest(query_id)
     query_root.mkdir(parents=True, exist_ok=True)
@@ -159,11 +142,8 @@ def launch(work, query, corpus_dir, image_id, config, native, api_base_url, nati
         json.dumps({"query_id": query_id, "query": query["text"]}, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
-    name = f"zhquest-dci-{attempt}"
-    paths = folder if native else Path("/run/query")
-    shutil.copyfile(Path(__file__).with_name("prompt.py"), folder / "dci_ir.py")
-    adapter = ["-I", str(paths / "dci_ir.py"), str((native.dci / OFFICIAL_RUNNER) if native else OFFICIAL_RUNNER),
-               str(config["max_ranked_documents"])]
+    paths = Path("/run/query")
+    adapter = ["uv", "run", "python", "-I", "prompt.py", OFFICIAL_RUNNER, str(config["max_ranked_documents"])]
     agent_relative = Path("home/pi-agent")
     if api_base_url:
         provider = {"baseUrl": api_base_url}
@@ -178,64 +158,43 @@ def launch(work, query, corpus_dir, image_id, config, native, api_base_url, nati
         atomic_json(folder / agent_relative / "models.json", {"providers": {config["provider"]: provider}})
     arguments = [
         "--enable-ir", "--dataset", str(paths / "query.jsonl"),
-        "--corpus-dir", str(corpus_dir if native else Path("/corpus")),
+        "--corpus-dir", "/corpus",
         "--output-root", str(paths / "official"),
-        "--agent-dir", str(paths / agent_relative) if native or api_base_url else "/tmp/pi-agent",
+        "--agent-dir", str(paths / agent_relative) if api_base_url else "/tmp/pi-agent",
         "--max-concurrency", "1",
     ]
     for key in ("provider", "model", "tools", "max_turns", "runtime_context_level",
                 "pi_thinking_level", "node_max_old_space_size_mb", "corpus_hint"):
         arguments.extend(["--" + key.replace("_", "-"), str(config[key])])
-    if native:
-        arguments.extend(["--package-dir", str(native.pi / "packages" / "coding-agent")])
-        command = native.command(folder, corpus_dir, [native.python, *adapter, *arguments])
-    else:
-        command = [
-            "docker", "run", "--rm", "--init", "--pull", "never", "--name", name,
-            "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-            "--user", f"{os.getuid()}:{os.getgid()}", "--env", "OPENAI_API_KEY",
-            "--mount", f"type=bind,source={corpus_dir},target=/corpus,readonly",
-            "--mount", f"type=bind,source={folder},target=/run/query",
-            image_id, "uv", "run", "python", *adapter, *arguments,
-        ]
     start = time.monotonic()
-    returncode = None
-    with (folder / "stdout.log").open("wb") as stdout, (folder / "stderr.log").open("wb") as stderr:
-        try:
-            options = {"stdout": stdout, "stderr": stderr, "timeout": config["timeout_seconds"]}
-            if native:
-                returncode = native_runner(command, cwd=native.dci, env=native.environment(folder), **options)
-            else:
-                returncode = subprocess.run(command, check=False, **options).returncode
-            status = "completed" if returncode == 0 else "launcher_error"
-        except subprocess.TimeoutExpired:
-            if not native:
-                subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False, timeout=30)
-            status = "timeout"
+    try:
+        returncode = execute(images, corpus, folder, [*adapter, *arguments], config)
+        status = "completed" if returncode == 0 else "launcher_error"
+    except subprocess.TimeoutExpired:
+        returncode, status = None, "timeout"
     official_path = folder / "official" / query_id / "result.json"
     result = json.loads(official_path.read_text()) if official_path.is_file() else {}
     if status == "completed":
         transcript = official_path.with_name("conversation_full.json")
         messages = json.loads(transcript.read_text()).get("messages", []) if transcript.is_file() else []
-        status = agent_status(result, config["max_turns"], native=native is not None, messages=messages)
-    if status in COMPLETED:
+        status = agent_status(result, config["max_turns"], messages=messages)
+    if status == "completed":
         compact_trace(official_path.parent)
     return {
         "query_id": query_id, "status": status, "returncode": returncode, "attempt": attempt,
         "elapsed_seconds": time.monotonic() - start, "turn_count": result.get("turn_count"),
         "tool_metrics": result.get("tool_metrics", {}), "agent_usage": result.get("agent_usage", {}),
         "launcher_returncode": result.get("launcher_returncode"),
-        "final_text": result.get("final_text", "") if status in COMPLETED else "",
+        "final_text": result.get("final_text", "") if status == "completed" else "",
     }
 
 
-def retrieve(work, queries, corpus_dir, image_id, config, native=None, api_base_url=None, *, native_runner=run_native):
-    store = TraceStore(work, "launch.json", (*COMPLETED, "turn_limit", "timeout", "api_rejected"))
+def retrieve(work, queries, corpus, images, config, api_base_url=None):
+    store = TraceStore(work, "launch.json", ("completed", "turn_limit", "timeout", "api_rejected"))
 
     def dispatch(todo):
         with ThreadPoolExecutor(max_workers=config["max_concurrency"]) as pool:
-            futures = {pool.submit(launch, work, q, corpus_dir, image_id, config, native,
-                                   api_base_url, native_runner): q["id"] for q in todo}
+            futures = {pool.submit(launch, work, q, corpus, images, config, api_base_url): q["id"] for q in todo}
             # Save successful siblings even if one launch raises before producing a record.
             error = None
             for future in as_completed(futures):
@@ -259,7 +218,7 @@ def query_results(records, corpus_ids, limit, corpus_dir):
         ranking = parse_ranking(record["final_text"], corpus_ids, limit, corpus_dir)
         usage = record.get("agent_usage") or {}
         yield QueryResult(
-            qid, ranking, status="completed" if record["status"] in COMPLETED else "failed",
+            qid, ranking, status="completed" if record["status"] == "completed" else "failed",
             elapsed_seconds=record["elapsed_seconds"],
             diagnostics={"execution_status": record["status"], "turns": record["turn_count"],
                          "tool_calls": (record.get("tool_metrics") or {}).get("call_count"),
@@ -276,18 +235,19 @@ def score_run(output, records, data, queries, limit, corpus_dir=None):
     })
 
 
-def run(args, config, api_base_url, *, image_resolver=docker_image, native_runner=run_native):
+def run(args, config, api_base_url):
+    if config["tools"] != "read,bash":
+        raise ValueError("DCI exposes only read,bash in the offline tool container")
     host = AgentRun.load("dci-agent-lite", args.config)
     base, data, corpus = host.base, host.data, host.corpus
     dataset_sha = data.summary["dataset_sha256"]
     corpus_dir = export_corpus(cache_dir("dci") / "corpus", corpus, dataset_sha)
     suffix = f"-smoke-{args.per_template}-per-template" if args.per_template is not None else ""
-    implementation = "-macos" if args.backend == "macos" else ""
-    output = (args.output_dir or ROOT / "results" / f"zhquest-3.4-dci{implementation}-v1{suffix}").resolve()
+    output = (args.output_dir or ROOT / "results" / f"zhquest-3.4-dci-docker-v2{suffix}").resolve()
     with directory_lock(output, blocking=False):
         queries, _ = host.select(output, per_template=args.per_template)
         manifest = {
-            "backend": args.backend,
+            "backend": "docker",
             "settings": config, "dataset_sha256": dataset_sha, "sample_seed": base["seed"],
             "query_ids": [query["id"] for query in queries],
         }
@@ -297,37 +257,18 @@ def run(args, config, api_base_url, *, image_resolver=docker_image, native_runne
         print(f"Prepared {len(corpus)} files and {len(queries)} selected queries in {output}", flush=True)
         if args.prepare_only:
             return output
-        protected = [ROOT / base["data_dir"] / name / "test.parquet"
-                     for name in ("qrels", "queries", "contrast_pairs")]
-        if args.verify_sandbox:
-            try:
-                verification_runtime = MacOSRuntime.load(config)
-            except RuntimeError as exc:
-                print(f"Checking the filesystem policy before native setup: {exc}", flush=True)
-                verification_runtime = None
+        if not args.verify_sandbox:
+            require_api_key()
+        images = docker_images(config, args.image, args.tools_image)
+        freeze_json(output / "image.json", images)
+        with corpus_volume(corpus_dir, images["tools"], corpus) as volume:
             with tempfile.TemporaryDirectory(dir=output) as verification:
-                for index, query in enumerate(queries):
-                    scratch = Path(verification) / digest(query["id"])
-                    scratch.mkdir()
-                    doc = corpus_dir / f"{corpus[index % len(corpus)]['id']}.txt"
-                    verify_sandbox(scratch, corpus_dir, doc, protected, verification_runtime)
-            print(f"Verified macOS sandbox for {len(queries)} queries", flush=True)
-            return output
-        require_api_key()
-        native, image_id = None, None
-        if args.backend == "macos":
-            native = MacOSRuntime.load(config)
-            with tempfile.TemporaryDirectory(dir=output) as verification:
-                doc = corpus_dir / f"{corpus[0]['id']}.txt"
-                verify_sandbox(Path(verification), corpus_dir, doc, protected, native)
-            freeze_json(output / "native.json", native.manifest())
-        else:
-            image_id = image_resolver(config, args.image)
-            freeze_json(output / "image.json", {"id": image_id})
-        records = retrieve(output / "runs", queries, corpus_dir, image_id, config, native, api_base_url,
-                           native_runner=native_runner)
-        score_run(output, records, data, queries,
-                  config["max_ranked_documents"], corpus_dir if native else None)
+                verify_sandbox(images, volume, Path(verification), config, f"{corpus[0]['id']}.txt")
+            if args.verify_sandbox:
+                print("Verified Docker tool isolation without inference", flush=True)
+                return output
+            records = retrieve(output / "runs", queries, volume, images, config, api_base_url)
+        score_run(output, records, data, queries, config["max_ranked_documents"])
         counts = Counter(row["status"] for row in records)
         print(f"DCI query statuses: {dict(counts)}", flush=True)
         if counts["agent_error"] or counts["launcher_error"]:
