@@ -50,10 +50,10 @@ def prepare_pools(args, config, data):
     return pools
 
 
-def load_scorer(method, device, parser_device, offline, batch_size):
+def load_scorer(method, device, parser_device, offline, batch_size, config):
     if method == "nsir":
         from .nsir import NSIR
-        return NSIR(device, offline)
+        return NSIR(device, offline, config)
     if method == "orlog":
         cache = cache_dir("zhquest-rerank-generation", parser_device.replace(":", "-"))
         from .orlog import OrLog
@@ -86,8 +86,8 @@ def run(args, config):
         try:
             runtime = {}
             if method != "base":
-                scorer = load_scorer(method, device, parser_device, args.offline, args.batch_size)
-                runtime = {"device": device, "batch_size": args.batch_size}
+                scorer = load_scorer(method, device, parser_device, args.offline, args.batch_size, config)
+                runtime = {"device": device, "batch_size": scorer.info["batch_size"] if method == "nsir" else args.batch_size}
             for pool in pools:
                 run_pool(method, scorer, pool.folder / method, pool.inputs, data,
                          {**pool.settings, **runtime})

@@ -115,49 +115,104 @@ TEMPLATES = {"query": (QUERY, "[[QUESTION]]", "Conclusion:"),
 SETTINGS = {"endpoint": ENDPOINT, **PARAMETERS, "prompt_sha256": digest([SYSTEM, TEMPLATES])}
 
 
+class FOLFailure(ValueError):
+    """A failed translation invalidates this query, not the entire pool."""
+
+    def __init__(self, status, reason, *, api_status=None, finish_reason=None, api_error_code=None):
+        super().__init__(reason)
+        self.details = {"execution_status": status, "failure_reason": reason, "api_status": api_status,
+                        "finish_reason": finish_reason, "api_error_code": api_error_code}
+
+
 def parse_fol(reply, section):
     """Join formula lines in order, allowing empty definitions and optional glosses."""
+    if not reply.strip():
+        raise FOLFailure("empty_fol", "Empty API reply")
     _, header, body = reply.partition("Predicates:")
     predicates, marker, lines = body.partition(section)
     if not header or not marker:
-        raise ValueError(f"NS-IR expected Predicates: followed by {section}")
+        raise FOLFailure("invalid_fol", f"Expected Predicates: followed by {section}")
     formulas = []
     for line in lines.splitlines():
         formula = line.partition(":::")[0].strip()
         if formula:
             formulas.append(formula)
     if not formulas:
-        raise ValueError(f"NS-IR expected a nonempty formula in {section}")
-    return {"predicates": predicates.strip(), "formulas": formulas, "fol": " ".join(formulas)}
+        raise FOLFailure("empty_fol", f"No formula in {section}")
+    fol = " ".join(formulas)
+    # Check only after joining wrapped expressions. This is not a semantic validator.
+    if fol[-1] in "¬∧∨⊕→↔∀∃" or fol.count("(") != fol.count(")") or fol.count("（") != fol.count("）"):
+        raise FOLFailure("invalid_fol", f"Incomplete expression in {section}")
+    return {"predicates": predicates.strip(), "formulas": formulas, "fol": fol}
 
 
-def translate(text, role, offline, folder=FOL_DIR):
+def request_fol(payload, key):
+    try:
+        response = requests.post(ENDPOINT, headers={"Authorization": f"Bearer {key}"}, json=payload, timeout=(10, 300))
+        response.raise_for_status()
+    except requests.RequestException as exc:
+        response = exc.response
+        code = None
+        if response is not None:
+            try:
+                code = response.json()["error"]["code"]
+            except (ValueError, KeyError, TypeError):
+                pass
+        # Do not write request headers, free-form provider messages or credentials into the trace.
+        raise FOLFailure("api_error", type(exc).__name__,
+                         api_status=response.status_code if response is not None else None,
+                         api_error_code=str(code) if code is not None else None) from exc
+
+    status = response.status_code
+    try:
+        data = response.json()
+        choice = data["choices"][0]
+        finish = choice["finish_reason"]
+        if not isinstance(finish, str):
+            raise TypeError
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise FOLFailure("api_error", "Invalid Chat Completions response", api_status=status) from exc
+    if finish != "stop":
+        category = "truncated_fol" if finish == "length" else "api_error"
+        raise FOLFailure(category, f"Generation ended with {finish}", api_status=status, finish_reason=finish)
+    message = choice.get("message")
+    if (not isinstance(message, dict) or "content" not in message
+            or not isinstance(message["content"], (str, type(None)))):
+        raise FOLFailure("api_error", "Invalid message content", api_status=status, finish_reason=finish)
+    return {"raw": (message["content"] or "").strip(), "model": data.get("model", PARAMETERS["model"]),
+            "api_status": status, "finish_reason": finish}
+
+
+def translate(text, role, offline, folder=FOL_DIR, *, check=None):
     template, placeholder, section = TEMPLATES[role]
     prompt = template.replace(placeholder, text)
     messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]
     payload = {**PARAMETERS, "messages": messages}
     ref = f"{role}/{digest([ENDPOINT, payload])}.json"
     path = folder / ref
-    if path.is_file():
-        return json.loads(path.read_text())["fol"], ref
-    if offline:
-        raise FileNotFoundError(f"NS-IR offline mode requires a saved translation at {path}")
+    cached = path.is_file()
+    if cached:
+        record = json.loads(path.read_text())
+    else:
+        if offline:
+            raise FileNotFoundError(f"NS-IR offline mode requires a saved translation at {path}")
+        key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+        if not key and os.environ.get("OPENAI_BASE_URL", "").rstrip("/") == "https://api.deepseek.com":
+            key = os.environ.get("OPENAI_API_KEY", "").strip()
+        if not key:
+            raise RuntimeError("Set DEEPSEEK_API_KEY to generate missing NS-IR translations")
+        record = request_fol(payload, key)
 
-    key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-    if not key and os.environ.get("OPENAI_BASE_URL", "").rstrip("/") == "https://api.deepseek.com":
-        key = os.environ.get("OPENAI_API_KEY", "").strip()
-    if not key:
-        raise RuntimeError("Set DEEPSEEK_API_KEY to generate missing NS-IR translations")
-    response = requests.post(ENDPOINT, headers={"Authorization": f"Bearer {key}"}, json=payload, timeout=(10, 300))
-    response.raise_for_status()
-    data = response.json()
-    choice = data["choices"][0]
-    if choice["finish_reason"] != "stop":
-        raise RuntimeError(f"NS-IR incomplete {role} translation: {choice['finish_reason']}")
-    reply = (choice["message"]["content"] or "").strip()
-    if not reply:
-        return "", None
-    result = parse_fol(reply, section)
-    atomic_json(path, {"role": role, "text": text, "settings": SETTINGS, "model": data["model"],
-                       "raw": reply, **result})
+    # Legacy successful records have raw text but no HTTP metadata.
+    try:
+        if record.get("finish_reason", "stop") != "stop":
+            raise FOLFailure("truncated_fol", "Incomplete saved translation")
+        result = parse_fol(record["raw"], section)
+        if check is not None:
+            check(result["fol"])
+    except FOLFailure as exc:
+        exc.details.update(api_status=record.get("api_status"), finish_reason=record.get("finish_reason"))
+        raise
+    if not cached:
+        atomic_json(path, {"role": role, "text": text, "settings": SETTINGS, **record, **result})
     return result["fol"], ref

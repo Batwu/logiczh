@@ -1,33 +1,22 @@
 """NS-IR with Chinese FOL generation, alignment and connective constraints."""
 import functools
 
+from ..encoding import model_max_length, pool_embeddings
+from ..resources import load_dense, precision, resolve_model
 from ..retrieval.core import document_text
-from .models import LoadedModel
-from .nsir_fol import SETTINGS, translate
+from .nsir_fol import FOLFailure, SETTINGS, translate
 
 
-NSIR_OPERATOR_TEXT = {"¬": "非", "∧": "且", "∨": "或", "⊕": "异或",
-                      "→": "→", "↔": "↔", "∀": "∀", "∃": "存在"}
+ENCODER = "qwen3-4b"
 
 
-def nsir_encoder_fol(fol):
-    """Render operators in BGE's vocabulary and track their spans for CC."""
-    parts = []
-    operators = {}
-    position = 0
-    for char in fol:
-        spelling = NSIR_OPERATOR_TEXT.get(char)
-        if spelling is None:
-            parts.append(char)
-            position += 1
-            continue
-        parts.append(f" {spelling} ")
-        operators[position + 1] = (position + 1 + len(spelling), -1 if char == "¬" else 1)
-        position += len(spelling) + 2
-    return "".join(parts), operators
+def connective_signs(fol, offsets):
+    """Give each operator to its first overlapping token, including byte-split symbols."""
+    remaining = {i: -1 if char == "¬" else 1 for i, char in enumerate(fol) if char in "¬∧∨⊕→↔∀∃"}
+    return [sum(remaining.pop(i, 0) for i in range(start, end)) for start, end in offsets]
 
 
-def nsir_vectors(text_vectors, fol_vectors, connective_weights):
+def nsir_vectors(text_vectors, fol_vectors, connective_weights, sentence):
     """Adapt author utils.updated_embeddings with masked, offset-aligned connectives."""
     import numpy as np
     import ot
@@ -45,7 +34,7 @@ def nsir_vectors(text_vectors, fol_vectors, connective_weights):
     cost = (similarity.max() - similarity) / span
     plan = ot.emd(np.full(m, 1 / m), np.full(n, 1 / n), cost.cpu().numpy().astype(np.float64))
     transport = torch.as_tensor(plan, dtype=torch.float32, device=text.device)
-    aligned = torch.einsum("md,mn,nd,d->d", text, transport, fol, normalize(text[0], dim=0))
+    aligned = torch.einsum("md,mn,nd,d->d", text, transport, fol, sentence)
     weights = connective_weights[None, :].masked_fill(transport > 0, 0)
     attention = (text @ fol.T + weights * fol.square().sum(dim=1)).softmax(dim=0)
     constrained = (attention.T @ text + (attention * weights).sum(dim=0)[:, None] * fol).mean(dim=0)
@@ -53,49 +42,76 @@ def nsir_vectors(text_vectors, fol_vectors, connective_weights):
 
 
 class NSIR:
-    def __init__(self, device, offline):
+    def __init__(self, device, offline, config):
+        import torch
+
+        self.device = device
         self.offline = offline
-        self.encoder = LoadedModel("bge-large", "encoder", device, offline)
-        self.info = {"parser": SETTINGS,
-                     "encoder": self.encoder.lock, "max_length": 512,
+        spec = config["models"][ENCODER]
+        path, lock = resolve_model(ENCODER, spec, offline=offline)
+        dtype = precision(device)
+        torch.manual_seed(config["seed"])
+        torch.set_num_threads(config["torch_threads"])
+        self.tokenizer, self.model = load_dense(path, spec, device, dtype)
+        self.max_length = model_max_length(config, spec)
+        self.batch_size = spec["batch_size"]
+        self.pooling = spec["pooling"]
+        self.info = {"parser": SETTINGS, "encoder": lock, "dtype": str(dtype),
+                     "pooling": self.pooling, "dimension": spec["dimension"], "query_prefix": "",
+                     "batch_size": self.batch_size, "max_length": self.max_length,
+                     "fol_failure_policy": "failed_empty_ranking",
                      "scoring": "LA cosine plus CC cosine, each shifted to [0,1]", "transport": "EMD"}
+
+    def _check_fol_length(self, fol):
+        length = len(self.tokenizer.encode(fol, add_special_tokens=True, truncation=False, verbose=False))
+        if length > self.max_length:
+            raise FOLFailure("fol_too_long", f"FOL needs {length} tokens, encoder limit is {self.max_length}")
 
     @functools.lru_cache(maxsize=2048)
     def represent(self, text, role):
         import torch
+        from torch.nn.functional import normalize
 
-        fol, ref = translate(text, role, self.offline)
-        if not fol:
-            return None, None
-        encoder_fol, operators = nsir_encoder_fol(fol)
-        tok = self.encoder.tokenizer
-        batch = tok([text, encoder_fol], truncation=True, max_length=512, padding=True, return_offsets_mapping=True,
-                    return_tensors="pt")
-        offsets = batch.pop("offset_mapping")
-        fol_offsets = offsets[1, batch.attention_mask[1].bool()].tolist()
-        retained_end = max(end for _, end in fol_offsets)
-        # Only the first token of a fully retained operator receives its sign.
-        signs = {start: sign for start, (end, sign) in operators.items() if end <= retained_end}
-        connective = [signs.get(start, 0) if start < end else 0 for start, end in fol_offsets]
-        batch = batch.to(self.encoder.device)
+        fol, ref = translate(text, role, self.offline, check=self._check_fol_length)
+        # Both sequences are unprefixed. Pool the original text before removing special tokens.
+        inputs = [text, fol]
+        vectors, offsets = [], []
         with torch.inference_mode():
-            hidden = self.encoder.model(**batch).last_hidden_state
-            text_vectors, fol_vectors = (row[mask.bool()] for row, mask in zip(hidden, batch.attention_mask))
-            weights = torch.tensor(connective, dtype=torch.float32, device=self.encoder.device)
-            return nsir_vectors(text_vectors, fol_vectors, weights).cpu(), ref
+            for start in range(0, len(inputs), self.batch_size):
+                batch = self.tokenizer(
+                    inputs[start:start + self.batch_size], add_special_tokens=True, padding=True,
+                    truncation=True, max_length=self.max_length, return_tensors="pt",
+                    return_offsets_mapping=True, return_special_tokens_mask=True,
+                )
+                spans = batch.pop("offset_mapping")
+                content = batch["attention_mask"].bool() & ~batch.pop("special_tokens_mask").bool()
+                batch = batch.to(self.device)
+                hidden = self.model(**batch, return_dict=True).last_hidden_state
+                if start == 0:
+                    pooled = pool_embeddings(hidden, batch["attention_mask"], self.pooling)
+                    sentence = normalize(pooled[0].float(), dim=0)
+                for row, mask, positions in zip(hidden, content, spans):
+                    vectors.append(row[mask.to(self.device)])
+                    offsets.append(positions[mask])
+
+            signs = connective_signs(fol, offsets[1].tolist())
+            weights = torch.tensor(signs, dtype=torch.float32, device=self.device)
+            return nsir_vectors(vectors[0], vectors[1], weights, sentence).cpu(), ref
 
     def score(self, query, documents):
-        q, query_ref = self.represent(query, "query")
-        if q is None:
-            return None, {"fallback": "empty_query_fol"}
-        trace = {"query_fol": query_ref, "document_fol": {}}
+        trace = {"document_fol": {}}
+        document_id = None
         scores = []
-        for doc in documents:
-            d, ref = self.represent(document_text(doc), "document")
-            if d is None:
-                return None, {**trace, "fallback": "empty_document_fol", "document": doc["id"]}
-            trace["document_fol"][doc["id"]] = ref
-            scores.append(float(((q * d).sum(dim=1) + 1).sum() / 2))
+        try:
+            q, trace["query_fol"] = self.represent(query, "query")
+            for doc in documents:
+                document_id = doc["id"]
+                d, ref = self.represent(document_text(doc), "document")
+                trace["document_fol"][document_id] = ref
+                scores.append(float(((q * d).sum(dim=1) + 1).sum() / 2))
+        except FOLFailure as exc:
+            trace["failure"] = {**exc.details, "document_id": document_id}
+            return [], trace
         return scores, trace
 
     def close(self):

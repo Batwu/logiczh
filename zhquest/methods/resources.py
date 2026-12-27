@@ -213,7 +213,6 @@ MODEL_IDS = {
     "qwen3-reranker-4b": "Qwen/Qwen3-Reranker-4B",
     "qwen2.5-instruct-32b": "Qwen/Qwen2.5-32B-Instruct",
     "qwen2.5-instruct-7b": "Qwen/Qwen2.5-7B-Instruct",
-    "bge-large": "BAAI/bge-large-zh-v1.5",
 }
 LENGTHS = {"bge-reranker-v2-m3": 8192, "qwen3-reranker-4b": 8192}
 
@@ -221,12 +220,10 @@ LENGTHS = {"bge-reranker-v2-m3": 8192, "qwen3-reranker-4b": 8192}
 class RerankerWeights:
     def __init__(self, key, kind, device, offline):
         configure_environment()
-        from transformers import AutoModel, AutoModelForCausalLM, AutoModelForSequenceClassification, AutoTokenizer
+        from transformers import AutoModelForCausalLM, AutoModelForSequenceClassification, AutoTokenizer
 
-        extra_files = ["pytorch_model.bin"] if key == "bge-large" else ["vocab.json"]
-        path, self.lock = resolve_model(key, {"model_id": MODEL_IDS[key], "extra_files": extra_files}, offline)
-        cls = {"causal": AutoModelForCausalLM, "classifier": AutoModelForSequenceClassification,
-               "encoder": AutoModel}[kind]
+        path, self.lock = resolve_model(key, {"model_id": MODEL_IDS[key], "extra_files": ["vocab.json"]}, offline)
+        cls = {"causal": AutoModelForCausalLM, "classifier": AutoModelForSequenceClassification}[kind]
         self.device = device
         self.tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
         self.tokenizer.padding_side = "left" if kind == "causal" else "right"

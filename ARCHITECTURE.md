@@ -75,7 +75,7 @@ flowchart TB
 | 18 | ABSeeker | `abseeker` | [调度](zhquest/methods/agents/abseeker.py)和[轨迹评测](zhquest/methods/agents/abseeker_results.py)，保留检索、阅读、提交及三路排名 |
 | 19 | BGE-Reranker-v2-m3 | `bge-reranker-v2-m3` | [通用重排器](zhquest/methods/rerank/pointwise.py)，对冻结候选逐对打分 |
 | 20 | Qwen3-Reranker-4B | `qwen3-reranker-4b` | 同一打分接口，保留 yes/no 提示词及分数计算 |
-| 21 | NS-IR | `nsir` | [NS-IR](zhquest/methods/rerank/nsir.py)，保留逻辑式生成、对齐、打分和回退记录 |
+| 21 | NS-IR | `nsir` | [NS-IR](zhquest/methods/rerank/nsir.py)，保留逻辑式生成、对齐、打分和逐题失败记录 |
 | 22 | OrLog | `orlog` | [OrLog](zhquest/methods/rerank/orlog.py)，保留谓词解析、概率推理和回退记录 |
 
 ### 全库检索的复现约定
@@ -190,25 +190,29 @@ DCI 保留官方 RPC 事件处理，跳过 `events.jsonl` 的序列化和追加�
 1. **冻结候选。** [数据层](zhquest/data/candidates.py)从已完成的 Base 排名读取每题前 K 篇，默认 K 为 50。核对数据指纹、连续名次、互异且合法的文档 ID、有限分数。某题不足 K 篇时停止。每个 Base 按 K 和抽样范围独立保存 `sample.json` 与 `candidates.json`。`--prepare-only` 在这一步结束，不加载权重。
 2. **按方法打分。** 每个打分器依次处理各个候选池。BGE 和 Qwen3 在同一候选池内展平尚未完成的查询和候选，记录查询 ID、候选位置和文档 ID。按原模板分块分词，按截断后的实际 token 数降序排列，跨查询组批，每批动态补齐到批内最长输入。首批直接用于推理，若显存不足则将当前批量减半并从该批起点重试，后续沿用缩小后的批量。单对仍无法运行时抛出异常。NS-IR 和 OrLog 继续按题调用 `score(query, documents)`。Base 分数只供宿主记录和回退。
    通用重排器按原候选位置回填分数，每题的全部候选完成后立即保存该题断点。中断后只重算未完成的题。分词和排序耗时按待处理文档对均摊，每批推理耗时按批内文档对均摊，再累加到各题的 `elapsed_seconds`。`trace.timing=amortized_per_pair` 表示分摊耗时，不能作为单条查询独立运行的延迟。
-3. **恢复和导出。** [公共流程](zhquest/methods/rerank/core.py)核对运行配置。每题原子写入 `per_query/NNNNNN.json`，记录查询 ID、原顺序、原顺序下的分数、耗时及 `trace`。恢复时复核查询 ID、候选顺序、分数数量和有限性。分数降序排列，同分保持原顺序。显式回退保留 Base 排名和分数，状态记为完成并报告回退原因。推理异常或非法分数会中止运行，已完成的逐题断点可复用。
+3. **恢复和导出。** [公共流程](zhquest/methods/rerank/core.py)核对运行配置。每题原子写入 `per_query/NNNNNN.json`，记录查询 ID、原顺序、原顺序下的分数、耗时及 `trace`。恢复时复核查询 ID、候选顺序、分数数量和有限性。分数降序排列，同分保持原顺序。显式回退保留 Base 排名和分数，状态记为完成并报告回退原因。NS-IR 的翻译异常仅使当前题失败。其他未处理异常和非法分数仍会中止运行，已完成的逐题断点可复用。
 4. **统一评测。** 逐题输出 `QueryResult` 并分批写入排名。评测层校验候选指纹、集合及回退顺序。`comparison.csv` 汇总该池下设置匹配的已完成方法。离线复算需要保留上一级的 `candidates.json`，无需加载模型或重放逐题推理。
 
 | 打分器 | 保留的输入和模型用法 | 分数与回退 |
 | --- | --- | --- |
 | BGE-Reranker-v2-m3 | 无指令的查询与“标题 + 换行 + 正文”文本对，最多 8,192 token | 直接使用分类器输出的 logit |
 | Qwen3-Reranker-4B | 指令 B、原系统提示和回答模板，文档拼接同上，总长最多 8,192 token | 在末位 `no`、`yes` 两个 logits 上做 softmax，取 `yes` 概率 |
-| NS-IR | DeepSeek V4 Pro API 分别生成查询和候选的一阶逻辑式，BGE-large-zh-v1.5 编码原文和逻辑式，最多 512 token | 沿用精确最优传输和连接词约束，LA、CC 两项余弦各映射至 [0, 1] 后相加。任一逻辑式为空则整题回退 |
+| NS-IR | DeepSeek V4 Pro API 分别生成查询和候选的一阶逻辑式，Qwen3-Embedding-4B 分别编码原文和逻辑式，均不加检索指令，每段最多 8,192 token | 沿用精确最优传输和连接词约束，LA、CC 两项余弦各映射至 [0, 1] 后相加。任一翻译失败则整题记零分，继续下一题 |
 | OrLog | 保留 Parametric+。Qwen2.5-32B-Instruct 解析查询，Qwen2.5-7B-Instruct 按文档、谓词顺序判断事实，正文按标题和提示剩余空间截断，总长最多 2,048 token | 取 `False`、`True` 二分类中的 `True` 概率，按原布尔式用 ProbLog 推理。解析无效则整题回退，解析输出和可用的谓词概率写入 `trace` |
 
 #### NS-IR 的逻辑式与编码
 
 - [两个中文模板与解析](zhquest/methods/rerank/nsir_fol.py)依据[论文附录 B](https://aclanthology.org/2025.findings-acl.92.pdf#page=14)和[作者的 query2fol、doc2fol](https://github.com/xgl-git/NS-IR-main/blob/5490b8487c2c093aab99533c295b203ac9a9fbb7/utils.py#L138-L187)。查询和文档各有两个中文示例，使用电影和图书语境，保留八条语法规则与原示例的逻辑结构。修正附录颠倒的量词，∀ 表示全称，∃ 表示存在。文档示例按作者解析器使用 `Premises:`。两个模板分别插入完整查询、标题加换行加正文，不输入人工 AST 或标注。
 - 仅调用 [DeepSeek Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion/)，模型为 `deepseek-v4-pro`。温度按论文 §6.3 设为 0.5，关闭[会忽略温度的思考模式](https://api-docs.deepseek.com/guides/thinking_mode/)。沿用 system 和 user 消息，其他采样参数及最大输出长度使用服务默认值。每次请求只转换一个对象，不在本地截断生成输入。
-- 输出仍须按顺序包含 `Predicates:` 和对应的公式段标题，查询用 `Conclusion:`，文档用 `Premises:`。谓词定义可以为空。公式可单独出现或跨行书写，每行取首个 `:::` 左侧的内容，无分隔符时取整行。分隔符两侧的空格、制表符和右侧解释均可省略。去掉首尾空白，跳过空片段，按原序用单个空格连接，只有合并后的公式进入 FOL 编码。提取器不校验逻辑语法。
-- API 错误、输出截断、缺少必要标题或提取后没有非空公式时停止，不缓存该次翻译。已完成记录保留。模型正常结束但整条回复为空时仍按原规则整题回退。
+- 输出仍须按顺序包含 `Predicates:` 和对应的公式段标题，查询用 `Conclusion:`，文档用 `Premises:`。谓词定义可以为空。公式可单独出现或跨行书写，每行取首个 `:::` 左侧的内容，无分隔符时取整行。分隔符两侧的空格、制表符和右侧解释均可省略。去掉首尾空白，跳过空片段，按原序用单个空格连接，只有合并后的公式进入 FOL 编码。合并后检查末尾悬空的逻辑符号和括号数量，不求解公式或检查逻辑真值。
+- [翻译](zhquest/methods/rerank/nsir_fol.py)遇到请求或返回结构异常（`api_error`）、API 长度截断（`truncated_fol`）、标题或公式格式异常（`invalid_fol`）、空回复或空公式（`empty_fol`）时，拒绝本次翻译。[编码前](zhquest/methods/rerank/nsir.py)检查原始 FOL 的完整长度，含特殊 token 超过模型上限时记为 `fol_too_long`，不使用截断的公式。失败翻译不写入有效缓存，已有缓存读取时也检查。
+- 查询或任一候选失败立即结束本题，丢弃部分打分，保留此前完整翻译，继续下一题。逐题断点记录 `query_id` 和 `trace.failure`。在 `queries.parquet` 和 `per_query.csv` 中可用 `status=failed` 查找，列为 `execution_status`、`document_id`（查询失败为空）、`failure_reason`、`api_status`（HTTP 状态码）、`api_error_code` 和 `finish_reason`。没有响应时状态码留空。
+- 失败题不回退，排名为空，保留在评测分母中，适用的检索指标计零分。候选召回仍独立统计。`metrics.json` 提供 `status_counts` 和 `failure_rate`。再次执行推理时重试失败题，复用成功断点。调用离线评测只复算已保存的状态和排名。缺少密钥、离线缺少翻译文件或模型加载失败仍为运行配置问题。
 - 每次成功后立即将原文、请求配置、返回模型、回复、谓词、逐行公式和合并 FOL 写到 `results/nsir-fol/{query,document}/<请求摘要>.json`。逐题记录的 `trace.query_fol` 和 `trace.document_fol[文档ID]` 是相对该目录的路径。相同请求跨设备、候选池和结果目录复用。离线模式只读，缺失时报告路径。不同提示或模型使用不同记录，切换实验设置时另选排名输出目录。
-- 持久化的 FOL 保留原符号。仅在 BGE 编码时把 `¬ ∧ ∨ ⊕ ∃` 映射成非、且、或、异或、存在，保留 `→ ↔ ∀`。按字符偏移定位完整符号的首个 token，否定权重为 −1，其他七项为 +1。原文和公式各自最多 512 token。沿用作者代码的 0.2 位置惩罚、对角 LA、含量词且未缩放的 CC。保留本地的 CLS 维度和掩码修正。
-- Qwen3-Embedding 三种规模的分词器都能还原八个符号，但空格会影响切分。样例 `∀x (电影(x) ∧ ¬科幻(x)) → ∃y (故事(y) ∨ 题材(y)) ↔ 甲 ⊕ 乙` 中带前导空格的 ∃、∨、⊕ 各跨两个 token。其[官方句向量](https://huggingface.co/Qwen/Qwen3-Embedding-4B)取最后有效位置，缺少 BGE 的 CLS。主实验保留 BGE 以贴合作者的表示方法。
+- [NS-IR 编码器](zhquest/methods/rerank/nsir.py)读取 [experiment.json](experiment.json) 的 `models.qwen3-4b`，与 Base 共用模型版本、加载方式、设备精度和池化函数。默认批量为 1，左侧补齐，原文超过 8,192 token 时截断。查询原文、文档原文和各自的 FOL 均不加检索指令。独立 Base 检索的指令和 DeepSeek 翻译模板保持不变。
+- LA 使用原文的[末位有效 token 池化](https://huggingface.co/Qwen/Qwen3-Embedding-4B/blob/main/1_Pooling/config.json)，保留分词器自动添加的结束符，从最后一层取出 2,560 维句向量并做 L2 归一化。OT 和 CC 使用同一层的内容 token 向量，剔除补齐位和自动添加的特殊 token，因此不能只读 Base 的句向量缓存。
+- 原样编码 FOL 的逻辑符号。按分词器返回的字符偏移（Offset Mapping），给首个覆盖该符号的 token 赋权，`¬` 为 −1，`∧ ∨ ⊕ → ↔ ∀ ∃` 为 +1。带前导空格的 `∃`、`∨`、`⊕` 可能拆成偏移重叠的多个 token，每次出现只计权一次。
+- 沿用精确最优传输（EMD）、0.2 位置惩罚、对角 LA 和含量词的未缩放 CC。查询与文档分别计算 LA、CC 的余弦相似度，各按 `(cos + 1) / 2` 映射后相加。
 
 仅 OrLog 使用[本地解析模型](zhquest/methods/rerank/models.py)，输入上限 2,048 token，贪心生成最多 512 个新 token。`parser_device` 只影响 OrLog。模型版本、精度及填充方向由[公共资源层](zhquest/methods/resources.py)管理。见[重排复现命令](REPRODUCE.md#shared-candidate-reranking)。
 
@@ -247,7 +251,7 @@ with create_method("bm25", device="cpu", offline=True) as method:
 | 全库检索 | 文档、文本查询、权重与编码设置 | 可按批构建表示或复用已有索引。M3 三种模式满足相同加载条件时可以一次编码，分别产出三份排名 |
 | 逻辑组合 | 文档、查询、显式授权的逻辑树、原子及对应表示 | 三个方法均覆盖 Q1–Q12。ITLR 使用原始逻辑树，BoolDecomposed 和 Set-Comp LSR 使用等价的集合表达式。仅有 Top-K 排名无法恢复 ITLR 的全库原子分数 |
 | 智能体检索 | 文本查询、受限的语料访问工具、执行预算 | 保留工具轨迹与终止原因。一次 ABSeeker 运行派生 `rrf_visible`、`rrf_backend`、`agent_ranking`，分别计分 |
-| 候选重排 | 文本查询、候选文档、原始顺序及分数 | [四种打分器](zhquest/methods/rerank/core.py)共用一份固定候选，不能增删文档。同分或明确回退时保留原顺序 |
+| 候选重排 | 文本查询、候选文档、原始顺序及分数 | [四种打分器](zhquest/methods/rerank/core.py)共用一份固定候选，成功时不能增删文档。同分或明确回退时保留原顺序 |
 
 ## 3. 数据边界与依赖
 

@@ -1,4 +1,5 @@
 """Score and resume one frozen candidate pool, preserving its order on ties and fallback."""
+from collections import Counter
 import json
 import logging
 import math
@@ -16,7 +17,7 @@ class Scorer(Protocol):
     info: dict
 
     def score(self, query: str, documents: list[dict]) -> tuple[list[float] | None, dict]:
-        """Return scores in candidate order and a trace, or None to retain the Base ranking."""
+        """Return scores, None for Base fallback, or an empty list with a failure trace."""
         ...
 
 
@@ -50,8 +51,10 @@ def _checkpoints(method, scorer, inputs, partial):
     pointwise = isinstance(scorer, PointwiseReranker)
 
     def save(qid, docs, scores, elapsed, trace):
-        _validate(method, qid, docs, scores)
-        saved = {"query_id": qid, "elapsed_seconds": elapsed, "base_order": docs,
+        failed = "failure" in trace
+        _validate(method, qid, [] if failed else docs, scores)
+        saved = {"query_id": qid, "status": "failed" if failed else "completed",
+                 "elapsed_seconds": elapsed, "base_order": docs,
                  "scores_in_base_order": scores, "trace": trace}
         atomic_json(paths[qid], saved)
         return saved
@@ -59,10 +62,11 @@ def _checkpoints(method, scorer, inputs, partial):
     for query in inputs.queries:
         qid = query["id"]
         base_docs, base_scores = map(list, zip(*inputs.candidates[qid]))
-        if paths[qid].is_file():
-            saved = json.loads(paths[qid].read_text())
-            if saved["query_id"] != qid or saved["base_order"] != base_docs:
-                raise ValueError(f"Candidate mismatch in checkpoint {paths[qid]}")
+        saved = json.loads(paths[qid].read_text()) if paths[qid].is_file() else None
+        # A new inference pass retries failed queries. Offline scoring only reads the saved states.
+        if saved is not None and (saved["query_id"] != qid or saved["base_order"] != base_docs):
+            raise ValueError(f"Candidate mismatch in checkpoint {paths[qid]}")
+        if saved is not None and saved.get("status") != "failed":
             _validate(method, qid, base_docs, saved["scores_in_base_order"])
         elif pointwise:
             pending[qid] = (query["text"], base_docs)
@@ -95,14 +99,21 @@ def iter_results(method, scorer: Scorer | None, inputs: MethodInput, partial):
         qid = saved["query_id"]
         base_docs = saved["base_order"]
         scores = saved["scores_in_base_order"]
-        reason = saved["trace"].get("fallback")
-        order = list(range(len(base_docs)))
+        trace = saved["trace"]
+        reason = trace.get("fallback")
+        diagnostics = {"fallback_reason": str(reason) if reason else None}
+        if method == "nsir":
+            # PyArrow infers columns from the first row, which can be a successful query.
+            diagnostics.update(execution_status="completed", document_id=None, failure_reason=None,
+                               api_status=None, finish_reason=None, api_error_code=None)
+            diagnostics.update(trace.get("failure", {}))
+        order = list(range(len(scores)))
         if scorer is not None and not reason:
             order.sort(key=lambda i: -scores[i])
         yield QueryResult(
             qid, [base_docs[i] for i in order], [scores[i] for i in order], fallback=bool(reason),
-            elapsed_seconds=saved.get("elapsed_seconds"),
-            diagnostics={"fallback_reason": str(reason) if reason else None},
+            status=saved.get("status", "completed"), elapsed_seconds=saved.get("elapsed_seconds"),
+            diagnostics=diagnostics,
         )
         if (idx + 1) % 25 == 0:
             logging.info("%s: %d/%d queries", method, idx + 1, len(inputs.queries))
@@ -119,6 +130,9 @@ def run_pool(method, scorer, output, inputs, data, config):
     states = write_results(output / "ranking.parquet", results)
     report = finish_run(output, data, method, config["query_ids"], config["top_k"], states=states,
                         candidate_sha256=config["candidate_sha256"], variant=config["base_system"])
+    if method == "nsir":
+        config = {**config, "status_counts": dict(Counter(row["execution_status"] for row in states)),
+                  "failure_rate": report["diagnostics"][0]["failure_rate"]}
     atomic_json(output / "metrics.json", {"summary": report["summary"],
                                           "fallbacks": sum(row["fallback"] for row in states),
                                           "candidate_recall": report["diagnostics"][0]["candidate_recall"], **config})
