@@ -125,25 +125,17 @@ class FOLFailure(ValueError):
 
 
 def parse_fol(reply, section):
-    """Join formula lines in order, allowing empty definitions and optional glosses."""
+    """Follow query2fol/doc2fol: strip the section once and split on literal spaced separators."""
     if not reply.strip():
         raise FOLFailure("empty_fol", "Empty API reply")
-    _, header, body = reply.partition("Predicates:")
-    predicates, marker, lines = body.partition(section)
+    _, header, body = reply.rpartition("Predicates:")
+    _, marker, lines = body.partition(section)
     if not header or not marker:
         raise FOLFailure("invalid_fol", f"Expected Predicates: followed by {section}")
-    formulas = []
-    for line in lines.splitlines():
-        formula = line.partition(":::")[0].strip()
-        if formula:
-            formulas.append(formula)
-    if not formulas:
+    fol = " ".join(line.split(" ::: ", 1)[0] for line in lines.strip().split("\n"))
+    if not fol.strip():
         raise FOLFailure("empty_fol", f"No formula in {section}")
-    fol = " ".join(formulas)
-    # Check only after joining wrapped expressions. This is not a semantic validator.
-    if fol[-1] in "¬∧∨⊕→↔∀∃" or fol.count("(") != fol.count(")") or fol.count("（") != fol.count("）"):
-        raise FOLFailure("invalid_fol", f"Incomplete expression in {section}")
-    return {"predicates": predicates.strip(), "formulas": formulas, "fol": fol}
+    return fol
 
 
 def request_fol(payload, key):
@@ -183,36 +175,37 @@ def request_fol(payload, key):
             "api_status": status, "finish_reason": finish}
 
 
-def translate(text, role, offline, folder=FOL_DIR, *, check=None):
+def translate(text, role, offline, folder=FOL_DIR):
     template, placeholder, section = TEMPLATES[role]
     prompt = template.replace(placeholder, text)
     messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]
     payload = {**PARAMETERS, "messages": messages}
     ref = f"{role}/{digest([ENDPOINT, payload])}.json"
     path = folder / ref
-    cached = path.is_file()
-    if cached:
-        record = json.loads(path.read_text())
-    else:
+    if path.is_file():
+        try:
+            cached = json.loads(path.read_text())
+        except ValueError:
+            cached = None
+        if isinstance(cached, dict) and cached.get("finish_reason", "stop") == "stop":
+            fol = cached.get("fol")
+            if isinstance(fol, str) and fol.strip():
+                return fol, ref
         if offline:
-            raise FileNotFoundError(f"NS-IR offline mode requires a saved translation at {path}")
-        key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-        if not key and os.environ.get("OPENAI_BASE_URL", "").rstrip("/") == "https://api.deepseek.com":
-            key = os.environ.get("OPENAI_API_KEY", "").strip()
-        if not key:
-            raise RuntimeError("Set DEEPSEEK_API_KEY to generate missing NS-IR translations")
-        record = request_fol(payload, key)
+            raise FOLFailure("invalid_fol", f"Unusable cached translation: {ref}")
+    elif offline:
+        raise FileNotFoundError(f"NS-IR offline mode requires a saved translation at {path}")
 
-    # Legacy successful records have raw text but no HTTP metadata.
+    key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if not key and os.environ.get("OPENAI_BASE_URL", "").rstrip("/") == "https://api.deepseek.com":
+        key = os.environ.get("OPENAI_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError("Set DEEPSEEK_API_KEY to generate missing NS-IR translations")
+    record = request_fol(payload, key)
     try:
-        if record.get("finish_reason", "stop") != "stop":
-            raise FOLFailure("truncated_fol", "Incomplete saved translation")
-        result = parse_fol(record["raw"], section)
-        if check is not None:
-            check(result["fol"])
+        fol = parse_fol(record["raw"], section)
     except FOLFailure as exc:
-        exc.details.update(api_status=record.get("api_status"), finish_reason=record.get("finish_reason"))
+        exc.details.update(api_status=record["api_status"], finish_reason=record["finish_reason"])
         raise
-    if not cached:
-        atomic_json(path, {"role": role, "text": text, "settings": SETTINGS, **record, **result})
-    return result["fol"], ref
+    atomic_json(path, {"role": role, "text": text, "settings": SETTINGS, **record, "fol": fol})
+    return fol, ref

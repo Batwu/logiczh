@@ -213,15 +213,16 @@ DCI 保留官方 RPC 事件处理，跳过 `events.jsonl` 的序列化和追加�
 
 - [两个中文模板与解析](zhquest/methods/rerank/nsir_fol.py)依据[论文附录 B](https://aclanthology.org/2025.findings-acl.92.pdf#page=14)和[作者的 query2fol、doc2fol](https://github.com/xgl-git/NS-IR-main/blob/5490b8487c2c093aab99533c295b203ac9a9fbb7/utils.py#L138-L187)。查询和文档各有两个中文示例，使用电影和图书语境，保留八条语法规则与原示例的逻辑结构。修正附录颠倒的量词，∀ 表示全称，∃ 表示存在。文档示例按作者解析器使用 `Premises:`。两个模板分别插入完整查询、标题加换行加正文，不输入人工 AST 或标注。
 - 仅调用 [DeepSeek Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion/)，模型为 `deepseek-v4-pro`。温度按论文 §6.3 设为 0.5，关闭[会忽略温度的思考模式](https://api-docs.deepseek.com/guides/thinking_mode/)。沿用 system 和 user 消息，其他采样参数及最大输出长度使用服务默认值。每次请求只转换一个对象，不在本地截断生成输入。
-- 输出仍须按顺序包含 `Predicates:` 和对应的公式段标题，查询用 `Conclusion:`，文档用 `Premises:`。谓词定义可以为空。公式可单独出现或跨行书写，每行取首个 `:::` 左侧的内容，无分隔符时取整行。分隔符两侧的空格、制表符和右侧解释均可省略。去掉首尾空白，跳过空片段，按原序用单个空格连接，只有合并后的公式进入 FOL 编码。合并后检查末尾悬空的逻辑符号和括号数量，不求解公式或检查逻辑真值。
-- [翻译](zhquest/methods/rerank/nsir_fol.py)遇到请求或返回结构异常（`api_error`）、API 长度截断（`truncated_fol`）、标题或公式格式异常（`invalid_fol`）、空回复或空公式（`empty_fol`）时，拒绝本次翻译。[编码前](zhquest/methods/rerank/nsir.py)检查原始 FOL 的完整长度，含特殊 token 超过模型上限时记为 `fol_too_long`，不使用截断的公式。失败翻译不写入有效缓存，已有缓存读取时也检查。
+- 输出按顺序包含 `Predicates:` 和公式段标题，查询用 `Conclusion:`，文档用 `Premises:`。沿用作者的提取规则，先去掉公式段首尾空白，再按换行拆分，每行取首个 ` ::: `（两侧各一个普通空格）之前的内容，未匹配时取整行。用单个空格按序拼接，保留内部空行和行内空白。只编码合并结果，不检查括号、运算符或逻辑真值。
+- [翻译](zhquest/methods/rerank/nsir_fol.py)遇到请求或返回结构异常（`api_error`）、API 生成截断（`truncated_fol`）、无法提取指定段落（`invalid_fol`）、空回复或空公式（`empty_fol`）时，拒绝本次翻译并跳过写入。完整生成的长公式正常缓存，只在模型编码时截断。
 - 查询或任一候选失败立即结束本题，丢弃部分打分，保留此前完整翻译，继续下一题。逐题断点记录 `query_id` 和 `trace.failure`。在 `queries.parquet` 和 `per_query.csv` 中可用 `status=failed` 查找，列为 `execution_status`、`document_id`（查询失败为空）、`failure_reason`、`api_status`（HTTP 状态码）、`api_error_code` 和 `finish_reason`。没有响应时状态码留空。
 - 失败题不回退，排名为空，保留在评测分母中，适用的检索指标计零分。候选召回仍独立统计。`metrics.json` 提供 `status_counts` 和 `failure_rate`。再次执行推理时重试失败题，复用成功断点。调用离线评测只复算已保存的状态和排名。缺少密钥、离线缺少翻译文件或模型加载失败仍为运行配置问题。
-- 每次成功后立即将原文、请求配置、返回模型、回复、谓词、逐行公式和合并 FOL 写到 `results/nsir-fol/{query,document}/<请求摘要>.json`。逐题记录的 `trace.query_fol` 和 `trace.document_fol[文档ID]` 是相对该目录的路径。相同请求跨设备、候选池和结果目录复用。离线模式只读，缺失时报告路径。不同提示或模型使用不同记录，切换实验设置时另选排名输出目录。
-- [NS-IR 编码器](zhquest/methods/rerank/nsir.py)读取 [experiment.json](experiment.json) 的 `models.qwen3-4b`，与 Base 共用模型版本、加载方式、设备精度和池化函数。默认批量为 1，左侧补齐，原文超过 8,192 token 时截断。查询原文、文档原文和各自的 FOL 均不加检索指令。独立 Base 检索的指令和 DeepSeek 翻译模板保持不变。
-- LA 使用原文的[末位有效 token 池化](https://huggingface.co/Qwen/Qwen3-Embedding-4B/blob/main/1_Pooling/config.json)，保留分词器自动添加的结束符，从最后一层取出 2,560 维句向量并做 L2 归一化。OT 和 CC 使用同一层的内容 token 向量，剔除补齐位和自动添加的特殊 token，因此不能只读 Base 的句向量缓存。
-- 原样编码 FOL 的逻辑符号。按分词器返回的字符偏移（Offset Mapping），给首个覆盖该符号的 token 赋权，`¬` 为 −1，`∧ ∨ ⊕ → ↔ ∀ ∃` 为 +1。带前导空格的 `∃`、`∨`、`⊕` 可能拆成偏移重叠的多个 token，每次出现只计权一次。
-- 沿用精确最优传输（EMD）、0.2 位置惩罚、对角 LA 和含量词的未缩放 CC。查询与文档分别计算 LA、CC 的余弦相似度，各按 `(cos + 1) / 2` 映射后相加。
+- 将原文、请求配置、返回模型、生成状态、原始回复和完整 `fol` 存入 `results/nsir-fol/{query,document}/<请求摘要>.json`。逐题记录的 `trace.query_fol` 和 `trace.document_fol[文档ID]` 保存相对路径。命中成功缓存直接读取 `fol`，旧记录沿用原提取结果。损坏记录在线重新生成，离线记本题失败。
+- [NS-IR 编码器](zhquest/methods/rerank/nsir.py)读取 [experiment.json](experiment.json) 的 `models.qwen3-4b`，与 Base 共用模型版本、加载方式、设备精度、左侧补齐和池化函数。查询及候选的原文和 FOL 均不加检索指令，每段只分词一次，含 EOS 最多 8,192 token。独立 Base 检索的指令和 DeepSeek 翻译模板保持不变。
+- 每题按角色和原文复用最近 2,048 条表示。未命中的原文和 FOL 按两者较长的长度分组，组内按实际 token 数降序排列、动态补齐。重排参数 `--batch-size` 控制每次前向的序列数上限，默认 2，显存不足时缩小批量重试。按原始索引配对，逐对计算 OT、LA、CC，分数按候选原顺序返回。
+- LA 使用原文的[末位有效 token 池化](https://huggingface.co/Qwen/Qwen3-Embedding-4B/blob/main/1_Pooling/config.json)，从最后一层取出 EOS 的 2,560 维句向量并做 L2 归一化。OT 和 CC 保留两段输入的所有有效 token（含 EOS），只排除补齐位。
+- 按字符偏移（Offset Mapping）给最后一个覆盖逻辑符号的 token 赋权，`¬` 为 −1，`∧ ∨ ⊕ → ↔ ∀ ∃` 为 +1。多 token 符号只赋权一次，自动添加的 EOS 权重为 0。
+- 沿用精确最优传输（EMD）、0.2 位置惩罚、对角 LA 和含量词的未缩放 CC。两路向量分别按 `eps=1e-6` 归一化，查询与文档的两项余弦各按 `(cos + 1) / 2` 映射后相加。
 
 仅 OrLog 使用[本地解析模型](zhquest/methods/rerank/models.py)，输入上限 2,048 token，贪心生成最多 512 个新 token。`parser_device` 只影响 OrLog。模型版本、精度及填充方向由[公共资源层](zhquest/methods/resources.py)管理。见[重排复现命令](REPRODUCE.md#shared-candidate-reranking)。
 
