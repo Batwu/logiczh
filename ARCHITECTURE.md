@@ -230,7 +230,7 @@ ABSeeker 提交协议 v2 保存最后一次流式生成的 `original_finish_reas
 | BGE-Reranker-v2-m3 | 无指令的查询与“标题 + 换行 + 正文”文本对，最多 8,192 token | 直接使用分类器输出的 logit |
 | Qwen3-Reranker-4B | 指令 B、原系统提示和回答模板，文档拼接同上，总长最多 8,192 token | 在末位 `no`、`yes` 两个 logits 上做 softmax，取 `yes` 概率 |
 | NS-IR | DeepSeek V4 Pro API 分别生成查询和候选的一阶逻辑式，Qwen3-Embedding-4B 分别编码原文和逻辑式，均不加检索指令，每段最多 8,192 token | 沿用精确最优传输和连接词约束，LA、CC 两项余弦各映射至 [0, 1] 后相加。任一翻译失败则整题记零分，继续下一题 |
-| OrLog | 保留 Parametric+。Qwen2.5-32B-Instruct 解析查询，Qwen2.5-7B-Instruct 按文档、谓词顺序判断事实，正文按标题和提示剩余空间截断，总长最多 2,048 token | 取 `False`、`True` 二分类中的 `True` 概率，按原布尔式用 ProbLog 推理。解析无效则整题回退，解析输出和可用的谓词概率写入 `trace` |
+| OrLog | Parametric+。先用 Qwen3-32B 解析查询，释放后再用 Qwen3-8B 判断候选正文及代入标题的原子陈述 | 取带前导空格的 `" False"`、`" True"` 两个 logits 做 softmax，将 True 概率写入 ProbLog。单题解析或求解失败时保留 Base 顺序和原分数 |
 
 #### NS-IR 的逻辑式与编码
 
@@ -247,7 +247,16 @@ ABSeeker 提交协议 v2 保存最后一次流式生成的 `original_finish_reas
 - 按字符偏移（Offset Mapping）给完整逻辑符号的最后一个 token 赋权，`¬` 为 −1，`∧ ∨ ⊕ → ↔ ∀ ∃` 为 +1。若首个被截断的 token 仍覆盖该符号，则保留在模型输入中的片段权重为 0。完整符号只赋权一次，自动添加的 EOS 权重为 0。
 - 沿用精确最优传输（EMD）、0.2 位置惩罚、对角 LA 和含量词的未缩放 CC。两路向量分别按 `eps=1e-6` 归一化，查询与文档的两项余弦各按 `(cos + 1) / 2` 映射后相加。
 
-仅 OrLog 使用[本地解析模型](zhquest/methods/rerank/models.py)，输入上限 2,048 token，贪心生成最多 512 个新 token。`parser_device` 只影响 OrLog。模型版本、精度及填充方向由[公共资源层](zhquest/methods/resources.py)管理。见[重排复现命令](REPRODUCE.md#shared-candidate-reranking)。
+#### OrLog 的两阶段推理
+
+采用 [OrLog 论文 §3.4–3.7](https://arxiv.org/pdf/2601.23085#page=6) 的 Parametric+ 流程和[公开实现 f8c29aa](https://github.com/informagi/OrLog/tree/f8c29aa)。C-SCIR 默认重排 Top-50。所有查询都参与，方法层不接收 Gold 或标注 AST，也不根据候选池是否命中正例跳过推理。
+
+1. [批量入口](zhquest/methods/rerank/batch.py)从各 Base 候选池收集尚无结果断点或断点状态为 `failed` 的查询，按文本去重。查询解析和重排共用断点复用条件，已完成的回退断点也会复用。两个 BF16 生成模型分别注册为 `qwen3-causal-32b` 和 `qwen3-causal-8b`，与嵌入模型的版本锁独立。解析设备默认与判断设备相同，`--parser-device` 可单独指定。
+2. [查询解析](zhquest/methods/rerank/orlog_parser.py)使用[中文模板](zhquest/methods/rerank/orlog_prompts.py)，保留作者的四个示例及逻辑结构。Qwen3-32B 使用聊天模板并关闭思考，预填 JSON 代码块开头，贪心生成最多 500 个新 token。只从预填部分和生成回答中提取 JSON。原始 `atoms` 含实体占位符 `{x}`，`logical query` 直接引用原子陈述。按[作者的 BoolParser](https://github.com/informagi/OrLog/blob/f8c29aa/src/reasoner/prolog_parser.py) 去除末尾英文句点，左括号多时在末尾补右括号，右括号多时在开头补左括号。原子按最长原文优先匹配，使用 `findall` 跳过未匹配片段，递归解析括号及 NOT、AND、OR。此处理仅用于编译，保留模型输出的原始表达式。
+3. 每条可解析结果按模型版本、实际提示词与生成设置写入 `.cache/orlog/qwen3-32b/parses/<摘要>.json`。缓存与候选池、设备无关。缓存无法解码、JSON 损坏或布尔式无法解析时按未命中处理，只在新解析成功后原子替换文件。缓存全部命中时跳过 32B 加载。解析结束后释放模型，再为可打分的查询加载 8B。仅有完整断点时不加载任一模型。
+4. [事实判断](zhquest/methods/rerank/orlog.py)将候选 title 代入每条原子，正文后接换行、陈述及真假询问。按文档、谓词顺序批量输入原始文本，不加聊天模板，不生成答案。总长上限 32,768 token，超长仅裁去正文尾部。仅 OrLog 在左侧动态补齐后按注意力掩码计算 `position_ids`，每条输入的有效 token 从 0 开始编号。取最后位置两个标签的 logits，用 FP32 计算二分类概率。
+5. 每个不同的原子原文对应一个内部谓词名 `pN(doc)`。同一原子每篇文档只估计一次概率，按原始 `atoms` 顺序逐项写入概率事实。公式中的重复引用共享同一谓词，列表中的重复定义按[作者实现](https://github.com/informagi/OrLog/blob/f8c29aa/src/reasoner/problog_reasoner.py#L43-L51)保留，ProbLog 将多条同名事实视作独立的成立来源。每篇文档独立求解，事实概率固定保留六位小数。按论文对同分文档保持原候选顺序。逐题 `trace.parse` 保留解析结果，`trace.predicate_scores` 按 `base_order` 保存以原子原文为键的未舍入概率。逐题耗时仅覆盖第二阶段的打分。
+6. 无法提取 JSON 或解析布尔式时记录 `invalid_parse`，单题 ProbLog 求解异常记录 `problog_error`。不重新生成，记录错误并整题回退，计入 `fallback_rate`。回退断点属于已完成结果，与可跨实验复用的解析缓存分开。模型加载、设备及依赖故障仍会中止运行。
 
 ### 公共接口与配置
 

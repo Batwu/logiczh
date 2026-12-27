@@ -15,7 +15,7 @@ from ..cache import cache_dir
 from ..config import ROOT
 from ..registry import RERANKERS
 from ..resources import choose_device, empty_device_cache
-from .core import run_pool
+from .core import checkpoint_path, reusable_checkpoint, run_pool
 from .pointwise import PointwiseReranker
 
 
@@ -55,10 +55,20 @@ def load_scorer(method, device, parser_device, offline, batch_size, config):
         from .nsir import NSIR
         return NSIR(device, offline, config, batch_size)
     if method == "orlog":
-        cache = cache_dir("zhquest-rerank-generation", parser_device.replace(":", "-"))
+        cache = cache_dir("orlog", "qwen3-32b", "parses")
         from .orlog import OrLog
         return OrLog(device, offline, batch_size, cache, parser_device)
     return PointwiseReranker(method, device, offline, batch_size)
+
+
+def pending_orlog_queries(pools):
+    for pool in pools:
+        partial = pool.folder / "orlog" / "per_query"
+        for idx, query in enumerate(pool.inputs.queries):
+            qid = query["id"]
+            docs = [doc for doc, _ in pool.inputs.candidates[qid]]
+            if reusable_checkpoint(checkpoint_path(partial, idx), qid, docs) is None:
+                yield query["text"]
 
 
 def write_comparison(pool):
@@ -88,6 +98,8 @@ def run(args, config):
             if method != "base":
                 scorer = load_scorer(method, device, parser_device, args.offline, args.batch_size, config)
                 runtime = {"device": device, "batch_size": args.batch_size}
+                if method == "orlog":
+                    scorer.prepare(pending_orlog_queries(pools))
             for pool in pools:
                 run_pool(method, scorer, pool.folder / method, pool.inputs, data,
                          {**pool.settings, **runtime})

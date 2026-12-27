@@ -211,14 +211,14 @@ def read_export(folder):
 MODEL_IDS = {
     "bge-reranker-v2-m3": "BAAI/bge-reranker-v2-m3",
     "qwen3-reranker-4b": "Qwen/Qwen3-Reranker-4B",
-    "qwen2.5-instruct-32b": "Qwen/Qwen2.5-32B-Instruct",
-    "qwen2.5-instruct-7b": "Qwen/Qwen2.5-7B-Instruct",
+    "qwen3-causal-32b": "Qwen/Qwen3-32B",
+    "qwen3-causal-8b": "Qwen/Qwen3-8B",
 }
 LENGTHS = {"bge-reranker-v2-m3": 8192, "qwen3-reranker-4b": 8192}
 
 
 class RerankerWeights:
-    def __init__(self, key, kind, device, offline):
+    def __init__(self, key, kind, device, offline, *, dtype=None):
         configure_environment()
         from transformers import AutoModelForCausalLM, AutoModelForSequenceClassification, AutoTokenizer
 
@@ -228,4 +228,4 @@ class RerankerWeights:
         self.tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
         self.tokenizer.padding_side = "left" if kind == "causal" else "right"
         self.model = cls.from_pretrained(path, local_files_only=True,
-                                         torch_dtype=precision(device)).to(device).eval()
+                                         torch_dtype=dtype or precision(device)).to(device).eval()

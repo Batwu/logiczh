@@ -85,13 +85,3 @@ def m3_signature(documents_hash, details, modes):
         "device": details["device"], "dtype": details["dtype"], "max_length": details["max_length"],
         "documents": documents_hash, "modes": sorted(modes), "shard_size": M3_SHARD_SIZE,
     })
-
-
-def cached_generation(folder, loaded, prompt):
-    key = digest({"model": loaded.lock, "prompt": prompt})
-    path = folder / (key + ".json")
-    if path.is_file():
-        return json.loads(path.read_text())["text"]
-    result = loaded.generate(prompt)
-    atomic_json(path, {"text": result})
-    return result

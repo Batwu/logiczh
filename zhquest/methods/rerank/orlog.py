@@ -1,101 +1,86 @@
-"""OrLog Parametric+ with a Chinese query parser, predicate judge and ProbLog."""
-import ast
+"""OrLog Parametric+ on frozen C-SCIR candidate pools."""
+from itertools import islice
 import json
-import re
 
-from ..cache import cached_generation
-from .models import LoadedModel, load_parser
+from ..config import ROOT
+from .models import LoadedModel
+from .orlog_parser import GENERATION, PARSER, atom_names, parse_queries
+from .orlog_prompts import PARSE_TEMPLATE, TRUTH_TEMPLATE
 
-
-ORLOG_PARSE = """将中文检索查询拆成原子谓词和布尔表达式。每个谓词用 p1、p2 等编号，描述候选实体应满足的一项事实。
-在表达式中只使用谓词编号、and、or、not 和括号，保持否定作用域。输出一个 JSON 对象。
-示例查询：在北京拍摄但不属于科幻类型的电影
-示例输出：{"predicates":{"p1":"该候选是在北京拍摄的电影","p2":"该候选属于科幻类型"},"expression":"p1 and not p2"}
-查询："""
+JUDGE = "qwen3-causal-8b"
+MAX_LENGTH = 32768
+LABELS = [" False", " True"]
 
 
-def parse_orlog(raw):
-    try:
-        parsed = json.loads(raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip())
-        predicates = parsed["predicates"]
-        formula = ast.parse(parsed["expression"], mode="eval").body
-        if not 1 <= len(predicates) <= 16 or any(
-            not re.fullmatch(r"p[1-9][0-9]*", key) or not isinstance(value, str) or not value.strip()
-            for key, value in predicates.items()
-        ):
-            raise ValueError("Invalid predicate map")
-        if len(list(ast.walk(formula))) > 80:
-            raise ValueError("Expression too large")
-        used = set()
-        rules = []
-
-        def visit(node):
-            if isinstance(node, ast.Name) and node.id in predicates:
-                used.add(node.id)
-                return node.id
-            if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-                child = visit(node.operand)
-                name = f"clause_{len(rules)}"
-                rules.append(f"{name} :- \\+ {child}.")
-            elif isinstance(node, ast.BoolOp) and isinstance(node.op, (ast.And, ast.Or)):
-                children = [visit(child) for child in node.values]
-                name = f"clause_{len(rules)}"
-                if isinstance(node.op, ast.And):
-                    rules.append(f"{name} :- {', '.join(children)}.")
-                else:
-                    rules.extend(f"{name} :- {child}." for child in children)
-            else:
-                raise ValueError("Unsupported expression")
-            return name
-
-        root = visit(formula)
-        if used != set(predicates):
-            raise ValueError("Unused predicates")
-    except (AttributeError, KeyError, SyntaxError, TypeError, ValueError, RecursionError) as exc:
-        raise ValueError("Invalid OrLog parse") from exc
-    return predicates, "\n".join([*rules, f"answer :- {root}.", "query(answer)."])
-
-
-def problog_score(rules, probabilities):
+def problog_score(body, atoms, probabilities):
     from problog import get_evaluatable
     from problog.program import PrologString
 
-    facts = "\n".join(f"{value:.16g}::{key}." for key, value in probabilities.items())
-    return next(iter(get_evaluatable().create_from(PrologString(facts + "\n" + rules)).evaluate().values()))
+    names = atom_names(atoms)
+    facts = "\n".join(f"{probabilities[atom]:.6f}::{names[atom]}." for atom in atoms)
+    program = PrologString(f"{facts}\nresult :- {body}.\nquery(result).")
+    return next(iter(get_evaluatable().create_from(program).evaluate().values()))
+
+
+def judgment_inputs(tokenizer, documents, atoms):
+    for doc in documents:
+        for atom in atoms:
+            statement = atom.replace("{x}", doc["title"])
+            prompt = TRUTH_TEMPLATE.format(text=doc["text"], statement=statement)
+            ids = tokenizer.encode(prompt, add_special_tokens=False)
+            if len(ids) > MAX_LENGTH:
+                # Preserve the complete proposition and truth question at the right edge.
+                suffix = TRUTH_TEMPLATE.format(text="", statement=statement)
+                tail = tokenizer.encode(suffix, add_special_tokens=False)
+                if len(tail) > MAX_LENGTH:
+                    raise ValueError("OrLog statement exceeds the model context")
+                ids = ids[:MAX_LENGTH - len(tail)] + tail
+            yield ids
 
 
 class OrLog:
     def __init__(self, device, offline, batch_size, cache, parser_device):
-        self.parser = load_parser(parser_device, offline)
-        self.judge = LoadedModel("qwen2.5-instruct-7b", "causal", device, offline)
-        self.cache = cache
+        self.device = device
+        self.offline = offline
         self.batch_size = batch_size
-        self.info = {"parser": self.parser.lock, "parser_device": parser_device,
-                     "judge": self.judge.lock, "setting": "Parametric+",
-                     "max_length": 2048, "aggregation": "ProbLog"}
+        self.cache = cache
+        self.parser_device = parser_device
+        self.judge = None
+        # Cache hits must not require even a local snapshot of the 32B weights.
+        locks = json.loads((ROOT / "models.lock.json").read_text())
+        self.info = {"parser": locks[PARSER], "parser_device": parser_device, "judge": locks[JUDGE],
+                     "setting": "Parametric+", "dtype": "bfloat16", "generation": GENERATION,
+                     "parse_template": PARSE_TEMPLATE, "truth_template": TRUTH_TEMPLATE, "labels": LABELS,
+                     "max_length": MAX_LENGTH, "aggregation": "ProbLog", "fact_decimals": 6,
+                     "position_ids": "attention_mask", "boolean_parser": "OrLog-f8c29aa"}
+
+    def prepare(self, queries):
+        self.parses = parse_queries(queries, self.cache, self.parser_device, self.offline, self.info["parser"])
+        if any("body" in row for row in self.parses.values()):
+            self.judge = LoadedModel(JUDGE, "causal", self.device, self.offline, dtype="bfloat16")
+            self.label_ids = [self.judge.tokenizer.encode(s, add_special_tokens=False)[0] for s in LABELS]
 
     def score(self, query, documents):
-        raw = cached_generation(self.cache, self.parser, ORLOG_PARSE + query)
-        try:
-            predicates, rules = parse_orlog(raw)
-        except ValueError:
-            return None, {"fallback": "invalid_parse", "parse": raw}
-        tok = self.judge.tokenizer
-        context_prefix = tok.encode("候选正文：", add_special_tokens=False)
-        ids = []
-        for doc in documents:
-            context = tok.encode(doc["text"], add_special_tokens=False, truncation=True, max_length=2048)
-            for predicate in predicates.values():
-                suffix = tok.encode(f"\n候选标题：{doc['title']}\n待判断事实：{predicate}\n"
-                                    "根据候选信息判断事实是否成立。只答 True 或 False。\n答案：",
-                                    add_special_tokens=False)
-                room = 2048 - len(context_prefix) - len(suffix)
-                if room < 0:
-                    raise ValueError("OrLog title and predicate exceed context budget")
-                ids.append(context_prefix + context[:room] + suffix)
+        from problog.errors import InstallError, ProbLogError
+
+        parsed = self.parses[query]
+        if "fallback" in parsed:
+            return None, parsed
+        atoms = parsed["atoms"]
+        # The official estimator reuses a statement's probability, even when
+        # the program declares the corresponding fact more than once.
+        statements = atom_names(atoms)
+        inputs = judgment_inputs(self.judge.tokenizer, documents, statements)
         values = []
-        for start in range(0, len(ids), self.batch_size):
-            values.extend(self.judge.binary_scores(ids[start:start + self.batch_size], "False", "True"))
-        width = len(predicates)
-        predicate_scores = [dict(zip(predicates, values[i:i + width])) for i in range(0, len(values), width)]
-        return [problog_score(rules, row) for row in predicate_scores], {"parse": raw, "predicate_scores": predicate_scores}
+        while batch := list(islice(inputs, self.batch_size)):
+            values.extend(self.judge.binary_probabilities(batch, self.label_ids, position_from_mask=True))
+        width = len(statements)
+        rows = [dict(zip(statements, values[i:i + width])) for i in range(0, len(values), width)]
+        trace = {"parse": parsed["parse"], "predicate_scores": rows}
+        try:
+            scores = [problog_score(parsed["body"], atoms, row) for row in rows]
+        except InstallError:
+            raise
+        except (ProbLogError, ValueError, ArithmeticError, RecursionError) as error:
+            return None, {**trace, "fallback": "problog_error", "error": str(error)}
+        return scores, trace

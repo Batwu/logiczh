@@ -43,10 +43,24 @@ def _score_pool(scorer, pending, corpus):
                 yield qid, scores[qid], elapsed[qid]
 
 
+def checkpoint_path(partial, idx):
+    return partial / f"{idx:06d}.json"
+
+
+def reusable_checkpoint(path, qid, base_docs):
+    """Both OrLog preparation and scoring retry missing or failed queries."""
+    if not path.is_file():
+        return None
+    saved = json.loads(path.read_text())
+    if saved["query_id"] != qid or saved["base_order"] != base_docs:
+        raise ValueError(f"Candidate mismatch in checkpoint {path}")
+    return None if saved.get("status") == "failed" else saved
+
+
 def _checkpoints(method, scorer, inputs, partial):
     partial.mkdir(parents=True, exist_ok=True)
     corpus = {doc["id"]: doc for doc in inputs.corpus}
-    paths = {q["id"]: partial / f"{idx:06d}.json" for idx, q in enumerate(inputs.queries)}
+    paths = {q["id"]: checkpoint_path(partial, idx) for idx, q in enumerate(inputs.queries)}
     rows, pending = {}, {}
     pointwise = isinstance(scorer, PointwiseReranker)
 
@@ -62,11 +76,8 @@ def _checkpoints(method, scorer, inputs, partial):
     for query in inputs.queries:
         qid = query["id"]
         base_docs, base_scores = map(list, zip(*inputs.candidates[qid]))
-        saved = json.loads(paths[qid].read_text()) if paths[qid].is_file() else None
-        # A new inference pass retries failed queries. Offline scoring only reads the saved states.
-        if saved is not None and (saved["query_id"] != qid or saved["base_order"] != base_docs):
-            raise ValueError(f"Candidate mismatch in checkpoint {paths[qid]}")
-        if saved is not None and saved.get("status") != "failed":
+        saved = reusable_checkpoint(paths[qid], qid, base_docs)
+        if saved is not None:
             _validate(method, qid, base_docs, saved["scores_in_base_order"])
         elif pointwise:
             pending[qid] = (query["text"], base_docs)

@@ -20,7 +20,7 @@ def main(argv=None):
     parser.add_argument("--per-template", type=int)
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--device", type=device_name, default="auto")
-    parser.add_argument("--parser-device", type=device_name, help="Optional separate device for the OrLog Qwen 32B parser")
+    parser.add_argument("--parser-device", type=device_name, help="Optional separate device for the OrLog Qwen3-32B parser (defaults to --device)")
     parser.add_argument("--offline", action="store_true", help="Use cached weights and saved NS-IR translations only")
     parser.add_argument("--prepare-only", action="store_true", help="Freeze candidates without model inference")
     parser.add_argument("--output-dir", type=Path, default=Path("results/zhquest-3.4-rerank-v2"))
