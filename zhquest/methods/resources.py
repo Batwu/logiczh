@@ -110,9 +110,14 @@ def empty_device_cache(device):
 
 
 def load_m3(path, device, dtype):
-    from FlagEmbedding import BGEM3FlagModel
     if dtype not in ("float32", "float16"):
         raise ValueError(f"Invalid BGE-M3 precision: {dtype}")
+    # FlagEmbedding initializes both heads randomly if either file is missing.
+    for name in ("sparse_linear.pt", "colbert_linear.pt"):
+        weight = Path(path) / name
+        if not weight.is_file():
+            raise FileNotFoundError(f"Missing BGE-M3 head weights: {weight}")
+    from FlagEmbedding import BGEM3FlagModel
     return BGEM3FlagModel(path, devices=[device], use_fp16=dtype == "float16")
 
 

@@ -316,6 +316,9 @@ def reference_score(model, mode, queries, documents, i, j):
     if mode == "dense":
         return float(np.dot(queries["dense_vecs"][i].astype(np.float32), documents["dense_vecs"][j].astype(np.float32)))
     if mode == "sparse":
-        return model.compute_lexical_matching_score(queries["lexical_weights"][i], documents["lexical_weights"][j])
+        # Match the FP32 sparse matrix calculation even when the encoder returns FP16.
+        query = {k: np.float32(v) for k, v in queries["lexical_weights"][i].items()}
+        document = {k: np.float32(v) for k, v in documents["lexical_weights"][j].items()}
+        return model.compute_lexical_matching_score(query, document)
     return float(model.colbert_score(queries["colbert_vecs"][i].astype(np.float32),
                                     documents["colbert_vecs"][j].astype(np.float32)))
