@@ -1,6 +1,7 @@
 """NS-IR Appendix B in Chinese, with the output sections read by the authors' utils.py."""
 import json
 import os
+import time
 
 import requests
 
@@ -116,7 +117,7 @@ SETTINGS = {"endpoint": ENDPOINT, **PARAMETERS, "prompt_sha256": digest([SYSTEM,
 
 
 class FOLFailure(ValueError):
-    """A failed translation invalidates this query, not the entire pool."""
+    """A translation failure that warrants Base fallback for this query."""
 
     def __init__(self, status, reason, *, api_status=None, finish_reason=None, api_error_code=None):
         super().__init__(reason)
@@ -139,13 +140,30 @@ def parse_fol(reply, section):
 
 
 def request_fol(payload, key):
+    for attempt in range(4):
+        try:
+            return _request_fol_once(payload, key)
+        except FOLFailure as exc:
+            if (attempt == 3 or exc.details["execution_status"] != "api_error"
+                    or exc.details["finish_reason"] == "content_filter"):
+                raise
+            time.sleep(2 ** attempt)
+
+
+def _request_fol_once(payload, key):
     try:
         response = requests.post(ENDPOINT, headers={"Authorization": f"Bearer {key}"}, json=payload, timeout=(10, 300))
         response.raise_for_status()
-    except requests.RequestException as exc:
+    except requests.exceptions.SSLError:
+        raise
+    except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError,
+            requests.HTTPError) as exc:
         response = exc.response
         code = None
         if response is not None:
+            status = response.status_code
+            if status not in (408, 429) and not 500 <= status < 600:
+                raise
             try:
                 code = response.json()["error"]["code"]
             except (ValueError, KeyError, TypeError):
@@ -160,7 +178,7 @@ def request_fol(payload, key):
         data = response.json()
         choice = data["choices"][0]
         finish = choice["finish_reason"]
-        if not isinstance(finish, str):
+        if not isinstance(finish, str) or not finish:
             raise TypeError
     except (ValueError, KeyError, IndexError, TypeError) as exc:
         raise FOLFailure("api_error", "Invalid Chat Completions response", api_status=status) from exc
@@ -192,7 +210,7 @@ def translate(text, role, offline, folder=FOL_DIR):
             if isinstance(fol, str) and fol.strip():
                 return fol, ref
         if offline:
-            raise FOLFailure("invalid_fol", f"Unusable cached translation: {ref}")
+            raise RuntimeError(f"Unusable offline NS-IR translation: {path}")
     elif offline:
         raise FileNotFoundError(f"NS-IR offline mode requires a saved translation at {path}")
 

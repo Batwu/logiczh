@@ -73,7 +73,7 @@ class NSIR:
                      "pooling": self.pooling, "dimension": spec["dimension"], "query_prefix": "",
                      "batch_size": self.batch_size, "max_length": self.max_length,
                      "token_policy": "include_eos_last_complete_operator_piece", "cosine_eps": COSINE_EPS,
-                     "fol_failure_policy": "failed_empty_ranking",
+                     "fol_failure_policy": "base_fallback",
                      "scoring": "LA cosine plus CC cosine, each shifted to [0,1]", "transport": "EMD"}
 
     def _encode_group(self, indices, ids, signs):
@@ -154,8 +154,9 @@ class NSIR:
                     try:
                         pending[key] = translate(key[1], key[0], self.offline)
                     except FOLFailure as exc:
-                        trace["failure"] = {**exc.details, "document_id": document_id}
-                        return [], trace
+                        trace["fallback"] = exc.details["execution_status"]
+                        trace["error"] = {**exc.details, "document_id": document_id}
+                        return None, trace
                 ref = pending[key][1]
             if document_id is None:
                 trace["query_fol"] = ref

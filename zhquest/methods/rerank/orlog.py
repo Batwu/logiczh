@@ -12,6 +12,12 @@ MAX_LENGTH = 32768
 LABELS = [" False", " True"]
 
 
+class StatementTooLong(ValueError):
+    def __init__(self, document_id):
+        super().__init__("OrLog statement exceeds the model context")
+        self.document_id = document_id
+
+
 def problog_score(body, atoms, probabilities):
     from problog import get_evaluatable
     from problog.program import PrologString
@@ -33,7 +39,7 @@ def judgment_inputs(tokenizer, documents, atoms):
                 suffix = TRUTH_TEMPLATE.format(text="", statement=statement)
                 tail = tokenizer.encode(suffix, add_special_tokens=False)
                 if len(tail) > MAX_LENGTH:
-                    raise ValueError("OrLog statement exceeds the model context")
+                    raise StatementTooLong(doc.get("id"))
                 ids = ids[:MAX_LENGTH - len(tail)] + tail
             yield ids
 
@@ -72,8 +78,12 @@ class OrLog:
         statements = atom_names(atoms)
         inputs = judgment_inputs(self.judge.tokenizer, documents, statements)
         values = []
-        while batch := list(islice(inputs, self.batch_size)):
-            values.extend(self.judge.binary_probabilities(batch, self.label_ids, position_from_mask=True))
+        try:
+            while batch := list(islice(inputs, self.batch_size)):
+                values.extend(self.judge.binary_probabilities(batch, self.label_ids, position_from_mask=True))
+        except StatementTooLong as error:
+            return None, {"parse": parsed["parse"], "fallback": "statement_too_long",
+                          "document_id": error.document_id, "error": str(error)}
         width = len(statements)
         rows = [dict(zip(statements, values[i:i + width])) for i in range(0, len(values), width)]
         trace = {"parse": parsed["parse"], "predicate_scores": rows}

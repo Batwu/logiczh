@@ -117,7 +117,7 @@ def iter_results(method, scorer: Scorer | None, inputs: MethodInput, partial):
             # PyArrow infers columns from the first row, which can be a successful query.
             diagnostics.update(execution_status="completed", document_id=None, failure_reason=None,
                                api_status=None, finish_reason=None, api_error_code=None)
-            diagnostics.update(trace.get("failure", {}))
+            diagnostics.update(trace.get("error", {}))
         order = list(range(len(scores)))
         if scorer is not None and not reason:
             order.sort(key=lambda i: -scores[i])
