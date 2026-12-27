@@ -229,19 +229,28 @@ BoolDecomposed and ITLR both default to Qwen3-Embedding-4B (`qwen3-4b`) for the 
 
 The sample manifest fixes the ordered query IDs. To recompute metrics, pass a completed run directory to `python -m zhquest.evaluation` with a fresh `--output` directory. Keep the original ranking, state and evaluation files together.
 
+Use `--per-template` to sample queries against the full corpus. Sampled and full runs use the same scoring code and read back the exported rankings. Independent reference calculations live in [tests/composition](tests/composition/). Run them from the repository root without downloading model weights.
+
+```bash
+.venv/bin/python -B -m unittest discover -s tests/composition -t .
+.venv/bin/python -B -m unittest tests.data.test_zhquest_data
+```
+
+The tests derive BoolDecomposed ranks from an independent candidate dictionary, check ITLR scores against FP64 dot products and compare Recursive LAO with dense formulas for Q1–Q12. The formula checks start from atom weights and include a case where omitting the query square root reverses the ranking. The run reports `ranking_rows_verified` for export checks. The old reference-check counters have been removed.
+
 ## ITLR with annotated ZhQuest 3.4 decomposition
 
 The runner uses the exact positive `text` of each ATOM in `queries.ast_json`. It preserves the original ordering, nesting and scope of AND, OR and NOT. It computes exact full-corpus scores with the paper's default product, sum and complement operators. Query decomposition comes from the annotations. Relevance labels are used for evaluation. See [the ITLR paper](https://aclanthology.org/2025.acl-short.34/).
 
 ```bash
-# One query per template, all documents, with an independent score and export check.
+# One query per template, all documents, with ranking export verification.
 .venv/bin/python run_composition.py itlr --per-template 1
 
 # Run all queries.
 .venv/bin/python run_composition.py itlr
 ```
 
-Keep the matching Base `metrics.json`, offline model weights and document vector cache available. The runner uses the device, precision, pooling, query prefix and input budget recorded for the Base. BGE-M3 uses its official dense query head and reads the dense arrays from the joint document shards. Other dense models use the existing `documents.npy` and encode only the distinct atomic texts. Plans, metrics and Top-1,000 Parquet rankings are written under `results/zhquest-3.4-itlr-annotated-v1/`, with separate directories for smoke and full evaluation. The nine metric definitions match the 3.4 Base evaluator.
+Keep the matching Base `metrics.json`, offline model weights and document vector cache available. The runner uses the device, precision, pooling, query prefix and input budget recorded for the Base. BGE-M3 uses its official dense query head and reads the dense arrays from the joint document shards. Other dense models use the existing `documents.npy` and encode only the distinct atomic texts. The runner scores the original AST directly. Each entry in `plans.json` retains the query ID, text, atoms, original `ast` and a display-only formula. The duplicate `tree` field has been removed. Plans, metrics and Top-1,000 Parquet rankings are written under `results/zhquest-3.4-itlr-annotated-v1/`, with separate directories for smoke and full evaluation. Metrics use the shared C-SCIR evaluator.
 
 ## BoolDecomposed with annotated ZhQuest 3.4 decomposition
 
@@ -259,7 +268,7 @@ For BoolDecomposed, at output depth `k=1000`, every atom retrieves `2k=2000` doc
 .venv/bin/python run_composition.py booldecomposed
 ```
 
-Outputs are written under `results/zhquest-3.4-booldecomposed-annotated-v1/`. Candidate diagnostics record the number of surviving and returned documents, how many candidates and provisional positives a root DIFF removed, and whether subtraction changes the returned order compared with left-side scores on the same survivors. The smoke run checks the candidate sets and scores with a separate dictionary implementation, and ranking exports are read back in both scopes. See [BoolQuestions §6.3](https://aclanthology.org/2024.findings-emnlp.156.pdf#page=8).
+Outputs are written under `results/zhquest-3.4-booldecomposed-annotated-v1/`. Candidate diagnostics record the number of surviving and returned documents, how many candidates and provisional positives a root DIFF removed, and whether subtraction changes the returned order compared with left-side scores on the same survivors. The scorer reuses the left branch for diagnostics and computes unmasked right-branch scores in the same traversal. See [BoolQuestions §6.3](https://aclanthology.org/2024.findings-emnlp.156.pdf#page=8).
 
 ## Set-Comp LSR (Recursive LAO)
 
@@ -274,7 +283,7 @@ Q7, Q10 and Q11 lift the full first-order operand onto the diagonal of the pair 
 The runner builds a persistent first-order CSC index from the existing BGE-M3 Sparse document shards. It loads document weights directly from that index on later runs. It computes higher-order document features on demand over the whole corpus, taking the square root once after multiplying all document weights in a feature. Singleton features use their original weights. Results are written to `results/zhquest-3.4-recursive-lao-v3/`, including Top-1,000 rankings, per-query and per-template metrics, input trees, feature counts and timings. Regenerate rankings for this version because earlier runs used different scoring rules.
 
 ```bash
-# Verify one query per template against the dense reference and check Top-1,000 export.
+# Score one query per template and check the Top-1,000 export.
 .venv/bin/python run_composition.py setcomp-lsr --per-template 1
 
 # Start the full evaluation manually.

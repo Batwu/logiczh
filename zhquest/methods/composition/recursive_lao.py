@@ -82,17 +82,6 @@ def dynamic_scores(query, documents):
     return scores
 
 
-def reference_scores(query, documents):
-    """Independent dense calculation for the smoke run."""
-    scores = np.zeros(documents.shape[0], dtype=np.float64)
-    indices = sorted({i for key in query for i in key})
-    columns = dict(zip(indices, documents[:, indices].toarray().T, strict=True))
-    for key, weight in sorted(query.items()):
-        product = np.prod([columns[i] for i in key], axis=0)
-        scores += weight * (np.sqrt(product) if len(key) > 1 else product)
-    return scores
-
-
 def document_index(folder, count, vocab):
     """The source directory already identifies the ordered sparse document vectors."""
     path = folder / "documents.csc.npz"
@@ -116,7 +105,7 @@ def document_index(folder, count, vocab):
     return documents, reused
 
 
-def score_queries(selected_ids, trees, atoms, documents, k, smoke):
+def score_queries(selected_ids, trees, atoms, documents, k):
     ranks, scores, timings = [], [], []
     for number, qid in enumerate(selected_ids, start=1):
         started = perf_counter()
@@ -127,12 +116,8 @@ def score_queries(selected_ids, trees, atoms, documents, k, smoke):
         timings.append({'query_id': qid,
                         **{f'degree_{n}_features': sum(len(key) == n for key in query) for n in (1, 2, 3)},
                         'compile_seconds': compiled - started, 'retrieval_seconds': perf_counter() - compiled})
-        if smoke:
-            expected = reference_scores(query, documents)
-            np.testing.assert_allclose(values, expected, rtol=1e-12, atol=1e-12)
-            np.testing.assert_array_equal(order, np.argsort(-expected, kind='stable')[:k])
         ranks.append(order)
         scores.append(values[order])
-        if smoke or number % 100 == 0:
+        if number % 100 == 0 or number == len(selected_ids):
             LOG.info('Scored %d/%d queries over the full corpus', number, len(selected_ids))
     return np.stack(ranks), np.stack(scores).astype(np.float32), timings

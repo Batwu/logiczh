@@ -140,13 +140,13 @@ BGE-M3 ColBERT 在 CPU、CUDA、MPS 和 NPU 上使用相同的分块策略。以
 [组合检索模块](zhquest/methods/composition/)承接三个注册方法。统一从 [run_composition.py](run_composition.py) 选择方法。`setcomp-lsr` 统一使用 Recursive LAO，覆盖 Q1–Q12。
 
 1. [准备输入](zhquest/methods/composition/core.py)。从四表读取标注分解，运行全量查询或按种子分模板抽样，冻结 `sample.json`。`CompositionBatch` 保存完整 Base 输入顺序和本次选中的题目。按原子 `text` 去重并排序，评分函数只接收查询结构与检索表示。相关性标签由宿主留给评测和诊断。
-2. **生成计划**。ITLR 的 `plans.json` 保留原始 AST、原子、数值树和可回读的公式。其余方法在 `query_inputs.json` 记录[集合视图](zhquest/data/annotations.py)。Q9 排除并集，Q10 排除交集。这种改写会改变数值补分，因此 ITLR 直接使用原始否定作用域。
+2. **生成计划**。ITLR 直接按原始 AST 评分，NOT 沿用数据层的 `arg`。`plans.json` 保留题面、原子、原始 AST 和供人阅读的公式，移除重复的 `tree`。公式只供查看，评分过程无需重新解析。其余方法在 `query_inputs.json` 记录[集合视图](zhquest/data/annotations.py)。Q9 排除并集，Q10 排除交集。这种改写会改变数值补分，因此 ITLR 直接使用原始否定作用域。
 3. **编码与组合**。[密集流程](zhquest/methods/composition/dense.py)验证已有 Base 的设备、精度、输入和文档签名，复用同一原子向量缓存，每 64 个原子分块计算 FP32 全库点积。[稀疏流程](zhquest/methods/composition/sparse.py)核对 BGE-M3 版本、数据和分片覆盖，用 Base 的设备、精度、批大小与长度，仅启用 Sparse 查询输出头。Recursive LAO 复用或构建独立 CSC 索引。
 4. **排序与评测**。按得分降序，同分按原语料行号升序。排名保留请求深度和实际长度。统一导出前先写临时文件，逐行回读核对查询、文档、名次、分数和路径，再替换正式文件并调用 `finish_run`。保留可离线复算的排名、状态、逐题和逐对报告。
 
 | 方法 | 模板 | 保留的算子和诊断 |
 | --- | --- | --- |
-| BoolDecomposed | Q1–Q12 | 每个原子取前 `min(2K, N)` 篇。交集加分，并集取已命中分支的最大值。差集先剔除右侧候选，再减去右侧表达式的全库分数。中间集合不截断，最终短榜和空榜不补齐。评测层在排序后统计被剔除的正例，写入 `candidate_diagnostics.csv` |
+| BoolDecomposed | Q1–Q12 | 每个原子取前 `min(2K, N)` 篇。交集加分，并集取已命中分支的最大值。差集先剔除右侧候选，再减去右侧表达式的全库分数。一次遍历同时计算候选集合和分数，复用差集左侧结果统计剔除文档和扣分前后的顺序变化。中间集合不截断，最终短榜和空榜不补齐。评测层在排序后统计被剔除的正例，写入 `candidate_diagnostics.csv` |
 | ITLR | Q1–Q12 | AND 乘积、OR 加和、NOT 用 `1 − s`。原始相似度不裁剪，不套用候选掩码 |
 | Set-Comp LSR（Recursive LAO） | Q1–Q12 | 连续交集展平，每个操作数最多取 15 项。查询和文档均对每组词项的权重乘积开一次平方根。跨阶并集和差集先对角提升，再逐特征取最大值或仅扣除左侧缺失的特征。以 FP64 累加后排序。`timings.csv` 保留各阶特征数和编译、检索时间 |
 
@@ -154,7 +154,11 @@ BGE-M3 ColBERT 在 CPU、CUDA、MPS 和 NPU 上使用相同的分块策略。以
 
 Q7、Q10、Q11 将一阶侧的每个 `(i,)` 映射到 `(i,i)`，保留完整权重。由于文档权重非负，`sqrt(d_i * d_i) = d_i`，提升保持单侧得分。Q7 和 Q10 分别提升负向侧和正向侧，执行解耦否定。Q11 提升原子侧后逐特征取最大值。只有相同的对角键会触发保护或去重，`(i,j)` 在 `i != j` 时仍是独立联合证据。三元交集与跨阶对角提升均为 C-SCIR 扩展。`metrics.json` 记录 `cpt_terms_per_operand=15`、`cpt_query_weight=sqrt_product` 和 `mixed_degree_alignment=diagonal`，新排名写入 `results/zhquest-3.4-recursive-lao-v3/`。
 
-使用 `--per-template` 按模板抽取查询，并在完整语料上核对得分和排名。命令见[复现指南](REPRODUCE.md#annotated-composition)。
+`--per-template` 只改变查询抽样范围。抽样和全量实验都使用完整语料、相同的评分路径与排名回读检查。独立参考计算已移入[组合检索测试](tests/composition/)，实验运行时无需导入测试模块。`metrics.json` 不再记录原来的 `reference_queries_checked` 和 `full_corpus_reference_checked`，继续记录 `ranking_rows_verified`。命令见[复现指南](REPRODUCE.md#annotated-composition)。
+
+- BoolDecomposed 用独立的集合和字典计算候选及得分，按参考分数降序、文档行号升序核对排名。测试包含同分及相差一个 FP32 步长的文档。
+- ITLR 用 FP64 向量点积与按原子 ID 求值的参考结果核对全库分数，覆盖否定作用域和负相似度。
+- Recursive LAO 分两步验证。先用原子权重直接构造稠密外积、对角矩阵和条件减法，独立推导 Q1–Q12 的预期分数和排名。再用已编译特征的稠密计算核对 CSC 实现。另测 Top-15 边界、三元交集、并集选词顺序和查询侧开方导致的名次变化。
 
 ### 智能体检索
 

@@ -44,12 +44,12 @@ def run_system(batch, data, system, config, plans):
                "reused_document_vectors": len(documents)}
     states = None
     if batch.method == "itlr":
-        ranks, scores = itlr.score_queries(plans, similarities, batch.texts, vectors, documents, k, batch.smoke)
+        ranks, scores = itlr.score_queries(plans, similarities, len(documents), k)
         metrics.update(method="ITLR annotated decomposition", base_details=details,
-                       document_count=len(documents), full_corpus_reference_checked=batch.smoke)
+                       document_count=len(documents))
     else:
         ranks, scores, diagnostics = booldecomposed.score_queries(
-            plans, similarities, batch.selected, batch.doc_ids, k, batch.smoke)
+            plans, similarities, batch.selected, batch.doc_ids, k)
         evaluate_removals(diagnostics, data.labels.positive)
         write_csv(batch.output / "candidate_diagnostics.csv", diagnostics)
         states = [query_state(row["query_id"], row["returned_count"], eligible_candidates=row["eligible_candidates"],
@@ -57,7 +57,6 @@ def run_system(batch, data, system, config, plans):
                               removed_by_difference=row["removed_by_difference"],
                               gold_removed_by_difference=row["gold_removed_by_difference"]) for row in diagnostics]
         metrics.update(method="BoolDecomposed annotated decomposition", base_device=details["device"],
-                       reference_queries_checked=len(batch.selected) if batch.smoke else 0,
                        atom_depth=min(2 * k, len(documents)), underfilled_queries=sum(len(r) < k for r in ranks),
                        empty_queries=sum(len(r) == 0 for r in ranks),
                        difference_policy="hard difference then subtract the unmasked dense score of the excluded expression")

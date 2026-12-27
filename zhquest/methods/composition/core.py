@@ -23,11 +23,6 @@ class CompositionBatch:
     texts: list[str]
     trees: dict | None  # The set view is never used to compute ITLR scores.
     output: Path
-    per_template: int | None
-
-    @property
-    def smoke(self):
-        return self.per_template is not None
 
     @property
     def doc_ids(self):
@@ -45,7 +40,7 @@ def prepare(method, config, root, per_template):
     if method != "itlr":
         trees = set_trees(selected, inputs.annotations)
         atomic_json(output / "query_inputs.json", {"atom_text": "text", "queries": trees})
-    return data, CompositionBatch(method, inputs, selected, texts, trees, output, per_template)
+    return data, CompositionBatch(method, inputs, selected, texts, trees, output)
 
 
 def export_and_verify(path, query_ids, doc_ids, ranks, scores):

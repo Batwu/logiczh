@@ -46,7 +46,7 @@ def run_sparse(root, per_template=None):
     atoms = encode_atoms(model, details, batch.texts, vocab)
     encoding_seconds = perf_counter() - encoding_started
     ids = [q["id"] for q in batch.selected]
-    ranks, scores, timings = recursive_lao.score_queries(ids, batch.trees, atoms, docs, k, batch.smoke)
+    ranks, scores, timings = recursive_lao.score_queries(ids, batch.trees, atoms, docs, k)
     timings = [{"query_id": qid, "template_id": data.metadata[qid]["template_id"], **row}
                for qid, row in zip(ids, timings, strict=True)]
     write_csv(batch.output / "timings.csv", timings)
@@ -60,7 +60,7 @@ def run_sparse(root, per_template=None):
                  document_feature="sqrt_product_for_degree_ge_2",
                  cpt_query_weight="sqrt_product", mixed_degree_alignment="diagonal",
                  cpt_terms_per_operand=recursive_lao.CPT_CODE_TERMS,
-                 reference_queries_checked=len(ids) if batch.smoke else 0, query_encoding_seconds=encoding_seconds,
+                 query_encoding_seconds=encoding_seconds,
                  peak_rss_bytes=peak_rss if sys.platform == "darwin" else peak_rss * 1024)
     publish(batch, data, "recursive-lao", k, ranks, scores, audit, states=states)
     return batch.output
