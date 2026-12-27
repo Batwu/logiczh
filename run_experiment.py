@@ -32,9 +32,12 @@ LOG = logging.getLogger("experiment")
 
 
 def is_complete(folder):
-    return all((folder / name).is_file() for name in (
+    complete = all((folder / name).is_file() for name in (
         "metrics.json", "evaluation.json", "ranking.parquet", "queries.parquet",
     ))
+    if complete and folder.name == "bm25":
+        return json.loads((folder / "metrics.json").read_text())["details"].get("positive_only", False)
+    return complete
 
 
 def write_comparison(output, config):
@@ -159,7 +162,7 @@ def main(argv=None):
         if args.benchmark:
             atomic_json(folder / "benchmark.json", {"system": system, "details": details, "created_at_utc": now()})
             continue
-        export_ranking(folder / "ranking.parquet", ranks, scores, doc_ids, query_ids)
+        states = export_ranking(folder / "ranking.parquet", ranks, scores, doc_ids, query_ids)
         if args.m3_smoke_per_template:
             from summarize_zhquest_v3_base import checked_ranks
             exported = folder / "ranking.parquet"
@@ -168,7 +171,8 @@ def main(argv=None):
             np.testing.assert_array_equal(saved_scores.reshape(scores.shape), scores)
             LOG.info("%s: verified exported Top-%d ranks and scores", system, config["top_k"])
         elapsed = time.perf_counter() - started
-        summary = finish_run(folder, data, system, query_ids, config["top_k"], elapsed_seconds=elapsed)["summary"]
+        summary = finish_run(folder, data, system, query_ids, config["top_k"],
+                             states=states, elapsed_seconds=elapsed)["summary"]
         result = {"system": system, "completed_at_utc": now(),
                   "elapsed_seconds": elapsed, "details": details, "summary": summary,
                   "limitations": ["Mixed annotations with incomplete relevance judgments", "Unjudged treated as zero for metric computation only", "Dense prefix truncation and full-text BM25 differ in input coverage"]}

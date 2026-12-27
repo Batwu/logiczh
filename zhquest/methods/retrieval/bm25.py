@@ -6,8 +6,8 @@ import time
 import numpy as np
 
 from ..cache import cache_dir
-from ..encoding import tokenize
-from .core import Ranking, rank_rows, retrieve
+from ..encoding import tokenize, top_indices
+from .core import Ranking, retrieve
 
 
 class BM25:
@@ -17,7 +17,7 @@ class BM25:
 
     @staticmethod
     def metadata(spec):
-        return {"backend": "bm25", "device": "cpu", **spec}
+        return {"backend": "bm25", "device": "cpu", **spec, "positive_only": True}
 
     def terms(self, text):
         return Counter(tokenize(text, self.tokenizer, self.spec["hmm"]))
@@ -73,17 +73,21 @@ class BM25:
 
     def search(self, encoded, k):
         started = time.perf_counter()
-        count = len(encoded)
-        n = self.matrix.shape[0]
-        rows = (np.zeros(n, dtype=np.float32) if q is None else (self.matrix @ q).toarray().ravel()
-                for q in encoded)
-        ranks, scores = rank_rows(rows, count, n, k)
+        ranks, scores = [], []
+        for q in encoded:
+            row = np.empty(0, dtype=np.float32) if q is None else (self.matrix @ q).toarray().ravel()
+            # Keep corpus order for ties and return an empty ranking for no matches.
+            matches = np.flatnonzero(row > 0)
+            indices = matches[top_indices(row[matches], k)]
+            ranks.append(indices)
+            scores.append(row[indices])
         details = {
             "index_seconds": self.index_seconds, "search_seconds": self.query_seconds + (time.perf_counter() - started),
             "vocabulary_size": len(self.vocab), "average_document_tokens": self.average_length,
             "tokenizer": f"jieba default dictionary; HMM={self.spec['hmm']}; no stopword list or task dictionary",
             "idf": "log(1 + (N-df+0.5)/(df+0.5))", "query_tf": "linear",
             "document_input": "complete title + newline + text", "device": "cpu", "dtype": "float32",
+            "positive_only": self.info["positive_only"],
         }
         return {"bm25": Ranking(ranks, scores, details)}
 

@@ -7,8 +7,8 @@ from ..encoding import top_indices
 
 
 class Ranking(NamedTuple):
-    ranks: np.ndarray
-    scores: np.ndarray
+    ranks: np.ndarray | list[np.ndarray]
+    scores: np.ndarray | list[np.ndarray]
     details: dict
 
 
@@ -42,10 +42,15 @@ def retrieve(backend: Retriever, documents, queries, k):
     backend.build_index(documents)
     encoded = backend.encode_queries(queries)
     results = backend.search(encoded, k)
-    for ranks, scores, _ in results.values():
-        if ranks.shape != (len(queries), min(k, len(documents))) or scores.shape != ranks.shape:
+    width = min(k, len(documents))
+    for system, (ranks, scores, _) in results.items():
+        if len(ranks) != len(queries) or len(scores) != len(queries):
             raise ValueError("Invalid result dimensions")
-        if (ranks.dtype.kind not in "ui" or ranks.min() < 0 or ranks.max() >= len(documents)
-                or not np.isfinite(scores).all() or any(len(set(row)) != len(row) for row in ranks)):
-            raise ValueError("Invalid scores, out-of-range or duplicate document indices")
+        for row, values in zip(ranks, scores):
+            if (row.ndim != 1 or values.shape != row.shape or len(row) > width
+                    or (system != "bm25" and len(row) != width)):
+                raise ValueError("Invalid result dimensions")
+            if (row.dtype.kind not in "ui" or (row.size and (row.min() < 0 or row.max() >= len(documents)))
+                    or not np.isfinite(values).all() or len(set(row)) != len(row)):
+                raise ValueError("Invalid scores, out-of-range or duplicate document indices")
     return results

@@ -42,31 +42,41 @@ def model_settings(spec):
     return {key: value for key, value in (spec or {}).items() if key != "batch_size"}
 
 
-def checked_ranks(path, query_ids, doc_ids, k):
+def checked_ranks(path, query_ids, doc_ids, k, *, positive_only=False):
     queries = {qid: i for i, qid in enumerate(query_ids)}
     documents = {did: i for i, did in enumerate(doc_ids)}
-    seen = set()
-    ranks = np.empty((len(query_ids), k), dtype=np.int32)
+    counts = dict.fromkeys(query_ids, k)
+    if positive_only:
+        states = pq.read_table(path.with_name("queries.parquet")).to_pylist()
+        counts = {row["query_id"]: row["returned_count"] for row in states}
+        if (len(states) != len(queries) or counts.keys() != queries.keys()
+                or any(row["requested_k"] != k or not 0 <= row["returned_count"] <= k for row in states)):
+            raise ValueError(f"{path}: invalid BM25 result counts")
+    seen = {qid for qid, count in counts.items() if count == 0}
+    ranks = [[] for _ in query_ids] if positive_only else np.empty((len(query_ids), k), dtype=np.int32)
     parquet = pq.ParquetFile(path)
-    if parquet.metadata.num_rows != ranks.size:
+    if parquet.metadata.num_rows != sum(counts.values()):
         raise ValueError(f"{path}: incorrect ranking row count")
     expected_ranks = list(range(1, k + 1))
     for group in range(parquet.num_row_groups):
         table = parquet.read_row_group(group, columns=["query_id", "corpus_id", "rank", "score"])
         qids, docs, positions, scores = (column.to_pylist() for column in table.columns)
-        for start in range(0, len(qids), k):
-            end = start + k
+        start = 0
+        while start < len(qids):
             qid = qids[start]
+            count = counts.get(qid, 0)
+            end = start + count
             ranked_docs = docs[start:end]
             values = scores[start:end]
             if (qid not in queries or qid in seen or any(x != qid for x in qids[start:end])
-                    or positions[start:end] != expected_ranks or len(set(ranked_docs)) != k
+                    or positions[start:end] != expected_ranks[:count] or len(set(ranked_docs)) != count
                     or any(did not in documents for did in ranked_docs)
-                    or any(v is None or not math.isfinite(v) for v in values)
+                    or any(v is None or not math.isfinite(v) or (positive_only and v <= 0) for v in values)
                     or any(a < b for a, b in zip(values, values[1:]))):
                 raise ValueError(f"{path}: invalid ranking for {qid}")
             ranks[queries[qid]] = [documents[did] for did in ranked_docs]
             seen.add(qid)
+            start = end
     if seen != queries.keys():
         raise ValueError(f"{path}: query coverage mismatch")
     return ranks
@@ -117,7 +127,8 @@ def summarize(output=OUTPUT):
                     or model_settings(config["models"].get(name)) != model_settings(extended["models"].get(name))
                     or (name == "bm25" and config["bm25"] != original["bm25"])):
                 raise ValueError(f"{path}: Base configuration mismatch")
-            ranks = checked_ranks(path.with_name("ranking.parquet"), query_ids, doc_ids, k)
+            ranks = checked_ranks(path.with_name("ranking.parquet"), query_ids, doc_ids, k,
+                                  positive_only=name == "bm25" and result["details"].get("positive_only", False))
             _, summary = evaluate(ranks, doc_ids, queries, data.labels.positive, data.metadata, requested_k=k,
                                   negatives=data.labels.negative)
             verify_metrics(path, result["summary"], summary)
