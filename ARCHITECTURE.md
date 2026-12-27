@@ -236,7 +236,7 @@ ABSeeker 提交协议 v2 保存最后一次流式生成的 `original_finish_reas
 - [NS-IR 编码器](zhquest/methods/rerank/nsir.py)读取 [experiment.json](experiment.json) 的 `models.qwen3-4b`，与 Base 共用模型版本、加载方式、设备精度、左侧补齐和池化函数。查询及候选的原文和 FOL 均不加检索指令，每段只分词一次，含 EOS 最多 8,192 token。独立 Base 检索的指令和 DeepSeek 翻译模板保持不变。
 - 每题按角色和原文复用最近 2,048 条表示。未命中的原文和 FOL 按两者较长的长度分组，组内按实际 token 数降序排列、动态补齐。重排参数 `--batch-size` 控制每次前向的序列数上限，默认 2，显存不足时缩小批量重试。按原始索引配对，逐对计算 OT、LA、CC，分数按候选原顺序返回。
 - LA 使用原文的[末位有效 token 池化](https://huggingface.co/Qwen/Qwen3-Embedding-4B/blob/main/1_Pooling/config.json)，从最后一层取出 EOS 的 2,560 维句向量并做 L2 归一化。OT 和 CC 保留两段输入的所有有效 token（含 EOS），只排除补齐位。
-- 按字符偏移（Offset Mapping）给最后一个覆盖逻辑符号的 token 赋权，`¬` 为 −1，`∧ ∨ ⊕ → ↔ ∀ ∃` 为 +1。多 token 符号只赋权一次，自动添加的 EOS 权重为 0。
+- 按字符偏移（Offset Mapping）给完整逻辑符号的最后一个 token 赋权，`¬` 为 −1，`∧ ∨ ⊕ → ↔ ∀ ∃` 为 +1。若首个被截断的 token 仍覆盖该符号，则保留在模型输入中的片段权重为 0。完整符号只赋权一次，自动添加的 EOS 权重为 0。
 - 沿用精确最优传输（EMD）、0.2 位置惩罚、对角 LA 和含量词的未缩放 CC。两路向量分别按 `eps=1e-6` 归一化，查询与文档的两项余弦各按 `(cos + 1) / 2` 映射后相加。
 
 仅 OrLog 使用[本地解析模型](zhquest/methods/rerank/models.py)，输入上限 2,048 token，贪心生成最多 512 个新 token。`parser_device` 只影响 OrLog。模型版本、精度及填充方向由[公共资源层](zhquest/methods/resources.py)管理。见[重排复现命令](REPRODUCE.md#shared-candidate-reranking)。

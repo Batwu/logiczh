@@ -12,13 +12,16 @@ ENCODER = "qwen3-4b"
 COSINE_EPS = 1e-6
 
 
-def connective_signs(fol, offsets):
-    """Give each operator to its last overlapping token, including byte-split symbols."""
+def connective_signs(fol, offsets, first_discarded=(0, 0)):
+    """Weight only the last piece of each fully retained operator."""
     last_token = {}
     for token, (start, end) in enumerate(offsets):
         for pos in range(start, end):
             if fol[pos] in "¬∧∨⊕→↔∀∃":
                 last_token[pos] = token
+    # Qwen byte pieces can span the same character on both sides of the cut.
+    for pos in range(*first_discarded):
+        last_token.pop(pos, None)
     weights = [0] * len(offsets)
     for pos, token in last_token.items():
         weights[token] += -1 if fol[pos] == "¬" else 1
@@ -69,7 +72,7 @@ class NSIR:
         self.info = {"parser": SETTINGS, "encoder": lock, "dtype": str(dtype),
                      "pooling": self.pooling, "dimension": spec["dimension"], "query_prefix": "",
                      "batch_size": self.batch_size, "max_length": self.max_length,
-                     "token_policy": "include_eos_last_operator_piece", "cosine_eps": COSINE_EPS,
+                     "token_policy": "include_eos_last_complete_operator_piece", "cosine_eps": COSINE_EPS,
                      "fol_failure_policy": "failed_empty_ranking",
                      "scoring": "LA cosine plus CC cosine, each shifted to [0,1]", "transport": "EMD"}
 
@@ -109,10 +112,13 @@ class NSIR:
         keys = list(pending)
         texts = [seq for (_, text), (fol, _) in pending.items() for seq in (text, fol)]
         tokens = self.tokenizer(texts, add_special_tokens=True, truncation=True, max_length=self.max_length,
-                                return_attention_mask=False, return_offsets_mapping=True)
+                                return_attention_mask=False)
         ids = tokens["input_ids"]
-        signs = [connective_signs(fol, offsets)
-                 for fol, offsets in zip(texts[1::2], tokens["offset_mapping"][1::2])]
+        signs = []
+        for fol, encoding in zip(texts[1::2], tokens.encodings[1::2]):
+            overflow = encoding.overflowing
+            first_discarded = overflow[0].offsets[0] if overflow else (0, 0)
+            signs.append(connective_signs(fol, encoding.offsets, first_discarded))
         lengths = [max(len(text), len(fol)) for text, fol in zip(ids[::2], ids[1::2])]
         order = sorted(range(len(keys)), key=lengths.__getitem__, reverse=True)
         start = 0
