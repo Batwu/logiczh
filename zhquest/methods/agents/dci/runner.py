@@ -2,6 +2,7 @@
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import re
@@ -58,18 +59,18 @@ def pi_container(image, corpus_dir, *, offline=False):
         subprocess.run(["docker", "rm", "-f", container], check=True, stdout=subprocess.DEVNULL)
 
 
-def verify_sandbox(container, doc):
-    subprocess.run(["docker", "exec", container, "node", "/opt/dci/dist/verify.js", doc],
-                   check=True, timeout=90)
+def verify_sandbox(container, doc, model):
+    return json.loads(subprocess.check_output(
+        ["docker", "exec", container, "node", "/opt/dci/dist/verify.js", doc, model],
+        text=True, timeout=90))
 
 
 def last_assistant(messages):
     return next((m for m in reversed(messages) if m.get("role") == "assistant"), {})
 
 
-def agent_status(messages):
+def agent_status(last):
     # Only the final assistant message is decisive after a recoverable API error.
-    last = last_assistant(messages)
     reason = last.get("stopReason")
     error = last.get("errorMessage") or ""
     if reason == "length":
@@ -110,13 +111,12 @@ def launch(work, query, corpus_ids, container, config, api_base_url):
     ranking = []
     result_reason = None
     try:
-        text = client.run(prompt, config["max_turns"], config["timeout_seconds"])
-        status, error = agent_status(recorder.messages)
+        client.run(prompt, config["max_turns"], config["timeout_seconds"])
+        last = last_assistant(recorder.messages)
+        status, error = agent_status(last)
         if status in ("completed", "output_truncated") and not client.turn_limit:
             # Earlier search turns may contain provisional lists. Only score the final submission.
-            content = last_assistant(recorder.messages).get("content")
-            if isinstance(content, list):
-                text = "".join(part["text"] for part in content if part.get("type") == "text")
+            text = "".join(part["text"] for part in last.get("content", []) if part.get("type") == "text")
             ranking, parsed = parse_submission(text, corpus_ids, config["max_ranked_documents"])
             if status == "completed":
                 result_reason = parsed
@@ -227,14 +227,15 @@ def run(args, config, api_base_url):
         if not args.verify_sandbox:
             require_api_key()
         with pi_container(args.image, corpus_dir, offline=args.verify_sandbox) as container:
-            verify_sandbox(container, f"{corpus[0]['id']}.txt")
+            runtime = verify_sandbox(container, f"{corpus[0]['id']}.txt", config["model"])
             if args.verify_sandbox:
                 print("Verified read/grep with a read-only corpus and no model requests", flush=True)
                 return output
             image_id = subprocess.check_output(
                 ["docker", "inspect", "--format", "{{.Image}}", container], text=True).strip()
             freeze_json(output / "config.json", {
-                "backend": "pi-rpc-v2", "submission_version": 3, "image": image_id, "settings": config,
+                "backend": "pi-rpc-v3", "submission_version": 3, "image": image_id, "settings": config,
+                "runtime": runtime,
                 "dataset_sha256": dataset_sha, "sample_seed": base["seed"],
                 "query_ids": [query["id"] for query in queries], "openai_base_url": api_base_url,
             })

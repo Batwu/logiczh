@@ -44,7 +44,6 @@ class PiRpcClient:
 
     def prompt_and_wait(self, prompt, max_turns):
         self._send({"id": "py-1", "type": "prompt", "message": prompt})
-        text_parts = []
         while True:
             event = self._read_json_line()
             self.recorder.record_event(event)
@@ -56,14 +55,10 @@ class PiRpcClient:
             elif kind == "turn_start" and self.recorder.turns > max_turns and not self.turn_limit:
                 self.turn_limit = True
                 self._send({"id": "py-2", "type": "abort"})
-            elif kind == "message_update":
-                delta = event["assistantMessageEvent"]
-                if delta["type"] == "text_delta":
-                    text_parts.append(delta["delta"])
             elif kind == "agent_end":
                 if not self.ack:
                     raise RuntimeError("Received agent_end before prompt acknowledgement")
-                return "".join(text_parts)
+                return
 
     def run(self, prompt, max_turns, timeout):
         expired = threading.Event()
@@ -80,7 +75,7 @@ class PiRpcClient:
             timer.start()
             reader.start()
             try:
-                text = self.prompt_and_wait(prompt, max_turns)
+                self.prompt_and_wait(prompt, max_turns)
             finally:
                 try:
                     proc.stdin.close()
@@ -97,4 +92,3 @@ class PiRpcClient:
                     raise TimeoutError(f"Exceeded {timeout}s per query")
             if proc.returncode:
                 raise RuntimeError(f"Pi exited with code {proc.returncode}")
-            return text

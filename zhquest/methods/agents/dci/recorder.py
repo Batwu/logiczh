@@ -15,7 +15,6 @@ class RunRecorder:
         self.calls = []
         self.usage = Counter()
         self.started = {}
-        self.partial = []
 
     def record_event(self, event):
         kind = event["type"]
@@ -23,15 +22,12 @@ class RunRecorder:
             self.system_prompt = event["systemPrompt"]
         elif kind == "turn_start":
             self.turns += 1
-        elif kind == "message_update":
-            delta = event["assistantMessageEvent"]
-            if delta["type"] == "text_delta":
-                self.partial.append(delta["delta"])
         elif kind == "message_end":
             message = event["message"]
+            if "request_settings" in event:
+                message["request_settings"] = event["request_settings"]
             self.messages.append(message)
             if message["role"] == "assistant":
-                self.partial.clear()
                 usage = message.get("usage", {})
                 for field, key in (("input", "input_tokens"), ("output", "output_tokens"),
                                    ("cacheRead", "cache_read_tokens"), ("cacheWrite", "cache_write_tokens"),
@@ -54,7 +50,7 @@ class RunRecorder:
         # Tool results already live in messages, linked by toolCallId.
         return dict(query_id=self.query_id, query=self.query, status=status,
                     system_prompt=self.system_prompt, messages=self.messages,
-                    tool_calls=self.calls, partial_text="".join(self.partial))
+                    tool_calls=self.calls)
 
     def tool_metrics(self):
         completed = [c for c in self.calls if "finished_at" in c]

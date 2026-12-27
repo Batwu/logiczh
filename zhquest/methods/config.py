@@ -74,9 +74,6 @@ def load_agent_config(name, path=None):
     if name == "dci-agent-lite":
         if positive(cfg["max_ranked_documents"], "max_ranked_documents") > spec.default_k:
             raise ValueError("max_ranked_documents must be between 1 and 50")
-        if (cfg["provider"], cfg["tools"], cfg["runtime_context_level"], cfg["pi_thinking_level"]) != (
-                "deepseek", "read,grep", "level3", "off"):
-            raise ValueError("DCI requires DeepSeek, read,grep, level3 and thinking off")
         for key in ("timeout_seconds", "max_turns", "max_concurrency", "node_max_old_space_size_mb"):
             positive(cfg[key], key)
     else:

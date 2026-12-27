@@ -183,7 +183,17 @@ Q7、Q10、Q11 将一阶侧的每个 `(i,)` 映射到 `(i,i)`，保留完整权�
 2. 每题通过 `docker exec -i` 启动一个 Pi 进程，独立内存会话和临时目录。仅推理进程从环境变量接收 API 密钥。宿主和容器内的单题时限分别防止客户端挂起和查询进程残留。保留 Node 堆参数 8192 MiB，沿用 Docker 默认资源配置。
 3. [Pi 会话](zhquest/methods/agents/dci/pi/src/agent-session.ts)仅注册 `read` 和 `grep`，禁用项目指令、外部扩展和技能。工具仅可读取合法语料文件或在语料根目录搜索，ripgrep 以 `--` 分隔搜索词。正式推理需要网络，工具与模型在同一容器，工具访问范围由路径限制和实际挂载共同保证。独立的 `--verify-sandbox` 模式断网验证。
 4. 每次 DeepSeek 请求均显式发送 `{"thinking":{"type":"disabled"}}`。保留 Pi 的并行工具调用和系统提示词。[L3](zhquest/methods/agents/dci/pi/src/context.ts)将单次成功工具结果的文本截到 20,000 字符。累计工具结果超过 240,000 字符时，按上游算法保留最近 12 轮附近的内容并将更早的工具结果替换为 `[cleared]`，不调用模型生成循环内摘要。此操作只影响推理上下文。
-5. [Python RPC](zhquest/methods/agents/dci/rpc.py)逐行读取事件，拼接所有轮次的文本增量。Pi 写入遇到背压时等待 `drain`。传输保留消息、工具调用和结束状态，省略逐 Token 的完整消息副本、重复工具输出和整段请求上下文。宿主使用[官方解析规则](zhquest/methods/agents/dci/parser.py)转换排名，然后交给统一评测层。
+5. [Python RPC](zhquest/methods/agents/dci/rpc.py) 使用 `pi-rpc-v3`。模型仍向 Pi 流式生成。Pi 向宿主发送 `agent_start`、`turn_start`、`message_end`、`tool_execution_start`、`tool_execution_end` 和 `agent_end`，并保留命令确认与中止。大消息写入遇到背压时等待 `drain`。宿主只从最后一条已结束的助手消息提取文本块，交给[提交解析器](zhquest/methods/agents/dci/parser.py)。不会拼接前几轮排名，最后一轮为空也不会回退。中断时保留已收到的完整消息和工具记录，不保存尚未结束的流式文本。
+
+#### DCI 运行参数
+
+| 记录位置 | 参数来源与含义 |
+| --- | --- |
+| `config.json → settings` | [experiment.json](experiment.json) 的模型名、轮数、并发、时限、Node 堆大小、榜长和语料说明 |
+| `config.json → runtime` | 用运行镜像内的 [Pi 会话](zhquest/methods/agents/dci/pi/src/agent-session.ts) 在启动检查时读取 Pi 版本、提供商、模型、思考等级、工具、上下文窗口及模型声明上限。L3 的截断阈值、压缩阈值和保留轮数取自[同一份实现](zhquest/methods/agents/dci/pi/src/context.ts) |
+| `conversation.json → messages[].request_settings` | 每条已结束的助手消息附带该轮请求的 `model`、`max_tokens` 和 `thinking`。只记录发出前的这三个字段，无需额外模型调用 |
+
+当前模型在 Pi 中声明的输出上限为 65,536，锁定版本的 SDK 在默认请求中实际发送 `max_tokens=32000`，思考模式为 `disabled`。记录逻辑不覆盖 SDK 的输出预算。实际生成量见消息的 `usage`。
 
 默认结果目录为 `results/zhquest-3.4-dci-read-grep-off-v3/`。每题在 `runs/<摘要>/` 保存 `result.json` 作为唯一的续跑记录，包含排名、状态、耗时和用量。`conversation.json` 保存原始查询、系统和用户提示、完整消息、工具参数和耗时。通过 `toolCallId` 关联工具结果。失败时保存可用对话和 `error.log`。不写逐事件文件或高频快照，宿主被强制终止时当前未结束的题目需重跑。重试覆盖该题上次失败记录。旧实验保留在原目录，禁止混用不同工具和参数的记录。[复现步骤](REPRODUCE.md#dci-agent-lite)。
 

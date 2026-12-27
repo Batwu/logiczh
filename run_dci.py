@@ -12,7 +12,7 @@ from zhquest.methods.config import DEFAULT_CONFIG, load_agent_config
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
-    parser.add_argument("--image", default="zhquest-dci:rpc-v2")
+    parser.add_argument("--image", default="zhquest-dci:rpc-v3")
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--per-template", type=int)
     mode = parser.add_mutually_exclusive_group()
@@ -26,7 +26,7 @@ def main(argv=None):
     except ValueError as exc:
         parser.error(str(exc))
     api_base_url = openai_base_url()
-    if config["provider"] == "deepseek" and not (api_base_url or args.prepare_only or args.verify_sandbox):
+    if not (api_base_url or args.prepare_only or args.verify_sandbox):
         parser.error("Set OPENAI_BASE_URL to the DeepSeek Chat Completions base URL")
     return run(args, config, api_base_url)
 

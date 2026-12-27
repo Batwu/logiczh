@@ -9,20 +9,26 @@ import { level3, truncateResult } from "./context.js";
 import { grepTool } from "./tools/grep.js";
 import { readTool } from "./tools/read.js";
 
-const dci: ExtensionFactory = (pi) => {
-    pi.on("tool_result", truncateResult);
-    pi.on("context", ({ messages }) => ({ messages: level3(messages) }));
-    pi.on("before_provider_request", ({ payload }) => ({
-        ...payload as object, thinking: { type: "disabled" },
-    }));
-};
+export type RequestSettings = { model: string; max_tokens: number; thinking: string };
 
-export async function createSession(cwd: string, agentDir: string, baseUrl: string, id: string) {
+export async function createSession(cwd: string, agentDir: string, baseUrl: string, id: string,
+                                    recordRequest?: (settings: RequestSettings) => void) {
+    const dci: ExtensionFactory = (pi) => {
+        pi.on("tool_result", truncateResult);
+        pi.on("context", ({ messages }) => ({ messages: level3(messages) }));
+        pi.on("before_provider_request", ({ payload }) => {
+            // Observe the SDK's final token budget without overriding it or recording any messages.
+            const request = { ...payload as { model: string; max_tokens: number }, thinking: { type: "disabled" } };
+            recordRequest?.({ model: request.model, max_tokens: request.max_tokens, thinking: request.thinking.type });
+            return request;
+        });
+    };
+    const provider = "deepseek";
     const authStorage = AuthStorage.inMemory();
-    authStorage.setRuntimeApiKey("deepseek", process.env.OPENAI_API_KEY || "");
+    authStorage.setRuntimeApiKey(provider, process.env.OPENAI_API_KEY || "");
     const modelRegistry = ModelRegistry.inMemory(authStorage);
     const model: Model<"openai-completions"> = {
-        provider: "deepseek", api: "openai-completions", id, name: id, baseUrl,
+        provider, api: "openai-completions", id, name: id, baseUrl,
         input: ["text"], reasoning: true, contextWindow: 1_000_000, maxTokens: 65_536,
         compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: "max_tokens" },
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -34,12 +40,13 @@ export async function createSession(cwd: string, agentDir: string, baseUrl: stri
         agentsFilesOverride: () => ({ agentsFiles: [] }),
     });
     await resourceLoader.reload();
+    const tools = [readTool(cwd), grepTool(cwd)];
     const { session, extensionsResult } = await createAgentSession({
         cwd, agentDir, model, authStorage, modelRegistry, resourceLoader, settingsManager,
         thinkingLevel: "off", sessionManager: SessionManager.inMemory(cwd),
-        tools: [], customTools: [readTool(cwd), grepTool(cwd)].map(({ renderCall, renderResult, ...tool }) => tool),
+        tools: [], customTools: tools.map(({ renderCall, renderResult, ...tool }) => tool),
     });
-    if (extensionsResult.errors.length || session.getActiveToolNames().join(",") !== "read,grep") {
+    if (extensionsResult.errors.length || session.getActiveToolNames().join() !== tools.map(t => t.name).join()) {
         throw new Error("Unable to activate the DCI read/grep profile");
     }
     return session;

@@ -155,11 +155,7 @@
       "timeout": 1800
     },
     "dci-agent-lite": {
-      "provider": "deepseek",
       "model": "deepseek-v4-flash",
-      "pi_thinking_level": "off",
-      "runtime_context_level": "level3",
-      "tools": "read,grep",
       "max_turns": 300,
       "max_concurrency": 10,
       "timeout_seconds": 1800,

@@ -141,7 +141,7 @@ Install `requirements.txt` on the host and use Docker Engine with Linux containe
 ### Build and verify
 
 ```bash
-docker build -t zhquest-dci:rpc-v2 zhquest/methods/agents/dci
+docker build -t zhquest-dci:rpc-v3 zhquest/methods/agents/dci
 python run_dci.py --per-template 2 --prepare-only
 python run_dci.py --per-template 2 --verify-sandbox
 ```
@@ -158,7 +158,11 @@ python run_dci.py --per-template 2
 python run_dci.py
 ```
 
-The [default profile](experiment.json) uses DeepSeek-V4-Flash, explicit thinking off on every turn, L3, up to 300 turns and 1800 seconds per query, and up to 50 returned documents. One container runs at most 10 independent Pi processes at once. Each process has an 8192 MiB Node heap setting. Docker uses its default resource limits.
+The [experiment settings](experiment.json) select DeepSeek-V4-Flash, up to 300 turns and 1800 seconds per query, and up to 50 documents. One container runs at most 10 independent Pi processes at once. Each process has an 8192 MiB Node heap setting. Docker uses its default resource limits.
+
+The [Pi session](zhquest/methods/agents/dci/pi/src/agent-session.ts) fixes the DeepSeek provider, thinking off, read/grep and L3. The startup check records the active profile, Pi version and limits under `config.json` → `runtime`. Each completed assistant message in `conversation.json` has `request_settings` with the model, thinking mode and actual request budget. With the pinned SDK the default request uses 32,000 output tokens as its limit, below the model declaration of 65,536. The model streams to Pi. The host receives complete messages and tool events. Interrupted streams leave no partial text on the host.
+
+Rebuild the image for RPC v3 and choose a new output directory if an earlier image has already written a run there. Existing completed runs remain available for offline evaluation.
 
 Repeat the same command to resume. Keep the model, endpoint, image ID, settings and sample fixed. The default output is `results/zhquest-3.4-dci-read-grep-off-v3/` with suffix `-smoke-2-per-template` for the 24-query sample. Use a fresh directory for other configurations. Existing Open Bash and double-container outputs remain available for offline scoring.
 

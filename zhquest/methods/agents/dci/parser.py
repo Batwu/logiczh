@@ -62,7 +62,3 @@ def parse_submission(text, corpus_ids, limit):
         return [], "invalid_format" if text.strip() else "no_submission"
     ids = ranking_ids((normalize_retrieved_path(p, Path("/corpus")) for p in paths), corpus_ids, limit)
     return ids, "ranked" if ids else "invalid_documents"
-
-
-def parse_ranking(text, corpus_ids, limit):
-    return parse_submission(text, corpus_ids, limit)[0]
