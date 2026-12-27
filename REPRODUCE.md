@@ -56,6 +56,16 @@ Each new run and each offline `run-*/per_pair.csv` contains one row per route an
 
 ## Base retrieval
 
+### Vector reuse and resume
+
+Encoded vectors live under `.cache/embeddings/<model>/<signature>/`. Dense documents, queries and atom texts use separate signatures and files (`documents.npy`, `queries.npy`, `atoms.npy`). LogiCoL includes the export fingerprint. BGE-M3 stores document shards under `bge-m3/<signature>/shards/` and shares them across runs with the same set of heads. Recursive LAO stores `documents.csc.npz` beside `shards/`.
+
+Repeat an interrupted command in the same output directory to resume. Finished Base systems are skipped. For a new scoring experiment, set a fresh `output_dir` in `experiment.json`. The run recomputes rankings and reuses matching vectors even if Top-K or ColBERT scoring blocks changed. Keep the model revision, device, precision and encoding settings fixed for reuse. Changing the query list or prefix leaves document vectors available.
+
+Use a fresh results directory on the first run with this layout. Old caches are ignored. Increment `encoding_version` when an implementation or dependency change affects encoding or the file format without changing the other signature fields.
+
+### Running Base systems
+
 [experiment.json](experiment.json) contains the shared dataset settings, all 12 Base systems and the two agent sections. Install `requirements.txt` for BM25 or `requirements-extended.txt` for the full run. Without `--systems`, the Base command runs all 12 systems. Use a fresh `output_dir` when changing the Base configuration. Agent settings are excluded from the Base run snapshot.
 
 ```bash
@@ -227,7 +237,7 @@ python run_experiment.py --config experiment.json --device mps \
   --systems bge-m3-sparse bge-m3-dense bge-m3-colbert --m3-smoke-per-template 1
 ```
 
-The smoke run uses the same 12 canonical queries for all three modes. It scores all 21,514 documents, compares sampled scores with BGE-M3 reference scoring, and checks the exported Top-1,000 ranks and scores. Timings are available per mode in the smoke metrics. Scoring uses float32 and model encoding uses float16 on GPU. The checkpoint commits each 128-document shard after its scores have been flushed. Resume with the same mode set, weights, device, encoding batch size and code. Run one writer per document-cache and checkpoint directory.
+The smoke run uses the same 12 canonical queries for all three modes. It scores all 21,514 documents, compares sampled scores with BGE-M3 reference scoring, and checks the exported Top-1,000 ranks and scores. Timings are available per mode in the smoke metrics. Scoring uses float32 and model encoding uses float16 on GPU. The checkpoint commits each 128-document shard after its scores have been flushed. Resume with the same mode set, weights, device and query sample. Keep one writer per result checkpoint directory.
 
 Start the full 3,212-query run manually after the smoke run exits. The full run reuses the model's document representations when the cache signature matches. If interrupted, rerun the same command to resume. The summary refresh runs after a successful exit.
 
@@ -271,11 +281,11 @@ The runner uses the exact positive `text` of each ATOM in `queries.ast_json`. It
 .venv/bin/python run_composition.py itlr
 ```
 
-Keep the completed Base results, offline model weights and document vector cache available. The runner uses the device, precision, pooling, query prefix and input budget recorded for the Base. BGE-M3 uses its official dense query head and reads the dense arrays from the joint document shards. Other dense models use the existing `documents.npy` and encode only the distinct atomic texts. Plans, metrics and Top-1,000 Parquet rankings are written under `results/zhquest-3.4-itlr-annotated-v1/`, with separate directories for smoke and full evaluation. The nine metric definitions match the 3.4 Base evaluator.
+Keep the matching Base `metrics.json`, offline model weights and document vector cache available. The runner uses the device, precision, pooling, query prefix and input budget recorded for the Base. BGE-M3 uses its official dense query head and reads the dense arrays from the joint document shards. Other dense models use the existing `documents.npy` and encode only the distinct atomic texts. Plans, metrics and Top-1,000 Parquet rankings are written under `results/zhquest-3.4-itlr-annotated-v1/`, with separate directories for smoke and full evaluation. The nine metric definitions match the 3.4 Base evaluator.
 
 ## BoolDecomposed with annotated ZhQuest 3.4 decomposition
 
-This runner reads `queries.ast_json` directly. ITLR and BoolDecomposed share matching Base document vectors and a cache of encoded atom texts in `.cache/zhquest-3.4-atoms/`. Either method can run first.
+This runner reads `queries.ast_json` directly. ITLR and BoolDecomposed share matching Base document vectors and a cache of encoded atom texts in `.cache/embeddings/<model>/<signature>/atoms.npy`. Either method can run first.
 
 BoolDecomposed and Set-Comp LSR use the [set view](zhquest/data/annotations.py). Q7 first intersects the positive operands. Q9 excludes a union and Q10 excludes an intersection. All leaves retain their full original `text`. Only ITLR uses the original numerical NOT structure.
 

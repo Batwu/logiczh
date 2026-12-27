@@ -30,9 +30,9 @@ class Export:
         raise ValueError(f"Unsupported LogiCoL hidden size: {dimension}. Expected Qwen3-Embedding 0.6B or 4B")
 
 
-def load_logicol(export, config, documents, queries, output, device, batch_size=None):
+def load_logicol(export, config, documents, queries, device, batch_size=None):
     system = export.backbone(config)
-    backend = load_retriever(system, config, documents, queries, output, device, offline=True,
+    backend = load_retriever(system, config, documents, queries, device, offline=True,
                              runtime_batch_size=batch_size, export=export)
     spec = config["models"][system]
     settings = {
@@ -44,6 +44,6 @@ def load_logicol(export, config, documents, queries, output, device, batch_size=
                       "padding_side": backend.tokenizer.padding_side, "document_format": "title\ntext",
                       "default_batch_size": spec["batch_size"]},
         "device": backend.device, "dtype": backend.details["dtype"], "dimension": spec["dimension"],
-        "top_k": config["top_k"], "encoding_signature": backend.signature,
+        "top_k": config["top_k"], "encoding_signatures": backend.signatures,
     }
     return backend, settings

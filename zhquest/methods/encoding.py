@@ -1,4 +1,5 @@
 """Text preprocessing, resumable encoding and exact scoring shared across method families."""
+import json
 import logging
 import re
 import time
@@ -68,6 +69,11 @@ def tokenize_texts(texts, tokenizer, max_length):
 
 def encode_texts(texts, tokenizer, model, spec, config, device, folder, kind, signature, benchmark_size=0):
     with directory_lock(folder, f".{kind}.lock"):
+        stats_path = folder / f"{kind}.encoding.json"
+        if not benchmark_size and stats_path.is_file():
+            vectors, _ = open_vectors(folder, kind, signature, (len(texts), spec["dimension"]), readonly=True)
+            if vectors is not None:
+                return vectors, {**json.loads(stats_path.read_text()), "reused": True}
         return _encode_texts(texts, tokenizer, model, spec, config, device, folder, kind, signature, benchmark_size)
 
 

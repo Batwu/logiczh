@@ -9,10 +9,10 @@ from zhquest.evaluation.diagnostics import evaluate_removals
 from zhquest.evaluation.rankings import query_state
 from zhquest.evaluation.reports import write_csv
 from zhquest.io import atomic_json
-from ..config import ROOT, load_config
+from ..config import load_config
 from ..registry import get_method
 from ..resources import resolve_model
-from ..vectors import atom_vectors, find_base, open_base
+from ..vectors import atom_vectors, base_cache, dense_documents
 from . import booldecomposed, itlr
 from .core import prepare, publish
 
@@ -28,19 +28,20 @@ def atom_scores(texts, vectors, documents):
     return dict(zip(texts, matrix, strict=True))
 
 
-def run_system(batch, data, system, spec, plans):
-    source = find_base(system)
+def run_system(batch, data, system, config, plans):
+    spec = config["models"][system]
     path, lock = resolve_model(system, spec, offline=True)
-    config, details, documents, signature = open_base(
-        system, batch.inputs.corpus, batch.inputs.queries, data.summary, source, lock)
+    details, folder = base_cache(system, config, batch.inputs.corpus, lock)
+    documents = dense_documents(folder, details, spec, len(batch.inputs.corpus))
     k = config["top_k"]
     started = perf_counter()
-    vectors, origin = atom_vectors(system, batch.texts, path, config, details, signature)
+    vectors, origin = atom_vectors(system, batch.texts, path, config, details)
     logging.info("%s: %d Base documents from %s, %d atom texts (%s)",
-                 system, len(documents), source, len(batch.texts), origin)
+                 system, len(documents), folder, len(batch.texts), origin)
     similarities = atom_scores(batch.texts, vectors, documents)
-    metrics = {"system": system, "source_base": str(source.relative_to(ROOT)), "atom_source": origin,
-               "document_encoding_signature": signature, "reused_document_vectors": len(documents)}
+    metrics = {"system": system, "source_base": config["output_dir"], "atom_source": origin,
+               "document_encoding_signature": details["document_cache_signature"],
+               "reused_document_vectors": len(documents)}
     states = None
     if batch.method == "itlr":
         ranks, scores = itlr.score_queries(plans, similarities, batch.texts, vectors, documents, k, batch.smoke)
@@ -83,5 +84,5 @@ def run_dense(method, root, systems, per_template=None):
             raise ValueError(f"{system}: {method} requires a dense Base encoder and document vectors")
         folder = batch.output / system
         folder.mkdir(parents=True, exist_ok=True)
-        run_system(replace(batch, output=folder), data, system, spec, plans)
+        run_system(replace(batch, output=folder), data, system, config, plans)
     return batch.output

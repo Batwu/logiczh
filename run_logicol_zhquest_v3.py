@@ -42,7 +42,7 @@ def run(checkpoint, output_dir=None, device="auto", batch_size=None, per_templat
     query_ids = [row["id"] for row in queries]
     documents = [document_text(row) for row in corpus]
     texts = [row["text"] for row in queries]
-    backend, settings = load_logicol(export, config, documents, texts, output, device, batch_size)
+    backend, settings = load_logicol(export, config, documents, texts, device, batch_size)
     settings.update(dataset_sha256=dataset["dataset_sha256"], scope=scope,
                     query_ids_sha256=digest(query_ids))
     manifest = output / "config.json"

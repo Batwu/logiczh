@@ -140,7 +140,7 @@ def main(argv=None):
     corpus, queries = inputs.corpus, inputs.queries
     doc_ids = [r["id"] for r in corpus]
     query_ids = [r["id"] for r in queries]
-    search = BaseSearch(inputs, systems, config, output, full_output, device=args.device, offline=args.offline,
+    search = BaseSearch(inputs, systems, config, output, device=args.device, offline=args.offline,
                         batch_size=args.runtime_batch_size, benchmark_size=args.benchmark,
                         stop_after_shards=args.m3_max_new_shards)
     for system in systems:

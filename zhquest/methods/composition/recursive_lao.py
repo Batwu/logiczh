@@ -1,7 +1,6 @@
 """Recursive Set-Comp adaptation with on-demand, high-order CSC features."""
 from collections import defaultdict
 from itertools import product
-import json
 import logging
 from math import prod, sqrt
 from pathlib import Path
@@ -12,7 +11,6 @@ import numpy as np
 from scipy import sparse
 
 from zhquest.data.annotations import conjuncts
-from zhquest.io import atomic_json, digest, file_sha
 from ..encoding import top_indices
 from ..vectors import read_documents
 
@@ -95,39 +93,27 @@ def reference_scores(query, documents):
     return scores
 
 
-def document_index(source, details, corpus, query_count, vocab, dataset, root):
-    doc_ids = [row['id'] for row in corpus]
-    signature = details['document_cache_signature']
-    manifest = {'dataset_sha256': dataset['dataset_sha256'], 'source_signature': signature,
-                'model': details['model'], 'document_ids': doc_ids, 'shape': [len(doc_ids), vocab]}
-    folder = root / 'index' / digest(manifest)
-    path, metadata_path = folder / 'documents.csc.npz', folder / 'manifest.json'
-    reused = path.is_file() and metadata_path.is_file()
+def document_index(folder, count, vocab):
+    """The source directory already identifies the ordered sparse document vectors."""
+    path = folder / "documents.csc.npz"
+    reused = path.is_file()
     if reused:
-        stored = json.loads(metadata_path.read_text())
-        if stored != {**manifest, 'index_sha256': file_sha(path)}:
-            raise ValueError(f'Incompatible Recursive LAO index at {folder}')
         documents = sparse.load_npz(path)
     else:
-        rows, verified_signature = read_documents(source, details, corpus, query_count, vocab)
-        if verified_signature != signature:
-            raise ValueError('BGE-M3 Sparse cache signature changed')
-        documents = rows.astype(np.float64).tocsc()
-        folder.mkdir(parents=True, exist_ok=True)
-        with NamedTemporaryFile(dir=folder, suffix='.npz', delete=False) as tmp:
+        documents = read_documents(folder, count, vocab)
+        with NamedTemporaryFile(dir=folder, suffix=".npz", delete=False) as tmp:
             temporary_path = Path(tmp.name)
         try:
             sparse.save_npz(temporary_path, documents)
             temporary_path.replace(path)
-            atomic_json(metadata_path, {**manifest, 'index_sha256': file_sha(path)})
         finally:
             temporary_path.unlink(missing_ok=True)
-    if (documents.format != 'csc' or list(documents.shape) != manifest['shape']
+    if (documents.format != "csc" or documents.shape != (count, vocab)
             or documents.dtype != np.float64 or not documents.has_canonical_format
             or not np.isfinite(documents.data).all() or (documents.data < 0).any()):
-        raise ValueError(f'Invalid CSC document matrix at {path}')
-    LOG.info('%s CSC index for %d existing document vectors', 'Reused' if reused else 'Built', len(doc_ids))
-    return documents, reused, signature
+        raise ValueError(f"Invalid CSC document matrix at {path}")
+    LOG.info("%s CSC index for %d existing document vectors", "Reused" if reused else "Built", count)
+    return documents, reused
 
 
 def score_queries(selected_ids, trees, atoms, documents, k, smoke):

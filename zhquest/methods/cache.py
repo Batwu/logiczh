@@ -1,9 +1,8 @@
-"""Common on-disk cache contracts. Keep previous run paths and fingerprints."""
+"""Shared encoding caches and resumable vector files."""
 from contextlib import contextmanager
 import json
-from pathlib import Path
 
-from zhquest.io import atomic_json, digest, file_sha
+from zhquest.io import atomic_json, digest
 from .config import ROOT
 
 
@@ -22,9 +21,19 @@ def directory_lock(folder, filename=".lock", *, blocking=True):
         yield
 
 
-def dense_signature(config, revision, device, dtype, documents_hash, queries_hash):
-    return digest({"config": config, "revision": revision, "device": device, "dtype": str(dtype),
-                   "documents": documents_hash, "queries": queries_hash})
+def embedding_dir(system, signature):
+    return ROOT / ".cache" / "embeddings" / system / signature
+
+
+def dense_signature(config, spec, revision, device, dtype, kind, texts):
+    """Only the selected encoder and its ordered inputs affect this vector file."""
+    return digest({
+        "version": config["encoding_version"], "model": spec["model_id"], "revision": revision,
+        "device": device, "dtype": str(dtype), "max_length": spec.get("max_length", config["max_length"]),
+        "pooling": spec.get("pooling", "m3_dense"), "dimension": spec.get("dimension", 1024),
+        "normalize": True, "kind": kind, "texts": texts,
+        "prefix": "" if kind == "documents" else spec.get("query_prefix", ""),
+    })
 
 
 def open_vectors(folder, kind, signature, shape, *, readonly=False):
@@ -46,7 +55,7 @@ def open_vectors(folder, kind, signature, shape, *, readonly=False):
     if state.get("signature") != signature:
         if readonly:
             return None, None
-        raise ValueError(f"Encoding cache signature mismatch: {state_path}; use a new output directory")
+        raise ValueError(f"Encoding cache signature mismatch: {state_path}")
     done = state.get("completed")
     if type(done) is not int or not 0 <= done <= shape[0]:
         raise ValueError(f"Invalid encoding progress: {state_path}")
@@ -69,34 +78,13 @@ def save_progress(folder, kind, vectors, state, completed, seconds):
 M3_SHARD_SIZE = 128
 
 
-def m3_signature(documents_hash, details, modes, *, code=None):
-    import torch
-    from importlib.metadata import version
-
-    keys = ("model", "max_length", "device", "batch_size", "search", "dtype", "FlagEmbedding")
-    return digest({"documents": documents_hash, "details": {k: details[k] for k in keys},
-                   "modes": sorted(modes), "code": code or file_sha(Path(__file__).parent / "retrieval/m3.py"),
-                   "torch": torch.__version__, "transformers": version("transformers"),
-                   "shard_size": M3_SHARD_SIZE})
-
-
-def m3_signatures(documents_hash, details, modes):
-    """Current implementation first, followed by verified format-compatible predecessors."""
-    for code in (None,
-                 "a8d54f7d4ba4899046347c66b961e419dac526d2dc0267c3a170ddeac6dd623d",  # 883e164
-                 "204fbea3c92bee6555f2b00a482c0b1b8cb479e64b4a1ace5c4e8bbf664c23f7",  # 05db5c0
-                 "0194b3e4855a897d57496e1b31d340b542049493d6279e08a55d7ceafa0d1661",  # fddcf94
-                 "b0b7ffa0c8ff053f69984392e609efdeb0c1030f9e0a2f3bdd7e338a2ab9a2eb",  # 3ceed11
-                 "e9fe9f7c2dc51fdcd15e96dd5b64c93bebd6d5381919701e720769cbac43c121",  # f74d6ae
-                 "ae97b43e0eab55a8665c7230ce585a383a3507834628aa6d7e978ac09c5ddc97"):  # 6ac28f9
-        yield m3_signature(documents_hash, details, modes, code=code)
-
-
-def checked_m3_signature(documents_hash, details):
-    for signature in m3_signatures(documents_hash, details, details["joint_modes"]):
-        if signature == details["document_cache_signature"]:
-            return signature
-    raise ValueError("Incompatible BGE-M3 document cache signature")
+def m3_signature(documents_hash, details, modes):
+    model = details["model"]
+    return digest({
+        "version": details["encoding_version"], "model": model["model_id"], "revision": model["revision"],
+        "device": details["device"], "dtype": details["dtype"], "max_length": details["max_length"],
+        "documents": documents_hash, "modes": sorted(modes), "shard_size": M3_SHARD_SIZE,
+    })
 
 
 def cached_generation(folder, loaded, prompt):

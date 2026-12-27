@@ -7,7 +7,7 @@ import time
 import numpy as np
 
 from zhquest.io import atomic_json, digest
-from ..cache import M3_SHARD_SIZE, m3_signatures
+from ..cache import M3_SHARD_SIZE, directory_lock, embedding_dir, m3_signature
 from .core import Ranking, rank_rows, retrieve
 from ..resources import choose_device, load_m3, resolve_model
 
@@ -139,7 +139,7 @@ class EncodedQueries:
 class M3Retriever:
     """Build a lazy document-shard index and score all requested heads in one pass."""
     def __init__(self, systems, config, requested_device, offline, runtime_batch_size=None, *,
-                 checkpoint=None, document_cache=None, stop_after_shards=None, check_reference=False):
+                 checkpoint=None, stop_after_shards=None, check_reference=False):
         import torch
         from importlib.metadata import version
 
@@ -159,12 +159,13 @@ class M3Retriever:
         model = load_m3(path, device, dtype)
         options = dict(batch_size=batch_size, max_length=length, return_dense="dense" in modes,
                        return_sparse="sparse" in modes, return_colbert_vecs="colbert" in modes)
-        details = {"model": lock, "max_length": length, "device": device, "batch_size": batch_size,
+        details = {"model": lock, "encoding_version": config["encoding_version"],
+                   "max_length": length, "device": device, "batch_size": batch_size,
                    "search": "exact full-corpus scoring", "dtype": dtype, "FlagEmbedding": version("FlagEmbedding")}
         self.model, self.modes, self.options = model, modes, options
         self.colbert = config["models"][modes["colbert"]] if "colbert" in modes else None
         self.details = details
-        self.checkpoint, self.cache_root = checkpoint, document_cache
+        self.checkpoint = checkpoint
         self.stop_after_shards, self.check_reference = stop_after_shards, check_reference
 
     def benchmark(self, documents, benchmark_size):
@@ -178,8 +179,8 @@ class M3Retriever:
                                      "benchmark_seconds": time.perf_counter() - started})}
 
     def build_index(self, documents):
-        if self.checkpoint is None or self.cache_root is None:
-            raise ValueError("BGE-M3 full-corpus scoring requires checkpoint and document-cache directories")
+        if self.checkpoint is None:
+            raise ValueError("BGE-M3 full-corpus scoring requires a checkpoint directory")
         self.documents = documents
         self.documents_hash = digest(documents)
 
@@ -190,24 +191,10 @@ class M3Retriever:
         device = self.details["device"]
         self.query_count = len(queries)
         shape = (len(queries), len(self.documents))
-        # Only resume a previous implementation if its exact query and document keys match.
-        path = self.checkpoint / "state.json"
-        saved = json.loads(path.read_text())["signature"] if path.is_file() else None
-        query_hash = digest(queries)
-        keys = list(m3_signatures(self.documents_hash, self.details, modes))
-        if saved is None:
-            # A fresh query run can reuse compatible document shards without a score checkpoint.
-            keys = [next((key for key in keys if (self.cache_root / key / "000000.npz").is_file()), keys[0])]
-        for key in keys:
-            signature = digest({"document_signature": key, "queries": query_hash,
-                                "check_reference": self.check_reference})
-            if saved is None or saved == signature:
-                break
-        else:
-            raise ValueError(f"Incompatible BGE-M3 checkpoint: {path}")
-        self.document_signature = key
-        self.document_cache = self.cache_root / key
-        self.document_cache.mkdir(parents=True, exist_ok=True)
+        self.document_signature = m3_signature(self.documents_hash, self.details, modes)
+        self.document_cache = embedding_dir("bge-m3", self.document_signature) / "shards"
+        signature = digest({"document_signature": self.document_signature, "queries": digest(queries),
+                            "check_reference": self.check_reference})
         self.state_path, state, self.matrices = open_score_checkpoint(
             self.checkpoint, signature, modes, shape, M3_SHARD_SIZE)
         self.state = state
@@ -238,10 +225,11 @@ class M3Retriever:
             for shard, start in enumerate(range(resume_at, len(documents), M3_SHARD_SIZE)):
                 end = min(start + M3_SHARD_SIZE, len(documents))
                 started = time.perf_counter()
-                docs, reused = document_representations(
-                    self.document_cache / f"{start:06d}.npz", self.model, documents[start:end],
-                    self.options, vocabulary_size,
-                )
+                with directory_lock(self.document_cache):
+                    docs, reused = document_representations(
+                        self.document_cache / f"{start:06d}.npz", self.model, documents[start:end],
+                        self.options, vocabulary_size,
+                    )
                 state["cached_document_shards"] += reused
                 state["encoding_seconds"] += time.perf_counter() - started
                 started = time.perf_counter()
@@ -309,10 +297,10 @@ class M3Retriever:
 
 
 def m3_rank_many(documents, queries, systems, config, requested_device, offline, benchmark_size=0,
-                 *, runtime_batch_size=None, checkpoint=None, document_cache=None, stop_after_shards=None,
+                 *, runtime_batch_size=None, checkpoint=None, stop_after_shards=None,
                  check_reference=False):
     backend = M3Retriever(systems, config, requested_device, offline, runtime_batch_size,
-                          checkpoint=checkpoint, document_cache=document_cache,
+                          checkpoint=checkpoint,
                           stop_after_shards=stop_after_shards, check_reference=check_reference)
     if benchmark_size:
         return backend.benchmark(documents, benchmark_size)

@@ -1,6 +1,4 @@
 """Run Set-Comp LSR using Recursive LAO over BGE-M3 Sparse vectors."""
-from importlib.metadata import version
-import json
 from time import perf_counter
 
 import numpy as np
@@ -8,27 +6,15 @@ import numpy as np
 from zhquest.evaluation.rankings import query_state
 from zhquest.evaluation.reports import write_csv
 from zhquest.io import file_sha
-from ..config import ROOT, load_config
+from ..config import load_config
 from ..registry import get_method
 from ..resources import choose_device, resolve_model, load_m3
 from ..retrieval.m3 import sparse_matrix
+from ..vectors import base_cache
 from . import recursive_lao
 from .core import prepare, publish
 
 SYSTEM = get_method("setcomp-lsr").backbones[0]
-
-
-def load_backbone(config, inputs, dataset):
-    source = ROOT / config["output_dir"]
-    stored = json.loads((source / "dataset.json").read_text())
-    details = json.loads((source / SYSTEM / "metrics.json").read_text())["details"]
-    path, lock = resolve_model(SYSTEM, config["models"][SYSTEM], offline=True)
-    if (stored != dataset or details["model"] != lock or details["FlagEmbedding"] != version("FlagEmbedding")
-            or details["mode"] != "sparse" or details["query_count"] != len(inputs.queries)
-            or details["document_count"] != len(inputs.corpus)):
-        raise ValueError("Incompatible BGE-M3 Sparse dataset or model")
-    device = choose_device(details["device"])
-    return source, details, device, load_m3(path, device, details["dtype"])
 
 
 def encode_atoms(model, details, texts, vocab):
@@ -47,12 +33,14 @@ def run_sparse(root, per_template=None):
 
     config = load_config()
     data, batch = prepare("setcomp-lsr", config, root, per_template)
-    source, details, device, model = load_backbone(config, batch.inputs, data.summary)
+    path, lock = resolve_model(SYSTEM, config["models"][SYSTEM], offline=True)
+    details, folder = base_cache(SYSTEM, config, batch.inputs.corpus, lock)
+    device = choose_device(details["device"])
+    model = load_m3(path, device, details["dtype"])
     vocab = len(model.tokenizer)
     k = config["top_k"]
     started = perf_counter()
-    docs, reused, signature = recursive_lao.document_index(
-        source, details, batch.inputs.corpus, len(batch.inputs.queries), vocab, data.summary, root)
+    docs, reused = recursive_lao.document_index(folder, len(batch.inputs.corpus), vocab)
     index_seconds = perf_counter() - started
     encoding_started = perf_counter()
     atoms = encode_atoms(model, details, batch.texts, vocab)
@@ -68,7 +56,7 @@ def run_sparse(root, per_template=None):
     audit = dict(method="recursive-lao", device=device, model=details["model"],
                  query_inputs_sha256=file_sha(batch.output / "query_inputs.json"),
                  reused_csc_index=reused, index_seconds=index_seconds,
-                 document_cache_signature=signature, reused_document_vectors=docs.shape[0],
+                 document_cache_signature=details["document_cache_signature"], reused_document_vectors=docs.shape[0],
                  document_feature="sqrt_product_for_degree_ge_2",
                  cpt_query_weight="sqrt_product", mixed_degree_alignment="diagonal",
                  cpt_terms_per_operand=recursive_lao.CPT_CODE_TERMS,

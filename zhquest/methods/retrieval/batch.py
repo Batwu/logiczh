@@ -7,13 +7,12 @@ from .m3 import m3_rank_many
 
 
 class BaseSearch:
-    def __init__(self, inputs, systems, config, output, full_output, *, device, offline,
+    def __init__(self, inputs, systems, config, output, *, device, offline,
                  batch_size=None, benchmark_size=0, stop_after_shards=None):
         self.documents = [document_text(doc) for doc in inputs.corpus]
         self.queries = [query["text"] for query in inputs.queries]
         self.config = config
         self.output = output
-        self.full_output = full_output
         self.options = dict(offline=offline, benchmark_size=benchmark_size, runtime_batch_size=batch_size)
         self.device = device
         self.stop_after_shards = stop_after_shards
@@ -25,7 +24,7 @@ class BaseSearch:
         if family == "lexical":
             return bm25_rank(self.documents, self.queries, self.config)
         if family == "dense":
-            return dense_rank(self.documents, self.queries, system, self.config, self.output,
+            return dense_rank(self.documents, self.queries, system, self.config,
                               self.device, **self.options)
         if family != "m3":
             raise ValueError(f"Not a Base retriever: {system}")
@@ -37,7 +36,6 @@ class BaseSearch:
             self._joint = m3_rank_many(
                 self.documents, self.queries, self.m3_systems, self.config, self.device,
                 checkpoint=self.output / "m3-checkpoints" / "-".join(modes),
-                document_cache=self.full_output / "m3-document-vectors",
                 stop_after_shards=self.stop_after_shards, check_reference=True, **self.options,
             )
         return self._joint[system] if self._joint else None
