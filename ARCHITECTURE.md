@@ -133,7 +133,13 @@ BGE-M3 ColBERT 在 CPU、CUDA、MPS 和 NPU 上使用相同的分块策略。以
 
 [加载器](zhquest/methods/resources.py)从本地锁定快照读取基座配置和分词器，核对导出架构、分词器、完整权重分片和加载报告。只有权重来自指定轮次。缓存签名包含基座版本、导出文件摘要、推理配置和有序输入。
 
-[训练](logicol/train.py)默认使用同规模 Qwen3-Embedding 的指令 B、8192 token 上限和锁定版本，开启 Flip，保留原有导出格式。新训练写入 `outputs/logicol-v2/`。`retrieval.json` 作为训练记录校验，保存在结果的 `training_retrieval`，实际推理参数保存在 `retrieval`。即使训练时关闭指令，推理也使用指令 B。基础检索、基础结果汇总、LogiCoL 和重排默认写入 `v2` 目录。更改指令后需重新检索或重排。
+[训练](logicol/train.py)与推理共用同规模 Qwen3-Embedding 的锁定版本、8192 token 上限和编码方式。训练语料是动植物领域的维基百科条目，4B 和 0.6B 默认使用指令 C，模板为 `Instruct: {C}\nQuery:{query}`。指令 C 仅用于训练。
+
+> Given a Chinese search query, retrieve Wikipedia articles about entities that satisfy all logical conditions expressed in the query.
+
+每条查询抽取一篇正例。默认正例掩码为 `I + subset.T`，保留组内子集传播。完整正例纠正（Flip）默认关闭，显式传入 `--flip-false-negative-full` 时额外识别本卡同一微批次中的已标注正例。保留原始标注和逻辑关系，标注重叠见[训练说明](logicol/README.md#适配说明与实验口径)。
+
+新训练写入 `outputs/logicol-v3/<size>/`，保留第 5、10 轮导出，正式评测预先固定第 10 轮。评测将导出的 `retrieval.json` 记录为 `training_retrieval`，实际推理设置记录为 `retrieval`。C-SCIR 推理始终与基座共用指令 B。基础检索、基础结果汇总、LogiCoL 和重排仍写入各自的 `v2` 结果目录。更改推理指令后需重新检索或重排。
 
 ### 组合逻辑检索
 

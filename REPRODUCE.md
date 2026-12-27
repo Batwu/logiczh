@@ -287,8 +287,29 @@ The runner builds a persistent first-order CSC index from the existing BGE-M3 Sp
 
 ## LogiCoL
 
-Use the [training and export guide](logicol/README.md) to produce a local
-`epoch-N` directory for Qwen3-Embedding-0.6B or 4B. Transfer the entire directory,
+Prepare the training environment and data using the [training and export guide](logicol/README.md).
+For the default 4B run on two GPUs, use the following commands.
+
+```bash
+python -m logicol.train --check-data
+CUDA_VISIBLE_DEVICES=0,1 bash logicol/launch.sh
+```
+
+Both sizes train on the original positive labels from the Chinese Wikipedia
+training set. The training query template is `Instruct: {C}\nQuery:{query}`.
+Instruction C reads as follows.
+
+> Given a Chinese search query, retrieve Wikipedia articles about entities that satisfy all logical conditions expressed in the query.
+
+The default positive mask includes the sampled documents and subset propagation
+(`I + subset.T`). Full Flip is off. Use `--flip-false-negative-full` to include
+other labeled positives in the same rank's microbatch for an ablation.
+Training exports epochs 5 and 10 under `outputs/logicol-v3/<size>/`.
+Use epoch 10 for the main comparison, fixed before evaluating on C-SCIR.
+For 0.6B, train with `CUDA_VISIBLE_DEVICES=0 SIZE=0.6B bash logicol/launch.sh`
+and substitute `0.6B` in the checkpoint paths below.
+
+Transfer the entire `epoch-10` directory,
 including the tokenizer, `config.json`, `retrieval.json` and all safetensors
 files. A sharded export also needs its index. Optimizer checkpoints under
 `state/` cannot be used for inference.
@@ -297,18 +318,18 @@ Run from the experiment repository with `requirements.txt`, the checked-in ZhQue
 release and the exported directory. Inference also needs the pinned Qwen3-Embedding
 configuration and tokenizer for the matching size in the local Hugging Face cache.
 A previous Base run supplies them. To prepare the complete baseline snapshot,
-run `python run_experiment.py --systems qwen3-0.6b --download-only` or substitute
-`qwen3-4b`. LogiCoL inference reads only local files and takes all encoder weights
+run `python run_experiment.py --systems qwen3-4b --download-only` or substitute
+`qwen3-0.6b`. LogiCoL inference reads only local files and takes all encoder weights
 from the export.
 DeepSpeed and the training corpus are unnecessary for evaluation.
 
 ```bash
 # One query from each template, all 21,514 documents.
-python run_logicol_zhquest_v3.py --checkpoint outputs/logicol-0.6B/epoch-10 \
+python run_logicol_zhquest_v3.py --checkpoint outputs/logicol-v3/4B/epoch-10 \
   --device cuda --per-template 1
 
 # All 3,212 queries against the same corpus.
-python run_logicol_zhquest_v3.py --checkpoint outputs/logicol-0.6B/epoch-10 \
+python run_logicol_zhquest_v3.py --checkpoint outputs/logicol-v3/4B/epoch-10 \
   --device cuda
 ```
 
@@ -319,11 +340,8 @@ products. Documents keep the full `{title}\n{text}` including outer whitespace.
 Ties follow corpus order. The initial batch sizes are 2 for 0.6B and 1 for 4B.
 Use `--batch-size` to override this at runtime. Compare `training_retrieval`
 with `retrieval` in `config.json` to see the exported training settings and
-the actual inference settings. New training runs default to the same Qwen prefix,
-length and pinned revision, enable Flip, and write to `outputs/logicol-v2/<size>/`.
-For the new 0.6B export, use `--checkpoint outputs/logicol-v2/0.6B/epoch-10`.
-The commands above remain valid for historical exports.
-Choose the epoch before evaluation to avoid tuning on test labels.
+the actual inference settings. Historical exports remain usable at their original
+paths. Their training instructions do not override instruction B at inference.
 
 Results go to `results/zhquest-3.4-logicol-v2/<epoch>-<digest>/<scope>/` by
 default. Use `--output-dir` for a specific run directory. Restart with the same

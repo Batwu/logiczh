@@ -17,6 +17,10 @@ from .objective import inputs, encode, objective, query_prefix
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
+TRAIN_INSTRUCTION = (
+    "Given a Chinese search query, retrieve Wikipedia articles about entities "
+    "that satisfy all logical conditions expressed in the query."
+)
 
 
 def qwen_defaults(size):
@@ -26,14 +30,9 @@ def qwen_defaults(size):
     lock = json.loads((ROOT/"models.lock.json").read_text())[key]
     if lock["model_id"] != spec["model_id"] or not re.fullmatch(r"[0-9a-f]{40}", lock["revision"]):
         raise ValueError(f"Invalid model lock for {key}")
-    prefix = spec["query_prefix"]
-    task = prefix.removeprefix("Instruct: ").removesuffix("\nQuery:")
-    if query_prefix(task) != prefix or spec["pooling"] != "last_token":
-        raise ValueError(f"Unsupported Qwen input format for {key}")
-    return spec, lock["revision"], task
-
-
-TASK = qwen_defaults("4B")[2]
+    if spec["pooling"] != "last_token":
+        raise ValueError(f"Unsupported Qwen pooling for {key}")
+    return spec, lock["revision"]
 
 
 def arguments(argv=None):
@@ -42,7 +41,7 @@ def arguments(argv=None):
     p.add_argument("--model", help="Local HF directory or Hub identifier")
     p.add_argument("--revision", help="Override the pinned Hub revision for both model and tokenizer")
     p.add_argument("--data", type=Path, default=Path("data/logicol/hybrid"))
-    p.add_argument("--output", type=Path)
+    p.add_argument("--output", type=Path, help="Default: outputs/logicol-v3/<size> (suffix -smoke for trial runs)")
     p.add_argument("--strategy", choices=["auto","zero3","single"], default="auto")
     p.add_argument("--groups-per-device", type=int,
                    help="Fix groups per rank (default: 3 groups globally, at least one per rank)")
@@ -53,14 +52,15 @@ def arguments(argv=None):
     p.add_argument("--warmup", type=int, default=25)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--flip-false-negative-full", "--flip_false_negative_full",
-                   action="store_true", default=True, help="Promote known positives within each rank's batch (default)")
+                   action="store_true", help="Also promote known positives within each rank's batch")
     p.add_argument("--no-flip-false-negative-full", "--no_flip_false_negative_full",
-                   dest="flip_false_negative_full", action="store_false", help="Disable positive correction")
+                   dest="flip_false_negative_full", action="store_false", help="Use only sampled and subset positives (default)")
     p.add_argument("--temperature", type=float, default=.1)
     p.add_argument("--alpha", type=float, default=.5)
     p.add_argument("--subset-weight", type=float, default=.2)
     p.add_argument("--exclusion-weight", type=float, default=.1)
-    p.add_argument("--instruction", help="Defaults to the Qwen retrieval task. Pass an empty string to disable")
+    p.add_argument("--instruction", default=TRAIN_INSTRUCTION,
+                   help="Training query instruction (default: %(default)s). Pass an empty string to disable")
     p.add_argument("--attention", choices=["sdpa","flash_attention_2"], default="sdpa")
     p.add_argument("--checkpointing", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--save-every", type=int, default=5)
@@ -69,9 +69,7 @@ def arguments(argv=None):
     p.add_argument("--smoke-steps", type=int, default=0, help="Full optimizer updates, largest groups first")
     p.add_argument("--check-data", action="store_true")
     a = p.parse_args(argv)
-    spec, revision, task = qwen_defaults(a.size)
-    if a.instruction is None:
-        a.instruction = task
+    spec, revision = qwen_defaults(a.size)
     if a.max_length is None:
         a.max_length = spec["max_length"]
     if a.groups_per_device is not None and a.groups_per_device < 1:
@@ -89,7 +87,7 @@ def arguments(argv=None):
     elif a.model == spec["model_id"] and a.revision is None:
         a.revision = revision
     if not a.output:
-        a.output = Path("outputs/logicol-v2") / (a.size + ("-smoke" if a.smoke_steps else ""))
+        a.output = Path("outputs/logicol-v3") / (a.size + ("-smoke" if a.smoke_steps else ""))
     return a
 
 
