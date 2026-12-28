@@ -18,7 +18,9 @@ def main(argv=None):
     parser.add_argument("--methods", nargs="+", choices=("base", *METHODS), default=list(LENGTHS))
     parser.add_argument("--top-k", type=int, default=RERANK_DEPTH)
     parser.add_argument("--per-template", type=int)
-    parser.add_argument("--batch-size", type=int, default=2)
+    parser.add_argument("--batch-size", type=int, help="Encoding batch size (default: 4 for NS-IR, 2 otherwise)")
+    parser.add_argument("--nsir-concurrency", type=int, default=10,
+                        help="Maximum concurrent NS-IR FOL requests per query (default: 10)")
     parser.add_argument("--device", type=device_name, default="auto")
     parser.add_argument("--parser-device", type=device_name, help="Optional separate device for the OrLog Qwen3-32B parser (defaults to --device)")
     parser.add_argument("--offline", action="store_true", help="Use cached weights and saved NS-IR translations only")
@@ -27,7 +29,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.parser_device and "orlog" not in args.methods:
         parser.error("--parser-device is only used by OrLog")
-    if args.top_k < 10 or args.batch_size < 1 or (args.per_template is not None and args.per_template < 1):
+    if args.nsir_concurrency < 1:
+        parser.error("--nsir-concurrency must be positive")
+    if (args.top_k < 10 or (args.batch_size is not None and args.batch_size < 1)
+            or (args.per_template is not None and args.per_template < 1)):
         parser.error("Require top-k >= 10, batch-size >= 1 and positive per-template")
     config = load_config(args.config)
     if set(args.base_systems) - set(config["systems"]):

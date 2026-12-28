@@ -11,7 +11,8 @@ from ..config import ROOT
 
 FOL_DIR = ROOT / "results" / "nsir-fol"
 ENDPOINT = "https://api.deepseek.com/chat/completions"
-PARAMETERS = {"model": "deepseek-v4-pro", "temperature": 0.5, "thinking": {"type": "disabled"}}
+PARAMETERS = {"model": "deepseek-v4-flash", "temperature": 0.5, "max_tokens": 32768,
+              "thinking": {"type": "disabled"}}
 SYSTEM = "你是一位乐于助人的助手。在开始解决问题之前，请务必仔细、全面地理解用户要求的各项细节。"
 
 # Appendix B transposes the quantifier labels. Use standard FOL in both prompts.

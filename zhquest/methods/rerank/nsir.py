@@ -1,5 +1,6 @@
 """NS-IR with Chinese FOL generation, alignment and connective constraints."""
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import logging
 
 from ..encoding import model_max_length, pool_embeddings
@@ -54,7 +55,7 @@ def nsir_vectors(text_vectors, fol_vectors, connective_weights, sentence):
 
 
 class NSIR:
-    def __init__(self, device, offline, config, batch_size=None):
+    def __init__(self, device, offline, config, batch_size=4, concurrency=10):
         import torch
 
         self.device = device
@@ -66,10 +67,11 @@ class NSIR:
         torch.set_num_threads(config["torch_threads"])
         self.tokenizer, self.model = load_dense(path, spec, device, dtype)
         self.max_length = model_max_length(config, spec)
-        self.batch_size = batch_size or spec["batch_size"]
+        self.batch_size = batch_size
+        self.concurrency = concurrency
         self.cache = OrderedDict()
         self.pooling = spec["pooling"]
-        self.info = {"parser": SETTINGS, "encoder": lock, "dtype": str(dtype),
+        self.info = {"parser": SETTINGS, "encoder": lock, "dtype": str(dtype), "fol_concurrency": concurrency,
                      "pooling": self.pooling, "dimension": spec["dimension"], "query_prefix": "",
                      "batch_size": self.batch_size, "max_length": self.max_length,
                      "token_policy": "include_eos_last_complete_operator_piece", "cosine_eps": COSINE_EPS,
@@ -145,23 +147,28 @@ class NSIR:
         inputs = [(None, query_key)]
         inputs.extend((doc["id"], ("document", document_text(doc))) for doc in documents)
         pending, vectors = {}, {}
-        for document_id, key in inputs:
-            if key in self.cache:
-                vectors[key], ref = self.cache[key]
-                self.cache.move_to_end(key)
-            else:
-                if key not in pending:
-                    try:
-                        pending[key] = translate(key[1], key[0], self.offline)
-                    except FOLFailure as exc:
-                        trace["fallback"] = exc.details["execution_status"]
-                        trace["error"] = {**exc.details, "document_id": document_id}
-                        return None, trace
-                ref = pending[key][1]
-            if document_id is None:
-                trace["query_fol"] = ref
-            else:
-                trace["document_fol"][document_id] = ref
+        # map yields in input order, so duplicate texts and errors keep their original document IDs.
+        missing = dict.fromkeys(key for _, key in inputs if key not in self.cache)
+        with ThreadPoolExecutor(max_workers=self.concurrency) as pool:
+            lookup = map if self.offline or self.concurrency == 1 else pool.map
+            translations = lookup(lambda key: translate(key[1], key[0], self.offline), missing)
+            for document_id, key in inputs:
+                if key in self.cache:
+                    vectors[key], ref = self.cache[key]
+                    self.cache.move_to_end(key)
+                else:
+                    if key not in pending:
+                        try:
+                            pending[key] = next(translations)
+                        except FOLFailure as exc:
+                            trace["fallback"] = exc.details["execution_status"]
+                            trace["error"] = {**exc.details, "document_id": document_id}
+                            return None, trace
+                    ref = pending[key][1]
+                if document_id is None:
+                    trace["query_fol"] = ref
+                else:
+                    trace["document_fol"][document_id] = ref
 
         if pending:
             for key, vector in self._encode(pending):

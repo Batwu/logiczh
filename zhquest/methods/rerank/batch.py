@@ -50,10 +50,10 @@ def prepare_pools(args, config, data):
     return pools
 
 
-def load_scorer(method, device, parser_device, offline, batch_size, config):
+def load_scorer(method, device, parser_device, offline, batch_size, config, nsir_concurrency=10):
     if method == "nsir":
         from .nsir import NSIR
-        return NSIR(device, offline, config, batch_size)
+        return NSIR(device, offline, config, batch_size, concurrency=nsir_concurrency)
     if method == "orlog":
         cache = cache_dir("orlog", "qwen3-32b", "parses")
         from .orlog import OrLog
@@ -96,8 +96,10 @@ def run(args, config):
         try:
             runtime = {}
             if method != "base":
-                scorer = load_scorer(method, device, parser_device, args.offline, args.batch_size, config)
-                runtime = {"device": device, "batch_size": args.batch_size}
+                batch_size = args.batch_size or (4 if method == "nsir" else 2)
+                scorer = load_scorer(method, device, parser_device, args.offline, batch_size, config,
+                                     nsir_concurrency=args.nsir_concurrency)
+                runtime = {"device": device, "batch_size": batch_size}
                 if method == "orlog":
                     scorer.prepare(pending_orlog_queries(pools))
             for pool in pools:
