@@ -210,9 +210,20 @@ def translate(text, role, offline, folder=FOL_DIR):
             fol = cached.get("fol")
             if isinstance(fol, str) and fol.strip():
                 return fol, ref
-        if offline:
+    failed_path = path.with_suffix(".failed.json")
+    if failed_path.is_file():
+        try:
+            details = json.loads(failed_path.read_text())
+            failure = FOLFailure(details["execution_status"], details["failure_reason"],
+                                 api_status=details["api_status"], finish_reason=details["finish_reason"],
+                                 api_error_code=details["api_error_code"])
+        except (ValueError, KeyError, TypeError):
+            pass  # A damaged entry is a cache miss.
+        else:
+            raise failure
+    if offline:
+        if path.is_file() or failed_path.is_file():
             raise RuntimeError(f"Unusable offline NS-IR translation: {path}")
-    elif offline:
         raise FileNotFoundError(f"NS-IR offline mode requires a saved translation at {path}")
 
     key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
@@ -220,11 +231,23 @@ def translate(text, role, offline, folder=FOL_DIR):
         key = os.environ.get("OPENAI_API_KEY", "").strip()
     if not key:
         raise RuntimeError("Set DEEPSEEK_API_KEY to generate missing NS-IR translations")
-    record = request_fol(payload, key)
-    try:
-        fol = parse_fol(record["raw"], section)
-    except FOLFailure as exc:
-        exc.details.update(api_status=record["api_status"], finish_reason=record["finish_reason"])
-        raise
+    for attempt in range(2):
+        try:
+            record = request_fol(payload, key)
+        except FOLFailure as exc:
+            if exc.details["finish_reason"] in ("content_filter", "length"):
+                atomic_json(failed_path, exc.details)
+            raise
+        try:
+            fol = parse_fol(record["raw"], section)
+            break
+        except FOLFailure as exc:
+            if exc.details["execution_status"] not in ("invalid_fol", "empty_fol"):
+                raise
+            if attempt == 0:
+                continue
+            exc.details.update(api_status=record["api_status"], finish_reason=record["finish_reason"])
+            atomic_json(failed_path, exc.details)
+            raise
     atomic_json(path, {"role": role, "text": text, "settings": SETTINGS, **record, "fol": fol})
     return fol, ref

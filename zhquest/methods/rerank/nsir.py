@@ -146,29 +146,34 @@ class NSIR:
         query_key = ("query", query)
         inputs = [(None, query_key)]
         inputs.extend((doc["id"], ("document", document_text(doc))) for doc in documents)
-        pending, vectors = {}, {}
-        # map yields in input order, so duplicate texts and errors keep their original document IDs.
+        vectors = {}
         missing = dict.fromkeys(key for _, key in inputs if key not in self.cache)
+
+        def translate_one(key):
+            try:
+                return translate(key[1], key[0], self.offline)
+            except FOLFailure as exc:
+                return exc
+
+        # Finish caching all translations before applying the first failure in candidate order.
         with ThreadPoolExecutor(max_workers=self.concurrency) as pool:
             lookup = map if self.offline or self.concurrency == 1 else pool.map
-            translations = lookup(lambda key: translate(key[1], key[0], self.offline), missing)
-            for document_id, key in inputs:
-                if key in self.cache:
-                    vectors[key], ref = self.cache[key]
-                    self.cache.move_to_end(key)
-                else:
-                    if key not in pending:
-                        try:
-                            pending[key] = next(translations)
-                        except FOLFailure as exc:
-                            trace["fallback"] = exc.details["execution_status"]
-                            trace["error"] = {**exc.details, "document_id": document_id}
-                            return None, trace
-                    ref = pending[key][1]
-                if document_id is None:
-                    trace["query_fol"] = ref
-                else:
-                    trace["document_fol"][document_id] = ref
+            pending = dict(zip(missing, lookup(translate_one, missing), strict=True))
+        for document_id, key in inputs:
+            if key in self.cache:
+                vectors[key], ref = self.cache[key]
+                self.cache.move_to_end(key)
+            else:
+                result = pending[key]
+                if isinstance(result, FOLFailure):
+                    trace["fallback"] = result.details["execution_status"]
+                    trace["error"] = {**result.details, "document_id": document_id}
+                    return None, trace
+                ref = result[1]
+            if document_id is None:
+                trace["query_fol"] = ref
+            else:
+                trace["document_fol"][document_id] = ref
 
         if pending:
             for key, vector in self._encode(pending):
