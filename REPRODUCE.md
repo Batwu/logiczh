@@ -371,7 +371,7 @@ python run_rerank.py --base-systems bm25 --top-k 50 --output-dir results/zhquest
   --methods bge-reranker-v2-m3 qwen3-reranker-4b
 
 # NS-IR sends uncached texts to DeepSeek. Set DEEPSEEK_API_KEY in your environment first.
-python run_rerank.py --base-systems bm25 --top-k 50 --output-dir results/zhquest-3.4-unified-rerank --per-template 2 \
+python run_rerank.py --base-systems bm25 --top-k 50 --output-dir results/zhquest-3.4-nsir-bge-zh --per-template 2 \
   --device cuda:0 --methods nsir
 
 # OrLog uses one device for two successive BF16 models.
@@ -389,7 +389,7 @@ python -m zhquest.evaluation results/zhquest-3.4-unified-rerank --output reports
 
 Each Base and K combination freezes query IDs, corpus IDs, original order, source ranking hash, and dataset fingerprint in `candidates.json`. All selected methods rerank those exact candidates. Ties preserve Base order. `--methods base` scores the unmodified candidate order without inference. Omit `--per-template` for full evaluation and use the same `--top-k` across methods in each comparison. Each method writes per-query checkpoints, original candidate coverage, rankings, and all applicable metrics. On successful queries, recall at the pool depth must equal candidate recall. The comparison CSV includes all completed methods sharing the frozen pool, including methods run in separate invocations. Use a separate `--output-dir` when changing a method's inference settings. For OrLog, use a fresh output directory when migrating from earlier parser or position ID settings. Valid query parse caches can still be reused.
 
-The general-purpose baselines use BGE's unprefixed query-document classifier and the Qwen3 reranker's yes/no scoring template with English instruction B. Both use an 8,192-token input limit per pair. The logical adapters keep the respective core scoring procedures and use pinned Chinese models and local Chinese prompts. [NS-IR](https://github.com/xgl-git/NS-IR-main) uses DeepSeek V4 Pro for FOL generation, Qwen3-Embedding-4B representations, exact transport, connective attention and the sum of LA and CC cosine scores.
+The general-purpose baselines use BGE's unprefixed query-document classifier and the Qwen3 reranker's yes/no scoring template with English instruction B. Both use an 8,192-token input limit per pair. The logical adapters keep the respective core scoring procedures and use pinned Chinese models and local Chinese prompts. [NS-IR](https://github.com/xgl-git/NS-IR-main) uses DeepSeek V4 Flash for FOL generation and BGE-large-zh-v1.5 for both text and FOL. The scorer adds the two rescaled cosine similarities for LA and CC.
 
 NS-IR and OrLog use the original Base order and scores for the entire query on fallback, even if only one candidate caused it. Each fallback counts as `status=completed` with `fallback=true` and contributes to `fallback_rate` in `diagnostics.csv`. Tied scores alone do not trigger fallback. Resume reuses completed checkpoints. Use a fresh `--output-dir` to retry fallbacks or switch from the earlier NS-IR failure policy. Offline evaluation keeps the saved rankings and statuses.
 
@@ -403,25 +403,31 @@ The [Chinese OrLog adaptation](zhquest/methods/rerank/orlog.py) follows [Paramet
 
 ### NS-IR encoding and translation reuse
 
-NS-IR uses the Base `models.qwen3-4b` weights, device precision, left padding and 8,192-token limit in [experiment.json](experiment.json). Both the original text and FOL are encoded without retrieval instructions. Independent Base retrieval still uses instruction B.
+Use a **new output directory** for this version. Earlier Qwen3-based NS-IR rankings and checkpoints use different representations and scoring formulas. Keep the original `results/nsir-fol/` directory. For a controlled comparison, keep the same Base system, candidate depth and query selection.
 
-For each query, the scorer reuses up to 2,048 recent representations keyed by role and text. It tokenizes each remaining sequence once, groups text and FOL pairs by their longer length and sorts sequences within each group for dynamic padding. `--batch-size` sets the maximum number of sequences per forward pass (default 2). On memory exhaustion it reduces the batch size and retries. The scorer restores each text and formula pair before OT and returns scores in candidate order.
+NS-IR loads the pinned `models.bge-large` encoder (`BAAI/bge-large-zh-v1.5`) from [experiment.json](experiment.json) regardless of `--base-systems`. The original text and FOL are separate inputs without retrieval instructions. Each input has a 512-token limit including CLS and SEP. The encoder pads on the right. LA uses the original text's L2-normalized 1,024-dimensional CLS vector. OT and CC retain all non-padding final-layer token vectors, including CLS and SEP.
 
-LA uses the L2-normalized 2,560-dimensional EOS hidden state of the original text. OT and CC use all non-padding final-layer token vectors, including EOS. Offset mapping assigns each complete `¬` a weight of −1 and each complete `∧ ∨ ⊕ → ↔ ∀ ∃` a weight of +1 on the last overlapping token only. If the first discarded token overlaps an operator, its retained pieces receive zero weight. The tokenizer's EOS also has zero weight. Both cosine scores use `eps=1e-6`.
+Only the encoder converts `∧ ∨ ⊕ ¬ → ↔ ∀ ∃` in FOL to space-delimited `且 或 异或 非 蕴含 当且仅当 任意 存在`, respectively. Token offsets mark the final token of each complete replacement. Negation has weight −1 and the other five connectives have weight +1. Quantifiers, ordinary words, partial replacements and special tokens have weight zero.
 
-Use `DEEPSEEK_API_KEY` in the process environment. The existing DCI key `OPENAI_API_KEY` also works when `OPENAI_BASE_URL=https://api.deepseek.com`. The endpoint is fixed. Each cache miss sends the full query or candidate title and text to DeepSeek and may incur a charge. The only generator is `deepseek-v4-pro` with thinking disabled and temperature 0.5. The [two Chinese prompts](zhquest/methods/rerank/nsir_fol.py) follow Appendix B with adapted examples, standard quantifiers and the document heading expected by the public parser.
+The [scorer](zhquest/methods/rerank/nsir.py) follows [equations (3)–(10)](https://aclanthology.org/2025.findings-acl.92.pdf#page=5). Exact EMD uses uniform masses and a cost of `1 − cosine`. For text and FOL token matrices H and Z, transport plan P and text CLS vector s, LA computes the full product `Hᵀ P Z s`. CC masks connective weights independently wherever the transport plan is positive. It divides attention logits by √1024 before softmax over text positions and averages the resulting vectors over FOL positions. Each branch uses L2 normalization with `eps=1e-6` and contributes `(cosine + 1) / 2` to the final score.
+
+The scorer caches up to 2,048 recent representations by role and text in memory. It groups uncached pairs by their longer length, then sorts sequences within each group for dynamic padding. `--batch-size` sets the maximum number of sequences per forward pass (default 4). On memory exhaustion it reduces the batch size and retries. It restores each text and formula pair before OT and returns scores in candidate order.
+
+Use `DEEPSEEK_API_KEY` in the process environment. The existing DCI key `OPENAI_API_KEY` also works when `OPENAI_BASE_URL=https://api.deepseek.com`. The endpoint is fixed. Each cache miss sends the full query or candidate title and text to DeepSeek and may incur a charge. The only generator is `deepseek-v4-flash` with thinking disabled, temperature 0.5 and `max_tokens=32768`. The [two Chinese prompts](zhquest/methods/rerank/nsir_fol.py) follow Appendix B with adapted examples, standard quantifiers and the document heading expected by the public parser.
 
 The parser requires `Predicates:` followed by `Conclusion:` for queries or `Premises:` for documents. Following the authors' code, it trims the entire formula section once, takes each line up to the first literal ` ::: ` (one space on either side) and joins the pieces with a single space. It keeps lines without that delimiter and preserves internal blank lines. There is no FOL syntax check.
 
-Keep `results/nsir-fol/` alongside your experiment backup, even if you change `--output-dir`. Each record stores the source text, request settings, response metadata, raw output and full `fol`. Checkpoints reference records via `trace.query_fol` and `trace.document_fol`. Successful cache hits reuse `fol` directly, including any earlier extraction conventions. Missing or corrupt entries are regenerated online and stop the run in offline mode. HTTP errors, interrupted generation, missing headings and empty results are never cached as successes. Only the encoder truncates long text and FOL, preserving the full translation on disk.
+The scorer finishes all pending translations for a query before applying the first failure in query and candidate order. `--nsir-concurrency` limits concurrent online requests (default 10). Successful records store the source text, request settings, response metadata, raw output and full `fol`. Checkpoints reference records via `trace.query_fol` and `trace.document_fol`. Cache hits reuse `fol` directly. Only the encoder truncates long text and FOL.
 
-Empty or unextractable translations, truncated generation and content filtering trigger immediate fallback. For timeouts, dropped connections, HTTP 408, 429 or 5xx, malformed responses and other abnormal termination, NS-IR retries the affected request up to three times after delays of 1, 2 and 4 seconds. Exhausted retries trigger fallback. Authentication, balance and request configuration errors stop the run.
+Empty or unextractable translations get one fresh generation attempt. A second failure, truncated generation or content filtering produces a separate `*.failed.json` entry. Both online and offline runs reuse it for Base fallback. A fresh output directory alone will still reuse these failures. To request a new translation, move the corresponding failure entry aside and run online in a fresh output directory. Missing or corrupt entries are regenerated online and stop the run offline.
+
+For timeouts, dropped connections, HTTP 408, 429 or 5xx, malformed responses and other abnormal termination, NS-IR retries the affected request up to three times after delays of 1, 2 and 4 seconds. Exhausted retries trigger fallback. Authentication, balance and request configuration errors stop the run.
 
 Check `trace.fallback` and `trace.error` in `per_query/NNNNNN.json`, or filter `per_query.csv` or `queries.parquet` by `fallback=true`. The rows include `fallback_reason`, `query_id`, `document_id` (empty for a query translation), `execution_status`, `failure_reason`, HTTP `api_status`, `api_error_code` and `finish_reason` when available. See `metrics.json` for fallback and translation status counts. Valid FOL records remain reusable across runs.
 
-To rescore from saved translations and local Qwen3-Embedding-4B weights, use a fresh output directory with `--offline`. Missing translations stop the run before any API call.
+To rescore from saved translations and local BGE-large-zh-v1.5 weights, use a fresh output directory with `--offline`. Missing translations stop the run before any API call.
 
 ```bash
 python run_rerank.py --base-systems bm25 --methods nsir --per-template 2 --top-k 50 \
-  --output-dir results/nsir-replay --offline
+  --output-dir results/nsir-bge-zh-replay --offline
 ```
