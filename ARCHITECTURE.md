@@ -229,7 +229,7 @@ ABSeeker 提交协议 v2 保存最后一次流式生成的 `original_finish_reas
 | --- | --- | --- |
 | BGE-Reranker-v2-m3 | 无指令的查询与“标题 + 换行 + 正文”文本对，最多 8,192 token | 直接使用分类器输出的 logit |
 | Qwen3-Reranker-4B | 指令 B、原系统提示和回答模板，文档拼接同上，总长最多 8,192 token | 在末位 `no`、`yes` 两个 logits 上做 softmax，取 `yes` 概率 |
-| NS-IR | DeepSeek V4 Flash 分别生成查询和候选的一阶逻辑式。BGE-large-zh-v1.5 分别编码原文和逻辑式，均不加检索指令，每段最多 512 token | 精确最优传输、完整矩阵 LA 和缩放注意力 CC。两项余弦各映射至 [0, 1] 后相加。查询或任一候选翻译失败时整题回退 Base |
+| NS-IR | DeepSeek V4 Flash 分别生成查询和候选的一阶逻辑式。Qwen3-Embedding-4B 分别编码原文和逻辑式，均不加检索指令，每段最多 8,192 token | 精确最优传输、完整矩阵 LA 和缩放注意力 CC。两项余弦各映射至 [0, 1] 后相加。查询或任一候选翻译失败时整题回退 Base |
 | OrLog | Parametric+。先用 Qwen3-32B 解析查询，释放后再用 Qwen3-8B 判断候选正文及代入标题的原子陈述 | 取带前导空格的 `" False"`、`" True"` 两个 logits 做 softmax，将 True 概率写入 ProbLog。单题解析失败、原子陈述超长或求解失败时整题回退 Base |
 
 #### NS-IR 的逻辑式与编码
@@ -244,15 +244,15 @@ ABSeeker 提交协议 v2 保存最后一次流式生成的 `original_finish_reas
 
 **编码与打分**
 
-- [NS-IR 编码器](zhquest/methods/rerank/nsir.py)使用 [experiment.json](experiment.json) 中的 `models.bge-large`（`BAAI/bge-large-zh-v1.5`），与对应 Base 共用权重版本、设备精度和 CLS 池化。候选来源仍由 `--base-systems` 选择。查询和候选的原文、FOL 均不加检索指令，各自最多 512 token，含 CLS 和 SEP。右侧补齐，OT 和 CC 仅排除补齐位。原文最后一层的 CLS 经 L2 归一化得到 1,024 维句向量。
-- 仅在送入 BGE 前，将 FOL 中的 `∧ ∨ ⊕ ¬ → ↔ ∀ ∃` 依次替换为带分隔空格的“且、或、异或、非、蕴含、当且仅当、任意、存在”。记录替换词的结束位置，通过分词偏移仅给完整替换词的最后一个 token 赋权。`¬` 为 −1，`∧ ∨ ⊕ → ↔` 为 +1。量词、被截断的词、原有中文词和特殊 token 权重均为 0。原文和磁盘中的 FOL 保持原样。
+- [NS-IR 编码器](zhquest/methods/rerank/nsir.py)使用 [experiment.json](experiment.json) 中的 `models.qwen3-4b`（`Qwen/Qwen3-Embedding-4B`），与对应 Base 共用权重版本、设备精度和末位有效 token 池化。候选来源仍由 `--base-systems` 选择。查询和候选的原文、FOL 均不加检索指令，各自最多 8,192 token，含 EOS。左侧补齐，OT 和 CC 保留 EOS，仅排除补齐位。原文最后一层的 EOS 经 L2 归一化得到 2,560 维句向量。
+- FOL 保留原始逻辑符号。按字符偏移定位每个完整连接词的最后一个 token。`¬` 为 −1，`∧ ∨ ⊕ → ↔` 为 +1。若截断边界切开符号的字节序列，其保留片段不赋权。量词 `∀ ∃` 和 EOS 的权重均为 0。
 - 进程内按角色和原文复用最近 2,048 条表示。未命中的原文和 FOL 按两者较长的长度分组，组内按实际 token 数降序排列、动态补齐。`--batch-size` 控制每次前向的序列数上限，默认 4，显存不足时缩小批量重试。按原始索引配对并计算表示，分数按候选原顺序返回。
 
 打分遵循[论文式 (3)–(10)](https://aclanthology.org/2025.findings-acl.92.pdf#page=5)。与[作者实现](https://github.com/xgl-git/NS-IR-main/blob/5490b8487c2c093aab99533c295b203ac9a9fbb7/utils.py#L89-L132)有差异的计算以论文为准。记原文和 FOL 的末层 token 矩阵为 H、Z，每行对应一个有效 token，原文句向量为 s。
 
 1. **OT** 使用 `1 − cos(Hᵢ, Zⱼ)` 作为代价，两侧质量分别均匀分配，通过精确 EMD 求传输矩阵 P。去掉位置惩罚和代价的极差归一化。
-2. **LA** 计算 `Hᵀ P Z s`，保留跨维度交互。实现从右向左依次相乘，避免构造 1,024 × 1,024 的中间矩阵。
-3. **CC** 每个位置对独立赋权。当 `Pᵢⱼ > 0` 时令 `wᵢⱼ = 0`，其余位置沿用第 j 个 FOL token 的符号权重。令 `Vᵢⱼ = Hᵢ + wᵢⱼ Zⱼ`。对每个 j，将 `Zⱼ · Vᵢⱼ / √1024` 沿原文位置 i 做 softmax，用得到的注意力对 V 加权求和，再对所有 j 取平均。实现保留独立掩码，避免共享内存写入影响其他位置。
+2. **LA** 计算 `Hᵀ P Z s`，保留跨维度交互。实现从右向左依次相乘，避免构造 2,560 × 2,560 的中间矩阵。
+3. **CC** 每个位置对独立赋权。当 `Pᵢⱼ > 0` 时令 `wᵢⱼ = 0`，其余位置沿用第 j 个 FOL token 的符号权重。令 `Vᵢⱼ = Hᵢ + wᵢⱼ Zⱼ`。对每个 j，将 `Zⱼ · Vᵢⱼ / √2560` 沿原文位置 i 做 softmax，用得到的注意力对 V 加权求和，再对所有 j 取平均。实现保留独立掩码，避免共享内存写入影响其他位置。
 4. **重排得分** 将 LA 和 CC 各自按 `eps=1e-6` 做 L2 归一化。查询与候选的两项余弦各按 `(cos + 1) / 2` 映射后相加。更换编码器或打分公式时使用新的结果目录，原始翻译缓存可以复用。
 
 #### OrLog 的两阶段推理

@@ -10,24 +10,25 @@ from ..retrieval.core import document_text
 from .nsir_fol import FOLFailure, SETTINGS, translate
 
 
-ENCODER = "bge-large"
+ENCODER = "qwen3-4b"
 COSINE_EPS = 1e-6
-FOL_WORDS = {"∧": "且", "∨": "或", "⊕": "异或", "¬": "非", "→": "蕴含", "↔": "当且仅当",
-             "∀": "任意", "∃": "存在"}
 CONNECTIVES = {"∧": 1, "∨": 1, "⊕": 1, "¬": -1, "→": 1, "↔": 1}
 
 
-def encoder_fol(fol):
-    """Map symbols for BGE only. Mark exclusive word ends in the mapped text."""
-    parts, signs = [], {}
-    offset = 0
-    for char in fol:
-        piece = f" {FOL_WORDS[char]} " if char in FOL_WORDS else char
-        parts.append(piece)
-        offset += len(piece)
-        if char in CONNECTIVES:
-            signs[offset - 1] = CONNECTIVES[char]  # Before the trailing space.
-    return "".join(parts), signs
+def connective_signs(fol, offsets, first_discarded=(0, 0)):
+    """Weight only the last piece of each fully retained operator."""
+    last_token = {}
+    for token, (start, end) in enumerate(offsets):
+        for pos in range(start, end):
+            if fol[pos] in CONNECTIVES:
+                last_token[pos] = token
+    # Qwen byte pieces can span the same character on both sides of the cut.
+    for pos in range(*first_discarded):
+        last_token.pop(pos, None)
+    weights = [0] * len(offsets)
+    for pos, token in last_token.items():
+        weights[token] += CONNECTIVES[fol[pos]]
+    return weights
 
 
 def nsir_vectors(text_vectors, fol_vectors, connective_weights, sentence):
@@ -70,9 +71,9 @@ class NSIR:
         self.info = {"parser": SETTINGS, "encoder": lock, "dtype": str(dtype), "fol_concurrency": concurrency,
                      "pooling": self.pooling, "dimension": spec["dimension"], "query_prefix": "",
                      "batch_size": self.batch_size, "max_length": self.max_length,
-                     "token_policy": "cls_sep_right_padding", "cosine_eps": COSINE_EPS,
-                     "fol_words": FOL_WORDS, "connectives": CONNECTIVES,
-                     "alignment": "H.T @ P @ Z @ cls", "attention_scale": "1/sqrt(d)",
+                     "token_policy": "include_eos_last_complete_operator_piece", "cosine_eps": COSINE_EPS,
+                     "connectives": CONNECTIVES,
+                     "alignment": "H.T @ P @ Z @ eos", "attention_scale": "1/sqrt(d)",
                      "fol_failure_policy": "base_fallback",
                      "scoring": "LA cosine plus CC cosine, each shifted to [0,1]", "transport": "EMD",
                      "cost": "1 - cosine"}
@@ -94,8 +95,8 @@ class NSIR:
                 hidden = self.model(**batch, return_dict=True).last_hidden_state
                 pooled = pool_embeddings(hidden, batch["attention_mask"], self.pooling)
                 for j, row, sentence in zip(rows, hidden, pooled):
-                    # Right padding follows BGE's final SEP.
-                    vectors[j] = row[:len(ids[j])]
+                    # Qwen is left-padded. Retain the whole unpadded sequence, including EOS.
+                    vectors[j] = row[-len(ids[j]):]
                     if j % 2 == 0:
                         sentences[j] = normalize(sentence.float(), dim=0)
 
@@ -111,17 +112,15 @@ class NSIR:
         import torch
 
         keys = list(pending)
-        texts, word_ends = [], []
-        for (_, text), (fol, _) in pending.items():
-            mapped, ends = encoder_fol(fol)
-            texts.extend((text, mapped))
-            word_ends.append(ends)
+        texts = [seq for (_, text), (fol, _) in pending.items() for seq in (text, fol)]
         tokens = self.tokenizer(texts, add_special_tokens=True, truncation=True, max_length=self.max_length,
                                 return_attention_mask=False)
         ids = tokens["input_ids"]
-        # A truncated word never reaches its marked end. CLS and SEP end at zero.
-        signs = [[ends.get(end, 0) for _, end in encoding.offsets]
-                 for ends, encoding in zip(word_ends, tokens.encodings[1::2], strict=True)]
+        signs = []
+        for fol, encoding in zip(texts[1::2], tokens.encodings[1::2]):
+            overflow = encoding.overflowing
+            first_discarded = overflow[0].offsets[0] if overflow else (0, 0)
+            signs.append(connective_signs(fol, encoding.offsets, first_discarded))
         lengths = [max(len(text), len(fol)) for text, fol in zip(ids[::2], ids[1::2])]
         order = sorted(range(len(keys)), key=lengths.__getitem__, reverse=True)
         start = 0
